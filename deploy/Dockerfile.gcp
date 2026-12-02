@@ -1,0 +1,13 @@
+# Isolated manual runtime: never install AWS/provider/legacy application dependencies.
+FROM python:3.12-slim
+WORKDIR /app
+# Version verified against the official PyPI release metadata on 2026-12-02.
+RUN pip install --no-cache-dir "psycopg[binary]==3.2.13" \
+    && useradd --system --uid 10001 --create-home trustforge
+COPY src/trustforge_core ./src/trustforge_core
+COPY src/trustforge/__init__.py src/trustforge/_version.py ./src/trustforge/
+COPY src/trustforge/manual_web.py src/trustforge/manual_client.py src/trustforge/manual_service.py src/trustforge/manual_postgres.py ./src/trustforge/
+ENV PYTHONPATH=/app/src PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8080
+USER trustforge
+EXPOSE 8080
+CMD ["python", "-m", "trustforge.manual_web"]

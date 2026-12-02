@@ -1,0 +1,19 @@
+# Build from repository root: docker build -f frontend/Dockerfile.gcp .
+FROM node:22-alpine AS build
+WORKDIR /build
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+ENV VITE_TRUSTFORGE_MODE=manual
+RUN npm run build
+
+FROM nginx:1.28-alpine
+COPY --from=build /build/dist/ /usr/share/nginx/html/
+COPY frontend/nginx.gcp.conf.template /etc/nginx/templates/default.conf.template
+# Preserve nginx variables such as $uri / $proxy_host during envsubst.
+ENV NGINX_ENVSUBST_FILTER=BACKEND_URL
+EXPOSE 8080
+# The image entrypoint receives /bin/sh first, so validation happens before any
+# template processing. Re-enter it with nginx to run its envsubst hooks exactly
+# once; directly exec'ing nginx here would silently leave the default config.
+CMD ["/bin/sh", "-ec", "case \"${BACKEND_URL:-}\" in *[!a-z0-9:/.-]*) echo 'Invalid BACKEND_URL characters' >&2; exit 1;; esac; printf '%s' \"${BACKEND_URL:-}\" | grep -Eq '^https://[a-z0-9][a-z0-9.-]*\\.run\\.app$' || { echo 'A Cloud Run HTTPS BACKEND_URL is required' >&2; exit 1; }; exec /docker-entrypoint.sh nginx -g 'daemon off;'"]
