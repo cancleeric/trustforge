@@ -5128,12 +5128,13 @@
   .hermes-rail-menu > .hermes-mobile-nav-toggle {
     display: block !important;
     position: fixed;
-    top: calc(var(--hermes-topbar) + var(--hermes-topbar-wrapped));
+    top: auto;
+    bottom: 12px;
     left: 10px;
     min-height: 44px;
     min-width: 44px;
     padding: 8px 16px;
-    z-index: 15;
+    z-index: 60;
     color: var(--color-tf-text);
     background: #0a1018;
     border: 1px solid var(--color-hermes-bd);
@@ -5143,8 +5144,10 @@
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    top: calc(var(--hermes-topbar) + var(--hermes-topbar-wrapped) + 44px);
-    max-height: calc(100dvh - var(--hermes-topbar) - var(--hermes-topbar-wrapped) - 54px);
+    top: auto;
+    bottom: 60px;
+    z-index: 60;
+    max-height: calc(100dvh - 190px);
     overflow-y: auto;
     overflow-x: hidden;
     flex-wrap: nowrap;
@@ -5159,8 +5162,8 @@
   .bridge-side-rail, .bridge-engine-deck, .bridge-holo-display, .bridge-display-mode { display: none; }
   .bridge-workspace-grid { display: block; min-width: 0; }
   .bridge-workspace { display: block; min-height: 100dvh; }
-  .bridge-hologram-bay { min-width: 0; }
-  .bridge-route-viewport { overflow: visible; height: auto; min-height: 0; }
+  .bridge-hologram-bay { min-width: 0; overflow: visible; padding-top: 40px; }
+  .bridge-route-viewport { position: relative; inset: auto; overflow: visible; height: auto; min-height: 0; }
   .bridge-route-viewport > main { overflow: visible; height: auto; min-height: 0; }
   .app-header a, .app-header button { min-height: 44px; min-width: 44px; }
 }
