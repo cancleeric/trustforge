@@ -43,7 +43,12 @@ def validate_base_url(value: str) -> str:
 
 def request_json(base_url: str, path: str, payload: dict | None = None, *, run_id: str | None = None) -> dict:
     base_url = validate_base_url(base_url)
-    data = None if payload is None else json.dumps(payload, allow_nan=False).encode("utf-8")
+    try:
+        data = None if payload is None else json.dumps(
+            payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("input contains text that cannot be encoded as UTF-8") from None
     if data is not None and len(data) > MAX_BODY_BYTES:
         raise ValueError("input exceeds 128 KiB")
     headers = {"Accept": "application/json", "Content-Type": "application/json"}

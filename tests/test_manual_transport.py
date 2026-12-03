@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import http.client
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -89,6 +90,41 @@ def test_http_submit_readback_and_cli_share_one_api(runtime, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["persisted"] is True
     assert client_main(["--url", base, "get", result["run_id"]]) == 0
     assert json.loads(capsys.readouterr().out) == result
+
+
+def test_cli_submits_utf8_json_without_ascii_expansion(monkeypatch, tmp_path, capsys):
+    evidence = payload()
+    claim = evidence["claims"][0]
+    evidence["claims"] = [deepcopy(claim) for _ in range(4)]
+    for item, character in zip(evidence["claims"], "證據來源", strict=True):
+        item["document"]["text"] = character * 8000
+
+    wire = json.dumps(evidence, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(wire) < MAX_BODY_BYTES < len(json.dumps(evidence, separators=(",", ":")).encode("ascii"))
+    input_file = tmp_path / "manual.json"
+    input_file.write_bytes(wire)
+    sent = []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            sent.append(request.data)
+            return BytesIO(b'{"persisted": true}')
+
+    monkeypatch.setattr("trustforge.manual_client.build_opener", lambda *handlers: Opener())
+    assert client_main(["--url", "https://manual.example", "submit", str(input_file)]) == 0
+    assert sent == [wire]
+    assert json.loads(capsys.readouterr().out) == {"persisted": True}
+
+
+def test_client_rejects_oversized_utf8_and_unencodable_text_before_sending(monkeypatch):
+    def must_not_send(*handlers):
+        pytest.fail("invalid input must not reach the transport")
+
+    monkeypatch.setattr("trustforge.manual_client.build_opener", must_not_send)
+    with pytest.raises(ValueError, match="input exceeds 128 KiB"):
+        request_json("https://manual.example", "/api/manual/runs", {"text": "證" * (MAX_BODY_BYTES // 3)})
+    with pytest.raises(ValueError, match="cannot be encoded as UTF-8"):
+        request_json("https://manual.example", "/api/manual/runs", {"text": chr(0xD800)})
 
 
 def test_db_failure_has_no_fake_success_or_private_error(runtime):
