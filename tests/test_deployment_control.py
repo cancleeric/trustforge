@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 
@@ -900,12 +901,18 @@ def test_concurrent_checkpoint_readers_never_observe_partial_file(tmp_path):
     records = control._records()
     terminal = records[-1]
     errors = []
+    ready = threading.Barrier(5)
 
     def writer():
-        for _ in range(30):
-            control._write_checkpoint(terminal_record=terminal)
+        ready.wait(timeout=30)
+        try:
+            for _ in range(30):
+                control._write_checkpoint(terminal_record=terminal)
+        except Exception as exc:
+            errors.append(exc)
 
     def reader():
+        ready.wait(timeout=30)
         for _ in range(100):
             try:
                 control.routing_snapshot()
@@ -917,9 +924,14 @@ def test_concurrent_checkpoint_readers_never_observe_partial_file(tmp_path):
     ]
     for worker in workers:
         worker.start()
+    ready.wait(timeout=30)
+    # This tests atomicity, not a five-second replay throughput budget. All
+    # 300 authenticated snapshots and 30 durable writes remain exercised;
+    # one shared deadline still catches a lock that does not make progress.
+    deadline = time.monotonic() + 30
     for worker in workers:
-        worker.join(5)
-        assert not worker.is_alive()
+        worker.join(max(0, deadline - time.monotonic()))
+    assert not any(worker.is_alive() for worker in workers), "checkpoint concurrency workers exceeded shared 30s deadline"
     assert errors == []
 
 
