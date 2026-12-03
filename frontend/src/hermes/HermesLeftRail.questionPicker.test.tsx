@@ -6,7 +6,7 @@ import { HermesI18nProvider } from './hermesI18n'
 import HermesLeftRail from './HermesLeftRail'
 
 beforeEach(() => {
-  Object.defineProperty(window, 'matchMedia', { configurable: true, value: vi.fn().mockReturnValue({ matches: true }) })
+  Object.defineProperty(window, 'matchMedia', { configurable: true, value: vi.fn().mockReturnValue({ matches: false }) })
 })
 
 describe('#823 Hermes task question picker', () => {
@@ -122,6 +122,7 @@ describe('#938 workspace navigation contract', () => {
 
 
 it('#947 exposes navigation disclosure and closes on Escape', () => {
+  vi.mocked(window.matchMedia).mockReturnValue({ matches: true } as MediaQueryList)
   const { container } = render(<MemoryRouter><HermesI18nProvider><HermesLeftRail hermesMessage="" hasOrder={false} focus="risk" coin="BTC" query="" submitLabel="送出" onQuery={vi.fn()} onSubmit={vi.fn()} /></HermesI18nProvider></MemoryRouter>)
   const trigger = container.querySelector('.hermes-mobile-nav-toggle')!
   expect(trigger).toHaveAttribute('aria-expanded', 'false')

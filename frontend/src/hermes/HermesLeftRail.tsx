@@ -150,7 +150,8 @@ export default function HermesLeftRail({
         ;(element as HTMLElement).inert = inert
       }
       if (trigger?.isConnected) {
-        const target = trigger.getClientRects().length ? trigger : navigationTrigger.current
+        const hiddenMobileTrigger = window.matchMedia('(max-width: 560px)').matches && !trigger.getClientRects().length
+        const target = hiddenMobileTrigger ? navigationTrigger.current : trigger
         target?.focus()
       }
     }
