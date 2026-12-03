@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useDialogFocus } from '../lib/useDialogFocus'
 
 const STEPS = [
   {
@@ -68,9 +69,10 @@ export default function DiandianOnboarding({ onClose }: Props) {
     try { document.cookie = 'diandian_onboarding_done=1; path=/; max-age=31536000; SameSite=Lax' } catch {}
     onClose()
   }
+  const dialog = useDialogFocus<HTMLDivElement>(true, handleSkip, '.hermes-mobile-nav-toggle')
 
   return (
-    <div className="diandian-onboarding-overlay" onClick={handleSkip}>
+    <div ref={dialog} tabIndex={-1} role="dialog" aria-modal="true" aria-label="點點新手引導" className="diandian-onboarding-overlay" onClick={handleSkip}>
       <div className="diandian-onboarding-card" onClick={(e) => e.stopPropagation()}>
         {/* 點點頭像 */}
         <div className="diandian-onboarding-avatar">

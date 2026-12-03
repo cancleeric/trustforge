@@ -659,7 +659,7 @@ export default function HermesDashboard() {
         {beginnerMode && !activeModule && <HermesBeginnerNarrative />}
 
 
-        <div className="hermes-boot-layer" style={{ opacity: boot.left ? 1 : 0, transition: 'opacity .5s ease-out' }}>
+        <div className="hermes-boot-layer" inert={shipOpen || onboardingOpen || diandianOnboardingOpen} style={{ opacity: boot.left ? 1 : 0, transition: 'opacity .5s ease-out' }}>
           <HermesLeftRail
             hermesMessage={hermesMessage}
             hasOrder={lastOrder}
@@ -766,7 +766,7 @@ export default function HermesDashboard() {
           </>
         )}
 
-        <HermesOnboarding open={onboardingOpen} onClose={() => setOnboardingOpen(false)} />
+        <HermesOnboarding open={onboardingOpen && !diandianOnboardingOpen} onClose={() => setOnboardingOpen(false)} />
 
         {/* 點點助手 — 在左欄面板內部右上角 (#1198) */}
         {/* DiandianAvatar moved into left rail below */}

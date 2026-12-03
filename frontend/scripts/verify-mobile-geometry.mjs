@@ -533,7 +533,7 @@ async function runBeginnerNarrativeSheetChecks(browser, viewport, locale) {
 async function runFullExperienceChecks(browser, viewport, locale) {
   const label = `${viewport.width}x${viewport.height} ${locale} (full experience)`
   const context = await browser.newContext()
-  await context.addCookies([
+  await context.addCookies([{ name: "diandian_onboarding_done", value: "1", url: BASE_URL },
     { name: 'trustforge_hermes_locale', value: locale, url: BASE_URL },
     { name: 'trustforge_hermes_experience', value: 'full', url: BASE_URL },
   ])
@@ -542,6 +542,19 @@ async function runFullExperienceChecks(browser, viewport, locale) {
   await page.route('**/api/**', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
   await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded' })
   await page.waitForSelector('.hermes-dashboard', { state: 'visible' })
+
+  if (viewport.width <= 560) {
+    await page.locator(".hermes-mobile-nav-toggle").click()
+    const items = page.locator(".hermes-rail-controls.is-open .hermes-nav-item")
+    if (await items.count() < 2) throw new Error(`${label}: expanded navigation missing`)
+    for (const item of await items.all()) {
+      await item.scrollIntoViewIfNeeded()
+      const box = await item.boundingBox()
+      if (!box || box.width < 44 || box.height < 44) throw new Error(`${label}: navigation target below 44px`)
+      await item.click({ trial: true })
+    }
+    await items.first().scrollIntoViewIfNeeded()
+  }
 
   const result = await page.evaluate((minTarget) => {
     const out = []
@@ -565,7 +578,7 @@ async function runFullExperienceChecks(browser, viewport, locale) {
       if (r.width <= 0 || r.height <= 0) return
       const label = el.textContent?.trim() || '(nav item)'
       if (controlsBox) {
-        if (stripMode && (r.top < controlsBox.top - 1 || r.bottom > controlsBox.bottom + 1)) {
+        if (stripMode && controls.scrollHeight <= controls.clientHeight && (r.top < controlsBox.top - 1 || r.bottom > controlsBox.bottom + 1)) {
           out.push(`nav item "${label}" clipped by rail strip bounds: item top=${r.top.toFixed(1)} bottom=${r.bottom.toFixed(1)} strip top=${controlsBox.top.toFixed(1)} bottom=${controlsBox.bottom.toFixed(1)}`)
         }
         // horizontal: ≤560 the strip scrolls, so an item may sit outside the

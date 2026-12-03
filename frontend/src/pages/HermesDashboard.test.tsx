@@ -111,6 +111,7 @@ function LocaleSwitcher() {
 
 describe('HermesDashboard workspace navigation', () => {
   beforeEach(() => {
+    document.cookie = 'diandian_onboarding_done=1; path=/'
     vi.clearAllMocks()
     vi.mocked(registerAnalysisQuestion).mockResolvedValue({
       ok: true,
@@ -130,6 +131,20 @@ describe('HermesDashboard workspace navigation', () => {
       removeListener: vi.fn(),
       dispatchEvent: vi.fn(),
     })))
+  })
+
+  it('sequences first-visit tours and makes the background rail inert', async () => {
+    document.cookie = 'diandian_onboarding_done=; path=/; max-age=0'
+    const { container } = render(<MemoryRouter initialEntries={['/?qa=1&tour=1']}>
+      <HermesI18nProvider><HermesDashboard /></HermesI18nProvider>
+    </MemoryRouter>)
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+    expect(screen.getByRole('dialog', { name: '點點新手引導' })).toContainElement(document.activeElement as HTMLElement)
+    expect(container.querySelector('.hermes-onboarding')).toBeNull()
+    expect(container.querySelector('[data-region="left-rail"]')?.closest('[inert]')).not.toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '我自己逛就好' }))
+    await waitFor(() => expect(container.querySelector('.hermes-onboarding')).toContainElement(document.activeElement as HTMLElement))
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
   })
 
   it('keeps Analyze workspace open after top-bar click', async () => {
