@@ -113,3 +113,27 @@ it.each(['/%61nalyze', '/analyze/unknown'])('#938 core route matching for %s', a
   const { container } = render(<MemoryRouter initialEntries={[path]}><HermesI18nProvider><Header /></HermesI18nProvider></MemoryRouter>)
   expect(container.querySelector('a[href="/analyze"]')!.getAttribute('aria-current')).toBe(path === '/%61nalyze' ? 'page' : null)
 })
+
+
+it.each([
+  { locale: 'zh-TW', core: '核心功能', monitoring: '監控', secondary: '次要工具與設定' },
+  { locale: 'en', core: 'Core', monitoring: 'Monitoring', secondary: 'Tools and settings' },
+])('#938 exposes visible and accessible tiers in $locale', async ({ locale, core, monitoring, secondary }) => {
+  const previous = document.cookie.split('; ').find((item) => item.startsWith('trustforge_hermes_locale='))?.split('=')[1]
+  document.cookie = `trustforge_hermes_locale=${locale}; path=/`
+  try {
+    vi.resetModules()
+    const { default: Header } = await import('./Header')
+    const { HermesI18nProvider } = await import('../hermes/hermesI18n')
+    const { container } = render(<MemoryRouter initialEntries={['/status']}><HermesI18nProvider><Header /></HermesI18nProvider></MemoryRouter>)
+    expect(container.querySelector('#header-nav-core')).toHaveTextContent(core)
+    expect(container.querySelector('#header-nav-monitoring')).toHaveTextContent(monitoring)
+    expect(container.querySelector('#header-nav-secondary')).toHaveTextContent(secondary)
+    expect(container.querySelector('a[href="/analyze"]')).toHaveAccessibleDescription(core)
+    expect(container.querySelector('a[href="/status"]')).toHaveAccessibleDescription(monitoring)
+    expect(container.querySelector('a[href="/settings"]')).toHaveAccessibleDescription(secondary)
+    expect(container.querySelector('a[href="/plan"]')).toHaveAccessibleDescription(core)
+  } finally {
+    document.cookie = previous ? `trustforge_hermes_locale=${previous}; path=/` : 'trustforge_hermes_locale=; path=/; max-age=0'
+  }
+})

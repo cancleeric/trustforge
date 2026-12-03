@@ -1,5 +1,5 @@
-import { WORKSPACE_NAVIGATION } from '../lib/workspaceNavigation'
-import { useEffect, useState, type ReactNode } from 'react'
+import { CONTEXTUAL_NAVIGATION, WORKSPACE_NAVIGATION, navigationGroup, navigationGroupLabel, type NavigationGroup } from '../lib/workspaceNavigation'
+import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import { Link, useMatch } from 'react-router-dom'
 import ThemeToggle from './ThemeToggle'
 import { getHealth } from '../lib/endpoints'
@@ -13,13 +13,13 @@ const BUNDLE_GIT_SHA_SHORT = import.meta.env.VITE_BUNDLE_GIT_SHA_SHORT || BUNDLE
 
 function UtilityLink({ to, className, children }: { to: string; className: string; children: ReactNode }) {
   const match = useMatch({ path: to, end: true })
-  return <Link to={to} className={className} aria-current={match ? 'page' : undefined}>{children}</Link>
+  return <Link to={to} className={className} data-nav-group={navigationGroup(to)} aria-describedby="header-nav-secondary" aria-current={match ? 'page' : undefined}>{children}</Link>
 }
 
-function WorkspaceLink({ to, label, group }: { to: string; label: string; group: string }) {
+function WorkspaceLink({ to, label, group }: { to: string; label: string; group: NavigationGroup }) {
   const active = Boolean(useMatch({ path: to, end: true }))
   return (
-    <Link to={to} data-nav-group={group} aria-current={active ? 'page' : undefined}
+    <Link to={to} data-nav-group={group} aria-describedby={`header-nav-${group}`} aria-current={active ? 'page' : undefined}
       className={`relative flex min-h-[24px] items-center whitespace-nowrap px-2 py-1 font-mono text-xs no-underline xl:h-full ${active ? 'text-tf-link' : 'text-tf-muted hover:text-tf-text'}`}
       style={active ? { textShadow: '0 0 8px rgba(77,216,224,.45)' } : {}}>
       {label}
@@ -38,8 +38,8 @@ export default function Header() {
     : 'Backend unversioned'
   const isVersionDegraded = isFrontendUnversioned || isBundleShaMissing || !backendVersion || /^dev\b/.test(backendVersion)
   const navItems = [
-    { to: '/', label: 'HERMES', group: 'core' },
-    { to: '/plan', label: locale === 'zh-TW' ? '規劃' : 'PLAN', group: 'core' },
+    { to: '/', label: 'HERMES', group: 'core' as const },
+    ...CONTEXTUAL_NAVIGATION.map((item) => ({ to: item.to, label: locale === 'zh-TW' ? item.zh : item.en, group: item.group })),
     ...WORKSPACE_NAVIGATION.map((item) => ({ ...item, label: t(item.label) })),
   ]
 
@@ -83,8 +83,11 @@ export default function Header() {
           直接可見；xl（1280）以上才維持單列 nowrap。斷點取 xl 而非 lg：lg=1024 時
           英文標籤在 1024x420 實測仍被擠到點不到。 */}
       <nav aria-label={t('mainNav')} className="flex w-full min-w-0 flex-wrap items-center gap-1 xl:w-auto xl:flex-1 xl:flex-nowrap xl:items-stretch xl:overflow-x-auto">
-        {navItems.map((item) => (
-          <WorkspaceLink key={item.to} to={item.to} label={item.label} group={item.group} />
+        {navItems.map((item, index) => (
+          <Fragment key={item.to}>
+            {(index === 0 || navItems[index - 1].group !== item.group) && <span id={`header-nav-${item.group}`} className="self-center whitespace-nowrap px-1 font-mono text-xs text-tf-muted">{navigationGroupLabel(item.group, locale)}</span>}
+            <WorkspaceLink to={item.to} label={item.label} group={item.group} />
+          </Fragment>
         ))}
       </nav>
 
@@ -99,6 +102,7 @@ export default function Header() {
       <button type="button" aria-label={t('language')} onClick={() => setLocale(locale === 'zh-TW' ? 'en' : 'zh-TW')} className="self-center rounded border border-tf-border bg-transparent px-2 py-1 font-mono text-xs text-tf-muted hover:text-tf-text">
         {locale === 'zh-TW' ? 'EN' : '繁中'}
       </button>
+      <span id="header-nav-secondary" className="self-center font-mono text-xs text-tf-muted">{navigationGroupLabel('secondary', locale)}</span>
       <UtilityLink to="/asset-context" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         {t('hdrAssetContext')}
       </UtilityLink>
