@@ -24,6 +24,8 @@ Backend候選：`deploy/Dockerfile.gcp`，由repo根目錄作build context，只
 
 Backend `PORT` 預設8080。`TRUSTFORGE_PUBLIC_ORIGIN` 必須設定為前端的精確HTTPS origin（無尾端斜線或路徑）；proxy保留Origin，不能信任來自客戶端的Forwarded header來繞過檢查。CLI的無Origin請求仍可使用。DSN只由部署的SecretRef供repository讀取，不寫入映像、CLI、前端bundle或一般日誌。
 
+Web 容器的 `BACKEND_URL` 使用私有 API 的 Cloud Run 服務 HTTPS origin（無尾端斜線或路徑）。部署使用專用 Web service account，僅對該 API 服務授予 Cloud Run Invoker。Web 以該帳號向 Cloud Run metadata 取得短效 ID token，audience 為 API origin。公開的 Web 只代理上述四個 API 操作，CLI 也以 Web HTTPS origin 呼叫。部署後從 Web 和 CLI 驗證手動流程，並確認未授權的直接 API 請求被拒絕。[Cloud Run 服務間認證](https://docs.cloud.google.com/run/docs/authenticating/service-to-service)
+
 API缺少DB設定、DB中斷、schema未就緒或commit失敗均fail closed，**不fallback SQLite／JSONL／記憶體**。API與CLI不可使用owner角色；DB建庫、三層權限與migration不由此入口執行。
 
 首版公開准入固定上限：整個DB最多1000筆、每分鐘最多30筆，每筆JSON最多256KiB；以同一PostgreSQL交易中的advisory lock序列化跨instance的准入。達上限回429，不自動刪除舊資料或擴容。這是有界手動驗證服務，不是無限儲存。啟動亦拒絕app擁有DB／schema／table或繼承其owner角色，拒絕CREATE／TEMP及高權旗標；仍須正式DB驗收證實三層負向權限。
