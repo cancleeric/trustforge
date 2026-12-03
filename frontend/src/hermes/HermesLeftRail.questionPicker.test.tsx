@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { MemoryRouter } from 'react-router-dom'
 import { HermesI18nProvider } from './hermesI18n'
 import HermesLeftRail from './HermesLeftRail'
+
+beforeEach(() => {
+  Object.defineProperty(window, 'matchMedia', { configurable: true, value: vi.fn().mockReturnValue({ matches: true }) })
+})
 
 describe('#823 Hermes task question picker', () => {
   it('fills the existing textarea once and never submits', () => {
@@ -112,16 +116,21 @@ describe('#938 workspace navigation contract', () => {
     fireEvent.click(current[0])
     expect(onModuleSelect).toHaveBeenCalledWith(activeModule)
     expect(onSubmit).not.toHaveBeenCalled()
-    expect(container.querySelector('a[href="/plan"]')).toBeTruthy()
     expect(container.querySelectorAll('[data-nav-group="monitoring"]')).toHaveLength(2)
   })
 })
 
 
-it('#938 opens planning without reloading the document', async () => {
-  render(<MemoryRouter><Routes><Route path="/" element={<HermesI18nProvider><HermesLeftRail hermesMessage="" hasOrder={false} focus="risk" coin="BTC" query="" submitLabel="送出" onQuery={vi.fn()} onSubmit={vi.fn()} /></HermesI18nProvider>} /><Route path="/plan" element={<h1>Planning route reached</h1>} /></Routes></MemoryRouter>)
-  const link = screen.getByRole('link', { name: '規劃' })
-  expect(link.getAttribute('data-description')).toBeTruthy()
-  fireEvent.click(link)
-  expect(await screen.findByText('Planning route reached')).toBeTruthy()
+it('#947 exposes navigation disclosure and closes on Escape', () => {
+  const { container } = render(<MemoryRouter><HermesI18nProvider><HermesLeftRail hermesMessage="" hasOrder={false} focus="risk" coin="BTC" query="" submitLabel="送出" onQuery={vi.fn()} onSubmit={vi.fn()} /></HermesI18nProvider></MemoryRouter>)
+  const trigger = container.querySelector('.hermes-mobile-nav-toggle')!
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  fireEvent.click(trigger)
+  expect(trigger).toHaveAttribute('aria-expanded', 'true')
+  const nav = container.querySelector('#hermes-workspace-navigation')!
+  expect(nav.classList.contains('is-open')).toBe(true)
+  fireEvent.keyDown(nav, { key: 'Escape' })
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  expect(nav.classList.contains('is-open')).toBe(false)
+  expect(document.activeElement).toBe(trigger)
 })
