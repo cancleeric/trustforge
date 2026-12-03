@@ -31,7 +31,9 @@ export const SECONDARY_NAVIGATION = [
 ] as const
 
 // These remain contextual actions, not routes or authorization decisions.
-export const DASHBOARD_SECONDARY_ACTIONS = ['beginner-mode', 'reduced-motion', 'ship-dialog', 'assistant'] as const
+export const DASHBOARD_SECONDARY_ACTIONS = ['beginner-mode', 'reduced-motion', 'ship-dialog'] as const
+// Assistant remains an independently positioned contextual launcher, not a menu item.
+export const DASHBOARD_CONTEXTUAL_ACTIONS = ['assistant'] as const
 
 export function navigationGroupLabel(group: NavigationGroup, locale: 'zh-TW' | 'en') {
   return NAVIGATION_GROUP_LABELS[group][locale]

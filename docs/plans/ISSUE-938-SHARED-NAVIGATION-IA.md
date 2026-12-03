@@ -11,10 +11,11 @@ The shared registry is frontend/src/lib/workspaceNavigation.ts.
 | Secondary | Asset context, Settings, Peer metrics | Existing Header utility routes |
 | Secondary | Help | Header route / existing dashboard help dialog |
 | Secondary | Goals, Carbon | Existing dashboard tools (Goals dialog / Carbon route) |
-| Secondary actions | Beginner mode, reduced motion, ship tools, assistant | Existing dashboard controls, not routes |
+| Secondary actions | Beginner mode, reduced motion, ship tools | Existing dashboard controls, not routes |
+| Contextual assistant | Assistant | Independently positioned launcher outside the navigation menu |
 
 Header and dashboard show localized Core and Monitoring tier labels. Header
-utility links and dashboard contextual controls are visibly under the localized
+utility links and dashboard secondary controls are visibly under the localized
 secondary-tools label. Links/buttons reference those labels through
 aria-describedby; dashboard purpose descriptions remain present too. DOM
 metadata alone is not the tier presentation.
@@ -38,6 +39,9 @@ existing dashboard action. Existing route definitions and query/deep-link
 semantics are unchanged. No per-pair reachability to every contextual tool is
 invented as a new guarantee.
 
-Mobile drawer/chrome/scroll redesign remains #947. Tier markers use the existing
-rail-group styling and Fragments, not new layout wrappers, preserving the
-existing mobile strip geometry until #947 is integrated.
+Mobile drawer/chrome/scroll redesign remains #947. Tier markers remain visible
+in the existing mobile strip, using Fragments rather than new layout wrappers.
+The standalone Header gives primary navigation its own wrapping row at every
+width so tier labels cannot squeeze its last link out of view. Assistant keeps
+its existing independent contextual position rather than pretending to be an
+item inside the secondary menu.

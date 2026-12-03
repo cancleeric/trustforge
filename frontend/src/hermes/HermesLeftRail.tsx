@@ -190,8 +190,7 @@ export default function HermesLeftRail({
             hover 沒反應、選中只有一層極淡底色，下面五顆開關又是三種不同外觀的
             9px 小膠囊，掃過去像散落的標籤。這裡補上兩個分組標題（功能／設定），
             CSS 端把兩組都排成等節奏的整列列項、選中列加左側指示條。
-            ⚠️ ≤560px 這一區會被抽成頂欄下的橫向控制條，標題在那裡是純浪費寬度，
-            已在 hermes.css 的 N70/N71 手機段落 `display:none`。 */}
+            ≤560px 保留橫向控制條與可見分組；抽屜與捲動重設由 #947 處理。 */}
         <p id="home-nav-core" className="hermes-rail-group">{navigationGroupLabel('core', locale)}</p>
         <button type="button" className="hermes-nav-item" onClick={onHome} aria-describedby="home-nav-core" aria-pressed={activeModule === null} aria-current={activeModule === null ? 'page' : undefined}>
           {t('homeAria')}
@@ -235,9 +234,10 @@ export default function HermesLeftRail({
             「取代」不是「補充」可見文字——螢幕閱讀器唸到的名稱跟眼睛看到的
             「動態」對不上，語音操作使用者照著唸也點不到（WCAG 2.5.3 Label in
             Name）。狀態交給 aria-pressed，動作提示留在 title。 */}
-        <button type="button" className="hermes-mode-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary" onClick={onReducedMotionToggle} aria-pressed={reducedMotion} title={reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}>
+        <button type="button" className="hermes-mode-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary home-nav-motion-hint" onClick={onReducedMotionToggle} aria-pressed={reducedMotion} title={reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}>
           {reducedMotion ? t('dynamicOff') : t('dynamicOn')}
         </button>
+        <span id="home-nav-motion-hint" hidden>{reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}</span>
         <button type="button" className="hermes-help-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary" onClick={onHelp} aria-label={t('openBeginnerHelp')}>{t('helpToggle')}</button>
         {/* N70（CEO：「一樣改到左邊選單，上方只留狀態」）：艦體升級原本只在完整
             模式出現。跟導覽同一個道理——能按的一律留在左軌，新手模式減的是

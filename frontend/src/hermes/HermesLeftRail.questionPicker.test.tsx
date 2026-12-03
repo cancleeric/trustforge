@@ -131,6 +131,10 @@ it.each([
     const purpose = container.querySelector('#home-nav-description-status')!.textContent!
     expect(controls[0]).toHaveAccessibleDescription(new RegExp(purpose))
     expect(container.querySelector('button[data-nav-group="secondary"]')).toHaveAccessibleDescription(secondary)
+    const motionHint = container.querySelector('#home-nav-motion-hint')!
+    const motion = container.querySelector('button[aria-describedby~="home-nav-motion-hint"]')!
+    expect(motion).toHaveAccessibleDescription(`${secondary} ${motionHint.textContent}`)
+    expect(motion).toHaveAttribute('aria-pressed', 'false')
   } finally {
     document.cookie = previous ? `trustforge_hermes_locale=${previous}; path=/` : 'trustforge_hermes_locale=; path=/; max-age=0'
   }

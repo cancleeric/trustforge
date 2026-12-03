@@ -72,17 +72,9 @@ export default function Header() {
         </span>
       </Link>
 
-      {/* N35: 這支 nav 原本是 header 裡唯一帶 `min-w-0 flex-1` 的子項，於是成為
-          唯一的收縮受害者——logo、版號徽章、EN 鈕、4 條次要連結、主題切換都不縮，
-          擠到 320–768px 時 nav 只剩 30–63px 可視寬（內容需 339px），6 條主導航有 5
-          條看不到，且 `overflow-x-auto` 在此寬度不長 scrollbar（實測 scrollbar=0），
-          使用者根本不知道有導航可滾。改成 xl 以下 `w-full` 自成一列（flex-wrap 下
-          100% 寬無法與人共行），寬螢幕才回到原本的 flex-1 行為。 */}
-      {/* 320px 下 6 條連結共需 339px，只靠 overflow-x-auto 的話最後一條「成本」落在
-          x=355（實測點不到，得先橫滾才知道它存在）。窄寬度改成可換行，讓 6 條全部
-          直接可見；xl（1280）以上才維持單列 nowrap。斷點取 xl 而非 lg：lg=1024 時
-          英文標籤在 1024x420 實測仍被擠到點不到。 */}
-      <nav aria-label={t('mainNav')} className="flex w-full min-w-0 flex-wrap items-center gap-1 xl:w-auto xl:flex-1 xl:flex-nowrap xl:items-stretch xl:overflow-x-auto">
+      {/* Primary navigation owns a wrapping row at every width; tier labels
+          must not squeeze any core link behind horizontal scrolling. */}
+      <nav aria-label={t('mainNav')} className="flex w-full min-w-0 flex-wrap items-center gap-1">
         {navItems.map((item, index) => (
           <Fragment key={item.to}>
             {(index === 0 || navItems[index - 1].group !== item.group) && <span id={`header-nav-${item.group}`} className="self-center whitespace-nowrap px-1 font-mono text-xs text-tf-muted">{navigationGroupLabel(item.group, locale)}</span>}
