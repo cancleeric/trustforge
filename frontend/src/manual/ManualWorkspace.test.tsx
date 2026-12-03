@@ -86,7 +86,8 @@ describe('manual-only workspace', () => {
     expect(screen.getByText('獨立來源A')).toBeInTheDocument()
     expect(screen.getByDisplayValue('目前未提交來源')).toBeInTheDocument()
     expect(screen.getByText(/任何知道分析識別碼的人/)).toBeInTheDocument()
-    expect(fetcher.mock.calls[1][0]).toBe(`/api/manual/runs/${run.run_id}`)
+    expect(fetcher.mock.calls[1][0]).toBe('/api/manual/runs/result')
+    expect(fetcher.mock.calls[1][1]?.headers).toEqual({ 'X-TrustForge-Run-Id': run.run_id })
   })
 
   it('rejects an invalid readback id without a backend request', async () => {

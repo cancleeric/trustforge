@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 MAX_BODY_BYTES = 128 * 1024
+RESULT_PATH = "/api/manual/runs/result"
+RUN_ID_HEADER = "X-TrustForge-Run-Id"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -39,12 +41,17 @@ def validate_base_url(value: str) -> str:
     return value.rstrip("/")
 
 
-def request_json(base_url: str, path: str, payload: dict | None = None) -> dict:
+def request_json(base_url: str, path: str, payload: dict | None = None, *, run_id: str | None = None) -> dict:
     base_url = validate_base_url(base_url)
     data = None if payload is None else json.dumps(payload, allow_nan=False).encode("utf-8")
     if data is not None and len(data) > MAX_BODY_BYTES:
         raise ValueError("input exceeds 128 KiB")
-    request = Request(base_url + path, data=data, headers={"Accept": "application/json", "Content-Type": "application/json"})
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if run_id is not None:
+        if str(uuid.UUID(run_id)) != run_id:
+            raise ValueError("run_id must be a canonical UUID")
+        headers[RUN_ID_HEADER] = run_id
+    request = Request(base_url + path, data=data, headers=headers)
     try:
         with build_opener(NoRedirect()).open(request, timeout=20) as response:
             body = response.read(1024 * 1024 + 1)
@@ -74,9 +81,7 @@ def main(argv=None) -> int:
         if args.command == "health":
             result = request_json(args.url, "/health")
         elif args.command == "get":
-            if str(uuid.UUID(args.run_id)) != args.run_id:
-                raise ValueError("run_id must be a canonical UUID")
-            result = request_json(args.url, "/api/manual/runs/" + args.run_id)
+            result = request_json(args.url, RESULT_PATH, run_id=args.run_id)
         else:
             with args.input.open("rb") as handle:
                 raw = handle.read(MAX_BODY_BYTES + 1)

@@ -15,7 +15,7 @@ import pytest
 
 from trustforge.manual_client import main as client_main, request_json, validate_base_url
 from trustforge.manual_service import score_run
-from trustforge.manual_web import MAX_BODY_BYTES, make_server
+from trustforge.manual_web import MAX_BODY_BYTES, main as web_main, make_server
 
 
 class InjectedStore:
@@ -81,7 +81,7 @@ def test_http_submit_readback_and_cli_share_one_api(runtime, tmp_path, capsys):
     assert result["persisted"] is True
     assert result["llm_used"] is False
     assert result["mode"] == "manual_rules"
-    assert request_json(base, "/api/manual/runs/" + result["run_id"]) == result
+    assert request_json(base, "/api/manual/runs/result", run_id=result["run_id"]) == result
     assert len(store.rows) == 1
     input_file = tmp_path / "manual.json"
     input_file.write_text(json.dumps(payload()))
@@ -140,8 +140,24 @@ def test_bad_requests_never_persist(runtime, body, headers, expected):
 
 
 def test_opaque_read_validation_and_missing_result(runtime):
-    assert raw_request(runtime, "GET", "/api/manual/runs/not-a-uuid")[0] == 400
-    assert raw_request(runtime, "GET", "/api/manual/runs/" + str(uuid.uuid4()))[0] == 404
+    path = "/api/manual/runs/result"
+    run_id = str(uuid.uuid4())
+    assert raw_request(runtime, "GET", path)[0] == 400
+    assert raw_request(runtime, "GET", path, headers={"X-TrustForge-Run-Id": "not-a-uuid"})[0] == 400
+    assert raw_request(runtime, "GET", path, headers={"X-TrustForge-Run-Id": run_id})[0] == 404
+    assert raw_request(runtime, "GET", "/api/manual/runs/" + run_id)[0] == 404
+    assert raw_request(runtime, "GET", path + "?run_id=" + run_id)[0] == 404
+
+
+@pytest.mark.parametrize("origin", ["", "https://manual.example:invalid", "https://manual.example:443",
+                                     "https://manual.example/", "https://manual.example?", "http://manual.example"])
+def test_production_entry_rejects_missing_or_noncanonical_origin_before_connecting(monkeypatch, origin):
+    monkeypatch.setenv("TRUSTFORGE_PUBLIC_ORIGIN", origin)
+    def must_not_connect(*args, **kwargs):
+        raise AssertionError("API must reject invalid Origin configuration before opening the repository")
+    monkeypatch.setattr("trustforge.manual_web.make_server", must_not_connect)
+    with pytest.raises(SystemExit, match="exact HTTPS origin"):
+        web_main()
 
 
 @pytest.mark.parametrize("url", ["http://example.com", "https://user:pass@example.com", "file:///tmp/file", "https://example.com/private", "https://example.com?token=x", "https://example.com#fragment"])

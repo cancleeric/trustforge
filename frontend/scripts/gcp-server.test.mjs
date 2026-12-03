@@ -74,9 +74,10 @@ test('targets the private service and forwards only the request contract', async
 test('reuses one identity fetch across concurrent reads and preserves CLI requests without Origin', async t => {
   const { requests, url } = await start(t)
   const id = '90e5c137-0df6-4861-9359-da38fa091810'
-  const paths = ['/health', '/api/capabilities', '/api/manual/runs/' + id]
+  const paths = ['/health', '/api/capabilities', '/api/manual/runs/result']
   await Promise.all(paths.map(async path => {
-    const result = await fetch(url + path)
+    const headers = path.endsWith('/result') ? { 'X-TrustForge-Run-Id': id } : {}
+    const result = await fetch(url + path, { headers })
     assert.equal(result.status, 200)
     assert.equal((await result.json()).path, path)
   }))
@@ -84,6 +85,9 @@ test('reuses one identity fetch across concurrent reads and preserves CLI reques
   assert.equal(identity.url.hostname, 'metadata.google.internal')
   assert.equal(reads.length, 3)
   assert.ok(reads.every(read => read.url.origin === backend && !read.headers.has('origin')))
+  const resultRequest = reads.find(read => read.url.pathname.endsWith('/result'))
+  assert.equal(resultRequest.headers.get('x-trustforge-run-id'), id)
+  assert.ok(!resultRequest.url.href.includes(id))
 })
 
 test('disallowed methods, paths and oversized bodies never call identity or API', async t => {
@@ -91,6 +95,7 @@ test('disallowed methods, paths and oversized bodies never call identity or API'
   for (const path of ['/api', '/api/admin', '/api/manual/runs/not-a-uuid', '/health?probe=other']) {
     assert.equal((await fetch(url + path)).status, 404)
   }
+  assert.equal((await fetch(url + '/api/manual/runs/result')).status, 400)
   assert.equal((await fetch(url + '/api/manual/runs', { method: 'DELETE' })).status, 404)
   const headers = { 'Content-Type': 'application/json' }
   const large = 'x'.repeat(128 * 1024 + 1)

@@ -87,5 +87,7 @@ export async function submitRun(input: ManualInput): Promise<ManualRun> {
 
 export async function readRun(id: string): Promise<ManualRun> {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) throw new Error('請輸入有效的分析識別碼（小寫 UUID）。')
-  return checkedRun(await request(`/api/manual/runs/${encodeURIComponent(id)}`))
+  return checkedRun(await request('/api/manual/runs/result', {
+    headers: { 'X-TrustForge-Run-Id': id },
+  }))
 }

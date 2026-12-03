@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import uuid
@@ -14,6 +15,9 @@ from ._version import VERSION
 
 MAX_BODY_BYTES = 128 * 1024
 MAX_CONNECTIONS = 16
+RESULT_PATH = "/api/manual/runs/result"
+RUN_ID_HEADER = "X-TrustForge-Run-Id"
+ORIGIN_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 CAPABILITIES = {
     "mode": "manual_rules", "manual_scoring": True,
     "llm": False, "background_work": False,
@@ -90,10 +94,12 @@ class ManualHandler(BaseHTTPRequestHandler):
             except Exception:
                 return self._reply(503, {"status": "not_ready", "database": "unavailable", "mode": "manual_rules", "version": VERSION})
             return self._reply(200, {"status": "ok", "database": "postgresql", "mode": "manual_rules", "version": VERSION})
-        prefix = "/api/manual/runs/"
-        if not self.path.startswith(prefix):
+        if self.path != RESULT_PATH:
             return self._error(404, "route_not_enabled")
-        raw_id = self.path[len(prefix):]
+        ids = self.headers.get_all(RUN_ID_HEADER, [])
+        if len(ids) != 1 or len(ids[0]) != 36:
+            return self._error(400, "invalid_run_id")
+        raw_id = ids[0]
         try:
             if str(uuid.UUID(raw_id)) != raw_id:
                 raise ValueError()
@@ -166,10 +172,16 @@ def make_server(address, repository=None, scorer=None, *, public_origin=""):
 
 def main():
     origin = os.getenv("TRUSTFORGE_PUBLIC_ORIGIN", "").strip()
-    if origin:
+    try:
         parsed = urlsplit(origin)
-        if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
-            raise SystemExit("TRUSTFORGE_PUBLIC_ORIGIN must be an exact HTTPS origin")
+        host = parsed.hostname or ""
+        port = parsed.port
+        canonical = f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
+        valid = bool(ORIGIN_HOST.fullmatch(host)) and port != 0 and origin == canonical
+    except ValueError:
+        valid = False
+    if not valid:
+        raise SystemExit("TRUSTFORGE_PUBLIC_ORIGIN must be an exact HTTPS origin")
     try:
         server = make_server(("0.0.0.0", int(os.getenv("PORT", "8080"))), public_origin=origin)
     except Exception:

@@ -13,7 +13,7 @@
 - `GET /health`：含 version、mode、PostgreSQL readiness；DB／必要資料結構未就緒回503，不自動初始化。
 - `GET /api/capabilities`：誠實回傳 manual scoring 開啟、LLM／background work／legacy analysis 關閉。
 - `POST /api/manual/runs`：`application/json`、body最大128KiB，資料持久化成功後才回201及 `persisted=true`。
-- `GET /api/manual/runs/<UUID>`：讀回同一結果，不提供公開全庫listing。結果ID是存取能力連結，請勿公開包含敏感資料的輸入或ID。
+- `GET /api/manual/runs/result` 使用 `X-TrustForge-Run-Id` 標頭讀回單筆結果。UUID 具讀取權限，因此只放在標頭並從 Cloud Run 自動請求日誌記錄的 URL 排除。請勿公開包含敏感資料的輸入或 ID。[Cloud Logging 請求 URL 欄位](https://docs.cloud.google.com/logging/docs/reference/v2/rest/v2/LogEntry#HttpRequest)
 - 未開放路由回404，不轉交舊系統；跨來源POST拒絕，不開放CORS。
 
 輸入概念：`{coin, query, claims:[{text, document:{kind, source, text, timestamp, url}, independent_sources:[]}]}`。來源URL只記錄，**不抓取**。輸入驗證與上限由共用manual service執行。
@@ -22,7 +22,7 @@
 
 Backend候選：`deploy/Dockerfile.gcp`，由repo根目錄作build context，只包含kernel與manual模組，使用非root帳號。依賴固定為官方PyPI已有的 `psycopg[binary]==3.2.13`；不安裝完整舊應用與AWS SDK。Frontend以獨立映像提供同源proxy。
 
-Backend `PORT` 預設8080。`TRUSTFORGE_PUBLIC_ORIGIN` 必須設定為前端的精確HTTPS origin（無尾端斜線或路徑）；proxy保留Origin，不能信任來自客戶端的Forwarded header來繞過檢查。CLI的無Origin請求仍可使用。DSN只由部署的SecretRef供repository讀取，不寫入映像、CLI、前端bundle或一般日誌。
+Backend 的 `PORT` 預設 8080。`TRUSTFORGE_PUBLIC_ORIGIN` 必須設定為前端的精確 HTTPS origin，缺少或與瀏覽器序列化格式不一致時 API 拒絕啟動。代理保留 Origin 與 Sec-Fetch-Site。CLI 保留無 Origin 的呼叫路徑。由部署將 SecretRef 掛載成 DSN 檔案，並把檔案路徑設定為 `TRUSTFORGE_DATABASE_DSN_FILE`。Secret 明文只由 API 容器讀取。
 
 Web 容器的 `BACKEND_URL` 使用私有 API 的 Cloud Run 服務 HTTPS origin（無尾端斜線或路徑）。部署使用專用 Web service account，僅對該 API 服務授予 Cloud Run Invoker。Web 以該帳號向 Cloud Run metadata 取得短效 ID token，audience 為 API origin。公開的 Web 只代理上述四個 API 操作，CLI 也以 Web HTTPS origin 呼叫。部署後從 Web 和 CLI 驗證手動流程，並確認未授權的直接 API 請求被拒絕。[Cloud Run 服務間認證](https://docs.cloud.google.com/run/docs/authenticating/service-to-service)
 
@@ -34,7 +34,7 @@ API缺少DB設定、DB中斷、schema未就緒或commit失敗均fail closed，**
 
 ## 發布前驗收（尚待執行，不是上線證據）
 
-1. 經正式授權與備份驗還原，確認共用PostgreSQL instance內的獨立DB與owner/app/readonly分離。
+1. 經正式授權及 Cloud SQL 原生按需備份與還原驗證，確認共用 PostgreSQL instance 內的獨立 DB 與 owner/app/readonly 分離。
 2. API/CLI同一輸入評分一致；commit成功後讀回，換instance後仍能取得結果。
 3. DB斷線回503、app拒DDL、readonly拒寫、跨DB拒絕。
 4. 真實桌面／手機檢查輸入、錯誤、結果、限制標示；啟動與操作都不呼叫LLM或啟動背景工作。

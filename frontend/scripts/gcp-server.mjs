@@ -7,7 +7,9 @@ const maxBody = 128 * 1024
 const maxResponse = 1024 * 1024
 const metadataEndpoint = 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity'
 const cloudRunOrigin = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+run\.app$/
-const resultPath = /^\/api\/manual\/runs\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+const resultPath = '/api/manual/runs/result'
+const runIdHeader = 'x-trustforge-run-id'
+const runIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const mimeTypes = {
   '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
@@ -74,11 +76,16 @@ async function readBounded(stream, limit) {
 
 async function proxyRequest(request, response, path, backend, getToken, fetchRequest) {
   const allowed = request.method === 'GET'
-    && (path === '/health' || path === '/api/capabilities' || resultPath.test(path))
+    && (path === '/health' || path === '/api/capabilities' || path === resultPath)
   const submit = request.method === 'POST' && path === '/api/manual/runs'
   if (!allowed && !submit) return sendJson(response, 404, 'not_found')
 
   const headers = new Headers({ Accept: 'application/json' })
+  if (path === resultPath) {
+    const runId = request.headers[runIdHeader]
+    if (!runIdPattern.test(runId ?? '')) return sendJson(response, 400, 'invalid_run_id')
+    headers.set(runIdHeader, runId)
+  }
   let body
   if (submit) {
     const contentType = request.headers['content-type'] ?? ''

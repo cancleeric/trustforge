@@ -62,6 +62,24 @@ def test_missing_relation_is_not_initialized():
     assert conn.execute.call_args.args[0].startswith("SELECT")
 
 
+@pytest.mark.parametrize("readiness", [(True, True, True), (False, True, True),
+                                        (True, False, True), (True, True, False)])
+def test_readiness_requires_expected_types_and_write_privilege_without_writes(readiness):
+    conn = connection()
+    conn.execute.side_effect = [
+        Mock(fetchone=Mock(return_value=IDENTITY)),
+        Mock(fetchone=Mock(return_value=readiness)),
+    ]
+    repo = PostgresRunRepository(lambda: conn)
+    if all(readiness):
+        assert repo.check_ready() is True
+    else:
+        with pytest.raises(RuntimeError, match="schema or write access"):
+            repo.check_ready()
+    assert all(call.args[0].startswith("SELECT") for call in conn.execute.call_args_list)
+    assert "has_column_privilege" in conn.execute.call_args.args[0]
+
+
 @pytest.mark.parametrize("counts", [(1000, 0), (1, 30)])
 def test_global_admission_denies_before_insert(counts):
     from trustforge.manual_postgres import StorageLimitError

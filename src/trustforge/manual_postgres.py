@@ -69,7 +69,14 @@ class PostgresRunRepository:
     def check_ready(self):
         with self._connect() as connection:
             self._identity(connection)
-            connection.execute("SELECT run_id, record FROM trustforge.manual_runs LIMIT 0")
+            readiness = connection.execute(
+                "SELECT pg_typeof((SELECT run_id FROM trustforge.manual_runs LIMIT 0)) = 'uuid'::regtype, "
+                "pg_typeof((SELECT record FROM trustforge.manual_runs LIMIT 0)) = 'jsonb'::regtype, "
+                "has_column_privilege(current_user, 'trustforge.manual_runs', 'run_id', 'INSERT') "
+                "AND has_column_privilege(current_user, 'trustforge.manual_runs', 'record', 'INSERT')"
+            ).fetchone()
+            if readiness != (True, True, True):
+                raise RuntimeError("PostgreSQL manual-run schema or write access is not ready")
         return True
 
     def save_run(self, record):
