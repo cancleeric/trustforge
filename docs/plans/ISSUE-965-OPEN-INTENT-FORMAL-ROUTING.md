@@ -135,11 +135,121 @@ A provider plan never becomes executable merely because its JSON is valid.
 
 ## 5. Receipts, states and safe failures
 
-#966 must define strict typed response variants before implementation. An
-accepted receipt retains #957's receipt_id/question_id/job_id and immutable
-replay semantics and adds the explicit version discriminator. Public responses
-must not echo the raw question, caller/key/fingerprint HMAC, secret, internal
-path or raw provider error. Logs follow #943 allowlists.
+### 5.1 Closed receipt response
+
+The following new response type is normative, not left for #966 to invent.
+Every object at every nesting level is closed (`additionalProperties: false`),
+all shown keys are required, and unknown or duplicate keys are invalid. Legacy
+v1 responses are unchanged. The new type is separate from the existing
+`FormalRunReceipt` dataclass, which currently accepts only the v1 literals;
+#966 must add a versioned serializer/type rather than relabel an old record.
+
+HTTP 202 body (new admission and exact replay use the identical shape):
+
+```json
+{
+  "ok": true,
+  "data": {
+    "schema_version": "open-question-receipt/v1",
+    "contract_version": "open-question/v1",
+    "receipt_id": "frc_example",
+    "question_id": "q_example",
+    "job_id": "job_example",
+    "result_id": null,
+    "state": "accepted",
+    "origin": "manual",
+    "disposition": "created",
+    "locale": "zh-Hant",
+    "created_at": "2026-12-03T00:00:00Z",
+    "expires_at": null,
+    "fingerprint_version": "open-question/v1"
+  }
+}
+```
+
+`ok` is literal true. `schema_version`, `contract_version`, `origin` and
+`fingerprint_version` are exactly the shown literals. `receipt_id`,
+`question_id` and non-null `result_id` are strings matching #957's safe-id
+pattern `^[A-Za-z][A-Za-z0-9._:-]{0,127}$`; `job_id` uses the colon-free subset
+`^[A-Za-z][A-Za-z0-9._-]{0,127}$` because it is the formal claim run scope.
+`result_id` is a safe-id string or null. `state` is exactly `accepted` or
+`execution_uncertain`; it is never rewritten to runtime progress.
+`disposition` is `created|reused|relocalized|fresh-created`. `locale` is the
+normalized #957 narrative locale `zh-Hant|en` (request zh-TW maps to zh-Hant).
+`created_at` is an RFC3339 UTC timestamp; `expires_at` is literal null for these
+nonterminal receipt states. Relocalization requires a non-null immutable result
+id and #957's provider-free material; absence returns the fixed conflict below.
+All identity/disposition fields remain immutable. Replay returns the exact
+stored HTTP/body and allowlisted headers, including `Idempotency-Replayed: true`.
+
+### 5.2 Closed errors
+
+Every error body has exactly `ok: false` and `error: {code, message}`; both
+nested fields are strings and no data/receipt/payload is included. The message
+is the fixed wire constant below, independent of provider exceptions. The UI
+localizes by code; it does not display internal text.
+
+| HTTP | code | fixed message |
+|---|---|---|
+| 400 | bad_request | Invalid formal question request. |
+| 409 | idempotency_conflict | This intent key cannot be used for this request. |
+| 409 | idempotency_request_in_progress | This intent is being accepted. |
+| 409 | idempotency_key_unavailable | This intent key is unavailable. |
+| 409 | relocalization_unavailable | This result cannot be relocalized safely. |
+| 428 | caller_scope_required | Establish caller scope and retry the same intent. |
+| 429 | rate_limited | Formal admission is temporarily limited. |
+| 503 | idempotency_unavailable | Formal receipt authority is unavailable. |
+| 503 | formal_execution_unavailable | Formal execution is unavailable. |
+| 404 | job_not_found | Formal job is unavailable. |
+
+`job_not_found` is only for the owner-scoped job projection: unknown and
+not-owned ids are indistinguishable. Cross-version intent conflicts use the
+same fixed `idempotency_conflict`, disclosing no other version's receipt.
+429 and pending-owner 409 may include policy-derived numeric `Retry-After`;
+428 may include only the #957 scope-cookie establishment header. No error
+response reflects the raw question, hints, caller/key/fingerprint HMAC, secret,
+internal path, tool endpoint or raw provider error. Logs use #943 allowlists.
+
+### 5.3 Closed job projection and clarification/partial states
+
+`GET /api/analysis-job` selects this projection from the durable job's stored
+contract version after #957 caller/owner authorization; a client cannot select
+it to reinterpret a legacy job. Successful HTTP 200 is exactly
+`{ok: true, data: Job}`. `Job` has exactly:
+
+- schema_version: literal `open-question-job/v1`.
+- contract_version: literal `open-question/v1`.
+- job_id: the same colon-free safe id as the receipt.
+- run_scope_id: literal equality with that authoritative job_id, never inferred
+  from a claim id or supplied by the client.
+- state: `queued|running|needs_clarification|partial|completed|failed`.
+- phase: `planning|sources|verify|reason|report|package` or null.
+- result_id: safe-id string or null, referring to an owner-authorized result.
+- updated_at: RFC3339 UTC timestamp from the trusted job authority.
+- clarification: null or exactly `{reason_code, candidate_assets}`;
+  reason_code is `asset_ambiguous|question_ambiguous|source_scope_unavailable`;
+  candidate_assets is a canonical #955-style array with at most eight unique
+  server-supported asset symbols. It is not a client-supplied execution plan or
+  an input asset whitelist. The UI uses fixed localized prompts by reason_code;
+  no free-form provider prompt is exposed.
+- error: null or exactly `{code, message}`. Runtime code is
+  `execution_failed|provider_unavailable|source_unavailable|policy_denied|budget_exhausted|plan_invalid`;
+  message is the fixed constant `Formal execution could not fully complete.`
+
+Additional state constraints are normative: queued/running have null result,
+clarification and error; needs_clarification has non-null clarification and null
+result/error; completed has non-null result and null clarification/error;
+partial has a non-null schema-valid partial result and non-null safe runtime
+error, with null clarification; failed has null result/clarification and a
+non-null safe runtime error. A phase is activity context, never an ETA.
+
+Clarification does not rewrite/re-dispatch the accepted intent: show the reason,
+settle actual planner usage/release unused leases under the formal cost policy,
+and require a new explicit edited question/key to proceed. A partial result
+must expose actual limitations through the report contract, not invent missing
+sources. The job projection never mutates an accepted receipt. #966 owns this
+versioned state-machine/storage mapping; it cannot pretend the legacy job enum
+already supports these new states.
 
 An authenticated, same-version immutable receipt replay is a read, not new
 admission. Resolve and replay it before checking executor availability or new-work
@@ -198,7 +308,9 @@ in-doubt/recoverable and cannot be blindly submitted again as legacy.
     "executor-disabled-no-false-acceptance", "authority-failure-no-local-fallback",
     "legacy-scheduled-unchanged", "legacy-comparison-unchanged",
     "old-receipt-not-reinterpreted", "rollback-retains-v2-receipt-readability",
-    "report-evidence-log-export-same-run", "public-error-no-sensitive-values"
+    "report-evidence-log-export-same-run", "public-error-no-sensitive-values", "receipt-closed-fields-and-literals",
+    "clarification-closed-projection-no-result", "partial-requires-real-result-and-safe-error",
+    "receipt-immutable-while-job-state-changes"
   ]
 }
 ```
