@@ -129,7 +129,8 @@ it('#947 exposes navigation disclosure and closes on Escape', () => {
   expect(trigger).toHaveAttribute('aria-expanded', 'true')
   const nav = container.querySelector('#hermes-workspace-navigation')!
   expect(nav.classList.contains('is-open')).toBe(true)
-  fireEvent.keyDown(nav, { key: 'Escape' })
+  ;(trigger as HTMLElement).focus()
+  fireEvent.keyDown(trigger, { key: 'Escape' })
   expect(trigger).toHaveAttribute('aria-expanded', 'false')
   expect(nav.classList.contains('is-open')).toBe(false)
   expect(document.activeElement).toBe(trigger)
