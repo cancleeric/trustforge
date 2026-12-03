@@ -1,6 +1,6 @@
 import { WORKSPACE_NAVIGATION } from '../lib/workspaceNavigation'
 import { useEffect, useState, type ReactNode } from 'react'
-import { Link, NavLink, useMatch } from 'react-router-dom'
+import { Link, useMatch } from 'react-router-dom'
 import ThemeToggle from './ThemeToggle'
 import { getHealth } from '../lib/endpoints'
 import { useHermesI18n } from '../hermes/hermesI18n'
@@ -14,6 +14,18 @@ const BUNDLE_GIT_SHA_SHORT = import.meta.env.VITE_BUNDLE_GIT_SHA_SHORT || BUNDLE
 function UtilityLink({ to, className, children }: { to: string; className: string; children: ReactNode }) {
   const match = useMatch({ path: to, end: true })
   return <Link to={to} className={className} aria-current={match ? 'page' : undefined}>{children}</Link>
+}
+
+function WorkspaceLink({ to, label, group }: { to: string; label: string; group: string }) {
+  const active = Boolean(useMatch({ path: to, end: true }))
+  return (
+    <Link to={to} data-nav-group={group} aria-current={active ? 'page' : undefined}
+      className={`relative flex min-h-[24px] items-center px-2 py-1 font-mono text-xs no-underline xl:h-full ${active ? 'text-tf-link' : 'text-tf-muted hover:text-tf-text'}`}
+      style={active ? { textShadow: '0 0 8px rgba(77,216,224,.45)' } : {}}>
+      {label}
+      {active && <span className="absolute inset-x-1 bottom-0 h-[2px] bg-tf-link" aria-hidden="true" />}
+    </Link>
+  )
 }
 
 export default function Header() {
@@ -72,30 +84,7 @@ export default function Header() {
           英文標籤在 1024x420 實測仍被擠到點不到。 */}
       <nav aria-label={t('mainNav')} className="flex w-full min-w-0 flex-wrap items-center gap-1 xl:w-auto xl:flex-1 xl:flex-nowrap xl:items-stretch xl:overflow-x-auto">
         {navItems.map((item) => (
-          <NavLink
-            key={item.to}
-            to={item.to}
-            data-nav-group={item.group}
-            end={item.to === '/'}
-            className={({ isActive }) =>
-              // h-full 只在 xl 以上生效：換行模式下每個 link 都撐 h-full 會讓 nav 盒子
-              // 停在單列高度（實測 52px），第二列整排溢出到盒外被版號徽章蓋住點不到。
-              `relative flex min-h-[24px] items-center whitespace-nowrap rounded px-2 py-1 font-mono text-xs uppercase tracking-wider no-underline transition xl:h-full xl:py-0 ${
-                isActive ? 'font-semibold text-tf-link' : 'text-tf-muted hover:text-tf-text'
-              }`
-            }
-            style={({ isActive }) => (isActive ? { textShadow: '0 0 8px rgba(77,216,224,.45)' } : {})}
-          >
-            {({ isActive }) => (
-              <>
-                {item.label}
-                {/* 錨在 nav 的底部（自身 h-full 撐滿 header 高度），不是靠
-                    padding-bottom 撐出間距——設計稿要求的 5 個核心頁籤才有
-                    這條線，Admin/Settings 不在 navItems 裡故天生沒有。 */}
-                {isActive && <span className="absolute inset-x-1 bottom-0 h-[2px] bg-tf-link" aria-hidden="true" />}
-              </>
-            )}
-          </NavLink>
+          <WorkspaceLink key={item.to} to={item.to} label={item.label} group={item.group} />
         ))}
       </nav>
 

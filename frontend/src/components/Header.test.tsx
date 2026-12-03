@@ -104,3 +104,12 @@ it.each(['/settings', '/settings/', '/Settings/', '/%73ettings', '/settings/unkn
   const settings = container.querySelector('a[href="/settings"]')!
   expect(settings.getAttribute('aria-current')).toBe(path === '/settings/unknown' ? null : 'page')
 })
+
+
+it.each(['/%61nalyze', '/analyze/unknown'])('#938 core route matching for %s', async (path) => {
+  vi.resetModules()
+  const { default: Header } = await import('./Header')
+  const { HermesI18nProvider } = await import('../hermes/hermesI18n')
+  const { container } = render(<MemoryRouter initialEntries={[path]}><HermesI18nProvider><Header /></HermesI18nProvider></MemoryRouter>)
+  expect(container.querySelector('a[href="/analyze"]')!.getAttribute('aria-current')).toBe(path === '/%61nalyze' ? 'page' : null)
+})
