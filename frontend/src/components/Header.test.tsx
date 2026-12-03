@@ -96,7 +96,7 @@ describe('shared workspace active route', () => {
 })
 
 
-it.each(['/settings', '/settings/', '/settings/unknown'])('#938 utility route matching for %s', async (path) => {
+it.each(['/settings', '/settings/', '/Settings/', '/%73ettings', '/settings/unknown'])('#938 utility route matching for %s', async (path) => {
   vi.resetModules()
   const { default: Header } = await import('./Header')
   const { HermesI18nProvider } = await import('../hermes/hermesI18n')
