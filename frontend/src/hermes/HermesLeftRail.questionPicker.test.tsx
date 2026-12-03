@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { MemoryRouter } from 'react-router-dom'
 import { HermesI18nProvider } from './hermesI18n'
 import HermesLeftRail from './HermesLeftRail'
 
@@ -112,16 +112,6 @@ describe('#938 workspace navigation contract', () => {
     fireEvent.click(current[0])
     expect(onModuleSelect).toHaveBeenCalledWith(activeModule)
     expect(onSubmit).not.toHaveBeenCalled()
-    expect(container.querySelector('a[href="/plan"]')).toBeTruthy()
     expect(container.querySelectorAll('[data-nav-group="monitoring"]')).toHaveLength(2)
   })
-})
-
-
-it('#938 opens planning without reloading the document', async () => {
-  render(<MemoryRouter><Routes><Route path="/" element={<HermesI18nProvider><HermesLeftRail hermesMessage="" hasOrder={false} focus="risk" coin="BTC" query="" submitLabel="送出" onQuery={vi.fn()} onSubmit={vi.fn()} /></HermesI18nProvider>} /><Route path="/plan" element={<h1>Planning route reached</h1>} /></Routes></MemoryRouter>)
-  const link = screen.getByRole('link', { name: '規劃' })
-  expect(link.getAttribute('data-description')).toBeTruthy()
-  fireEvent.click(link)
-  expect(await screen.findByText('Planning route reached')).toBeTruthy()
 })

@@ -105,7 +105,7 @@ export default function Header() {
       <button type="button" aria-label={t('language')} onClick={() => setLocale(locale === 'zh-TW' ? 'en' : 'zh-TW')} className="self-center rounded border border-tf-border bg-transparent px-2 py-1 font-mono text-xs text-tf-muted hover:text-tf-text">
         {locale === 'zh-TW' ? 'EN' : '繁中'}
       </button>
-      <NavLink to="/asset-context" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
+      <NavLink end to="/asset-context" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         {t('hdrAssetContext')}
       </NavLink>
       {/* ⛔ N68：EcoLink（/eco-link）刻意不掛在主導覽——請不要「順手加回來」。
@@ -125,13 +125,13 @@ export default function Header() {
       {/* N68：空出來的位子換成 /settings。那頁本來就存在、雙語齊全、主題切換
           是真的串 lib/theme.ts，但全站沒有任何連結指向它——只能手打網址。
           用一個「有路由沒入口」的可用頁，換掉一個「有入口沒資料」的死路。 */}
-      <NavLink to="/settings" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
+      <NavLink end to="/settings" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         {t('settings')}
       </NavLink>
-      <NavLink to="/peer-metrics" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
+      <NavLink end to="/peer-metrics" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         {t('hdrPeerCompare')}
       </NavLink>
-      <NavLink to="/help" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
+      <NavLink end to="/help" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         ? {t('help')}
       </NavLink>
       <span className="self-center">

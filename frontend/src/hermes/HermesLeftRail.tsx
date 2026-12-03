@@ -1,4 +1,3 @@
-import { Link } from 'react-router-dom'
 import { WORKSPACE_NAVIGATION } from '../lib/workspaceNavigation'
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -202,9 +201,6 @@ export default function HermesLeftRail({
             比較的入口——角度已改由題目推導，而推導器不會產生 comparison。
             導覽是「有哪些功能」，不是進階選項，五項一律顯示；新手模式該減的
             是版面密度，不是功能的存在。 */}
-        <Link to="/plan" className="hermes-nav-item" style={{ textDecoration: 'none' }} data-nav-group="core" data-description={locale === 'zh-TW' ? '規劃分析問題與資料需求' : 'Plan a question and its data requirements'}>
-          {locale === 'zh-TW' ? '規劃' : 'PLAN'}
-        </Link>
         {navItems.map((item) => (
           <button
             type="button"
