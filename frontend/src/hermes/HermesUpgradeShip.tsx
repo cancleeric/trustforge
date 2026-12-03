@@ -8,7 +8,7 @@ interface Props { data: HermesUpgradeData | null; loading: boolean; onClose: () 
 
 export default function HermesUpgradeShip({ data, loading, onClose, onRefresh }: Props) {
   const { t } = useHermesI18n()
-  const dialog = useDialogFocus(true, onClose)
+  const dialog = useDialogFocus(true, onClose, '.hermes-mobile-nav-toggle, .hermes-ship-toggle')
   const channelLabel: Record<string, string> = {
     'sandbox-policy': t('shipChannelSandboxPolicy'), 'reviewed-release': t('shipChannelReviewedRelease'),
     'model-gate': t('shipChannelModelGate'), 'core-release': t('shipChannelCoreRelease'),

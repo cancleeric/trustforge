@@ -5178,3 +5178,7 @@
   .diandian-avatar { width: 44px; height: 44px; }
   .hermes-topbar button, .hermes-topbar [role='button'] { min-width: 44px; min-height: 44px; }
 }
+
+@media (max-width: 560px) {
+  .hermes-rail-menu .hermes-rail-controls > button { min-height: 44px; min-width: 44px; }
+}

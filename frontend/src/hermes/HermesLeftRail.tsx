@@ -197,7 +197,9 @@ export default function HermesLeftRail({
           的單欄堆疊。左側總寬仍然只由 `--hermes-rail` 表示，所以中間全息區、
           底部管線條、右軌那些 `left: var(--hermes-rail)` 的規則一行都不用改。 */}
       <div ref={navigationRoot} className="hermes-rail-menu" onKeyDown={(event) => {
-        if (event.key === 'Escape' && navigationOpen) {
+        if (event.key === 'Escape' && navigationOpen && !event.nativeEvent.isComposing) {
+          event.preventDefault()
+          event.stopPropagation()
           setNavigationOpen(false)
           navigationTrigger.current?.focus()
         }
@@ -206,10 +208,8 @@ export default function HermesLeftRail({
       }}>
       {/* N70 控制區：原本散在頂欄右半邊的所有可按項目。市場遙測（原本佔這個
           位置）反向搬到頂欄做成點擊展開的膠囊——它是狀態顯示，不是操作。 */}
-      <button ref={navigationTrigger} type="button" className="hermes-mobile-nav-toggle" aria-expanded={navigationOpen} aria-controls="hermes-workspace-navigation" onKeyDown={(event) => {
-        if (event.key === 'Escape') setNavigationOpen(false)
-      }} onClick={() => setNavigationOpen(!navigationOpen)}>
-        {t('navigation')}
+      <button ref={navigationTrigger} type="button" className="hermes-mobile-nav-toggle" aria-expanded={navigationOpen} aria-controls="hermes-workspace-navigation" aria-label={t('navigation')} onClick={() => setNavigationOpen(!navigationOpen)}>
+        {locale === 'zh-TW' ? '導覽' : 'Navigation'}
       </button>
       <nav id="hermes-workspace-navigation" className={`hermes-rail-controls${navigationOpen ? ' is-open' : ''}`} aria-label={t('navigation')}>
         {/* N71（CEO：「左邊選單 不像選單 再想想辦法」）：搬進來的東西是對的，
@@ -220,7 +220,7 @@ export default function HermesLeftRail({
             ⚠️ ≤560px 這一區會被抽成頂欄下的橫向控制條，標題在那裡是純浪費寬度，
             已在 hermes.css 的 N70/N71 手機段落 `display:none`。 */}
         <p className="hermes-rail-group">{t('railGroupNav')}</p>
-        <button type="button" className="hermes-nav-item" onClick={() => { onHome?.(); setNavigationOpen(false); window.matchMedia('(max-width: 560px)').matches && navigationTrigger.current?.focus() }} aria-pressed={activeModule === null} aria-current={activeModule === null ? 'page' : undefined}>
+        <button type="button" className="hermes-nav-item" onClick={() => { onHome?.(); setNavigationOpen(false); if (window.matchMedia('(max-width: 560px)').matches) navigationTrigger.current?.focus() }} aria-pressed={activeModule === null} aria-current={activeModule === null ? 'page' : undefined}>
           {t('homeAria')}
         </button>
         {/* N70（CEO：「使用者要按要點的功能統一到最左邊的選單欄中」）：
@@ -233,7 +233,7 @@ export default function HermesLeftRail({
             type="button"
             key={item.id}
             className="hermes-nav-item"
-            onClick={() => { onModuleSelect?.(item.id); setNavigationOpen(false); window.matchMedia('(max-width: 560px)').matches && navigationTrigger.current?.focus() }}
+            onClick={() => { onModuleSelect?.(item.id); setNavigationOpen(false); if (window.matchMedia('(max-width: 560px)').matches) navigationTrigger.current?.focus() }}
             aria-pressed={activeModule === item.id}
             aria-current={activeModule === item.id ? 'page' : undefined}
             data-nav-group={item.group}

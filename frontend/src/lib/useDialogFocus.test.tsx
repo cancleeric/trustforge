@@ -24,6 +24,8 @@ it('moves focus into the dialog, wraps Tab, contains background focus and restor
   expect(first).toHaveFocus()
   screen.getByRole('button', { name: 'Background' }).focus()
   expect(first).toHaveFocus()
+  fireEvent.keyDown(first, { key: 'Escape', isComposing: true })
+  expect(screen.getByRole('dialog')).toBeInTheDocument()
   fireEvent.keyDown(first, { key: 'Escape' })
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   expect(opener).toHaveFocus()

@@ -17,7 +17,7 @@ export default function HermesOnboarding({ open, onClose }: { open: boolean; onC
     if (open) setStep(0)
   }, [open])
 
-  const dialog = useDialogFocus<HTMLDivElement>(open, () => { rememberHermesOnboarding(); onClose() })
+  const dialog = useDialogFocus<HTMLDivElement>(open, () => { rememberHermesOnboarding(); onClose() }, '.hermes-mobile-nav-toggle, .hermes-help-toggle')
   if (!open) return null
   const item = steps[step]
   const finish = () => {
