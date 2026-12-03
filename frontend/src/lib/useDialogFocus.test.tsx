@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { useState } from 'react'
 import { fireEvent, render, screen } from '@testing-library/react'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { useDialogFocus } from './useDialogFocus'
 
 function Host() {
@@ -29,4 +29,21 @@ it('moves focus into the dialog, wraps Tab, contains background focus and restor
   fireEvent.keyDown(first, { key: 'Escape' })
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   expect(opener).toHaveFocus()
+})
+
+function AutoDialog() {
+  const [open, setOpen] = useState(true)
+  const ref = useDialogFocus<HTMLDivElement>(open, () => setOpen(false), '#auto-return')
+  return <><button id="auto-return">Continue</button>{open && <div ref={ref} role="dialog"><button>Inside</button></div>}</>
+}
+
+it('restores a visible fallback after an automatic dialog opened from body', () => {
+  const rects = vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList)
+  try {
+    document.body.focus()
+    render(<AutoDialog />)
+    expect(screen.getByRole('button', { name: 'Inside' })).toHaveFocus()
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.getByRole('button', { name: 'Continue' })).toHaveFocus()
+  } finally { rects.mockRestore() }
 })

@@ -52,7 +52,7 @@ try {
               locale: locale === 'zh-TW' ? 'zh-TW' : 'en-US',
               deviceScaleFactor: 1,
             })
-            await context.addCookies([{ name: 'trustforge_hermes_locale', value: locale, url: baseUrl }])
+            await context.addCookies([{ name: 'trustforge_hermes_locale', value: locale, url: baseUrl }, { name: 'diandian_onboarding_done', value: '1', url: baseUrl }])
             const page = await context.newPage()
             await page.goto(`${baseUrl}?scenario=${scenario}`, { waitUntil: 'networkidle' })
             await page.evaluate((factor) => { document.documentElement.style.zoom = String(factor) }, zoom)
@@ -147,7 +147,7 @@ async function runProductionPageStates(browser, locale, viewport) {
       viewport,
       locale: locale === 'zh-TW' ? 'zh-TW' : 'en-US',
     })
-    await context.addCookies([{ name: 'trustforge_hermes_locale', value: locale, url: baseUrl }])
+    await context.addCookies([{ name: 'trustforge_hermes_locale', value: locale, url: baseUrl }, { name: 'diandian_onboarding_done', value: '1', url: baseUrl }])
     const page = await context.newPage()
     await page.route('**/api/**', (route) => {
       if (scenario === 'loading') return

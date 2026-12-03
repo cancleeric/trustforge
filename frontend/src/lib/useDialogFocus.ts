@@ -8,7 +8,7 @@ export function useDialogFocus<T extends HTMLElement = HTMLElement>(open: boolea
   useEffect(() => {
     const root = dialog.current
     if (!open || !root) return
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body && document.activeElement !== document.documentElement ? document.activeElement : null
     const controls = () => Array.from(root.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]')).filter((item) => item.tabIndex >= 0)
     const first = () => root.querySelector<HTMLElement>('[data-dialog-initial-focus]') ?? controls()[0] ?? root
     first().focus()

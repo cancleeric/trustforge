@@ -75,6 +75,7 @@ try {
   try {
     for (const viewport of VIEWPORTS) {
       const page = await browser.newPage({ viewport })
+      await page.context().addCookies([{ name: 'diandian_onboarding_done', value: '1', url: BASE_URL }])
       await page.route('**/api/**', (route) => {
         route.fulfill({
           status: 503,
@@ -112,6 +113,7 @@ try {
       }
     }
 
+    await runFirstVisitDialogChecks(browser)
     await runThemeContrastChecks(browser)
   } finally {
     await browser.close()
@@ -135,6 +137,7 @@ console.log(
 async function runHitTestMatrix(browser, viewport, locale = 'en') {
   const label = `${viewport.width}x${viewport.height} ${locale}`
   const context = await browser.newContext()
+  await context.addCookies([{ name: 'diandian_onboarding_done', value: '1', url: BASE_URL }])
   // English strings are the longest of the two supported locales and are
   // what the original N22/N23 audits reproduced against. N27's defect was
   // CJK-specific (labels wrap vertically at widths Latin text doesn't), so
@@ -466,6 +469,7 @@ async function runHitTestMatrix(browser, viewport, locale = 'en') {
 async function runBeginnerNarrativeSheetChecks(browser, viewport, locale) {
   const label = `${viewport.width}x${viewport.height} ${locale} (beginner sheet)`
   const context = await browser.newContext()
+  await context.addCookies([{ name: 'diandian_onboarding_done', value: '1', url: BASE_URL }])
   await context.addCookies([{ name: 'trustforge_hermes_locale', value: locale, url: BASE_URL }])
   const page = await context.newPage()
   await page.setViewportSize(viewport)
@@ -641,6 +645,14 @@ async function runFullExperienceChecks(browser, viewport, locale) {
   }, MIN_TARGET)
 
   for (const f of result) failures.push(`${label}: ${f}`)
+
+  if (viewport.width <= 560) {
+    await page.keyboard.press('Escape')
+    await page.locator('.hermes-mobile-nav-toggle').scrollIntoViewIfNeeded()
+    if (await page.locator('.hermes-mobile-nav-toggle').getAttribute('aria-expanded') !== 'false') {
+      failures.push(`${label}: navigation did not close before background-control checks`)
+    }
+  }
 
   // N30 (CEO real-browser hit-test audit, 768x1024): at <=900px the desktop
   // HermesRightRail (with its own "跨來源分歧" glossary term) is CSS-hidden
@@ -855,6 +867,33 @@ async function runThemeContrastChecks(browser) {
       }
 
       await page.close()
+    }
+  }
+}
+
+// Do not seed onboarding cookies here: workspace fixtures must not hide a
+// first-visit transparency or keyboard-focus regression.
+async function runFirstVisitDialogChecks(browser) {
+  for (const width of [320, 390]) {
+    for (const query of ['qa=1', 'qa=1&reducedMotion=1']) {
+      const context = await browser.newContext({ viewport: { width, height: 844 } })
+      try {
+        const page = await context.newPage()
+        await page.route('**/api/**', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
+        await page.goto(`${BASE_URL}/?${query}`, { waitUntil: 'domcontentloaded' })
+        const dialog = page.locator('.diandian-onboarding-overlay')
+        await dialog.waitFor({ state: 'visible' })
+        const state = await dialog.evaluate(element => ({
+          opacity: Number(getComputedStyle(element).opacity),
+          focused: element.contains(document.activeElement),
+        }))
+        if (state.opacity < 0.99 || !state.focused) failures.push(`${width} ${query}: first-visit dialog invisible or unfocused`)
+        await page.keyboard.press('Escape')
+        await dialog.waitFor({ state: 'detached' })
+        if (!await page.locator('.hermes-mobile-nav-toggle').evaluate(element => element === document.activeElement)) {
+          failures.push(`${width} ${query}: first-visit close did not restore visible navigation focus`)
+        }
+      } finally { await context.close() }
     }
   }
 }

@@ -569,3 +569,9 @@
   margin-left: 4px;
   opacity: 0.7;
 }
+
+/* Paused QA entry animations must not hide the active keyboard dialog. */
+.hermes-dashboard.is-qa-mode .diandian-onboarding-overlay {
+  animation: none;
+  opacity: 1;
+}
