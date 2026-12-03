@@ -73,6 +73,15 @@ export default function HermesLeftRail({
   const [goalsOpen, setGoalsOpen] = useState(false)
   const [navigationOpen, setNavigationOpen] = useState(false)
   const navigationTrigger = useRef<HTMLButtonElement>(null)
+  const navigationRoot = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!navigationOpen) return
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !navigationRoot.current?.contains(event.target)) setNavigationOpen(false)
+    }
+    document.addEventListener('pointerdown', outside)
+    return () => document.removeEventListener('pointerdown', outside)
+  }, [navigationOpen])
   const goalsTriggerRef = useRef<HTMLButtonElement>(null)
   const goalsDialogRef = useRef<HTMLElement>(null)
   // N70：從 HermesTopBar 原封搬過來（含 description，nav 的 tooltip/無障礙說明
@@ -187,13 +196,13 @@ export default function HermesLeftRail({
           `.hermes-rail-split`）：≥1280px 並排成四格，窄螢幕自動退回今天已驗證
           的單欄堆疊。左側總寬仍然只由 `--hermes-rail` 表示，所以中間全息區、
           底部管線條、右軌那些 `left: var(--hermes-rail)` 的規則一行都不用改。 */}
-      <div className="hermes-rail-menu" onKeyDown={(event) => {
+      <div ref={navigationRoot} className="hermes-rail-menu" onKeyDown={(event) => {
         if (event.key === 'Escape' && navigationOpen) {
           setNavigationOpen(false)
           navigationTrigger.current?.focus()
         }
       }} onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setNavigationOpen(false)
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setNavigationOpen(false)
       }}>
       {/* N70 控制區：原本散在頂欄右半邊的所有可按項目。市場遙測（原本佔這個
           位置）反向搬到頂欄做成點擊展開的膠囊——它是狀態顯示，不是操作。 */}
@@ -252,11 +261,11 @@ export default function HermesLeftRail({
         <button type="button" className="hermes-mode-toggle" onClick={onReducedMotionToggle} aria-pressed={reducedMotion} title={reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}>
           {reducedMotion ? t('dynamicOff') : t('dynamicOn')}
         </button>
-        <button type="button" className="hermes-help-toggle" onClick={onHelp} aria-label={t('openBeginnerHelp')}>{t('helpToggle')}</button>
+        <button type="button" className="hermes-help-toggle" onClick={() => { setNavigationOpen(false); onHelp?.() }} aria-label={t('openBeginnerHelp')}>{t('helpToggle')}</button>
         {/* N70（CEO：「一樣改到左邊選單，上方只留狀態」）：艦體升級原本只在完整
             模式出現。跟導覽同一個道理——能按的一律留在左軌，新手模式減的是
             版面密度不是功能的存在，所以拿掉 `!beginnerMode` 這道門。 */}
-        <button type="button" className="hermes-ship-toggle" onClick={onToggleShip}>{t('shipToggle')}</button>
+        <button type="button" className="hermes-ship-toggle" onClick={() => { setNavigationOpen(false); onToggleShip?.() }}>{t('shipToggle')}</button>
         {/* N72（CEO：「中文 英文 放右上，不要拿到左邊很怪」）：語言切換不是本產品
             的功能，是整個介面的全域偏好——跟導覽、模式開關擺在一起，會讓人以為
             它跟「分析什麼」同一層。這顆已搬到頂欄最右（`HermesTopBar`）。
