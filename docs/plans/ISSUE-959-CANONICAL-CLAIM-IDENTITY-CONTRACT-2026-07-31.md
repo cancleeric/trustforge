@@ -152,7 +152,17 @@ Snapshot identifiers MUST NOT be made colon-free by lossy replacement (for examp
 `a:b` → `a-b`, which collides with an existing `a-b`). A snapshot id that does
 not satisfy the scope syntax must either be rejected explicitly or converted by
 an explicitly versioned, injective encoding of the complete original UTF-8 id.
-The selected implementation and test vectors belong to #960; #959 does not
+All accepted-input branches together MUST be collision-free: raw explicit ids,
+encoded explicit ids, and anonymous content-hash scopes have disjoint output
+spaces. The selected #960 compatibility mapping keeps ordinary colon-free ids
+unchanged, reserves `replay-` for anonymous scopes, and reserves `snapshot-id-v1-`
+for encoded explicit ids. Any explicit id starting with either reserved prefix
+is encoded as `snapshot-id-v1-` plus lowercase hex of the complete original UTF-8
+id. All other explicit ids pass through; malformed (empty/nonstring/colon)
+ids are rejected. Encoding an already-prefixed id encodes its entire text, not
+its decoded payload. Thus raw outputs have neither prefix, encoded outputs have
+only the encoded prefix, and anonymous outputs have only the fallback prefix.
+Test vectors and runtime implementation belong to #960; #959 does not
 change persistence or authorize a schema/data migration. The legacy content-hash
 fallback below is only for a genuinely absent snapshot identifier, not for a
 present malformed identifier.
@@ -372,6 +382,7 @@ identity.** Concretely:
      snapshot. This prevents a corrupted/unknown id from masquerading as legacy
      and violating the join/no-dangling invariants.
    - A present, syntactically valid canonical id whose scope differs from the current run is a contract violation, never a legacy fallback. Reader adapters MUST NOT infer the current run from the id being checked.
+   - Independent replay exports MUST carry top-level `run_scope_id` from the exact mint invocation, outside the claim ids themselves. Formal exports use the job/receipt authority; replay exports use their mint-context metadata (identity context, not a signature or authorization proof). A reader given neither independent scope metadata nor a trusted caller context MUST mark canonical joins unresolved/fail-closed; it may display report text but MUST NOT infer scope from the id, invent an id, or treat a present canonical id as legacy. Existing exports without metadata are not rewritten; #941 owns this explicit unresolved-view compatibility behavior. The scope-match check never replaces run access control.
 3. **Lazy, read-path-only**: no background migration job, no schema rewrite, no
    replay of old runs. The cost is paid once per read of an old snapshot.
 4. **Deprecation**: `evidence_idx`-as-identity is documented as deprecated at
@@ -550,6 +561,8 @@ of `Evidence.claim_id` values produced by one `build_report` invocation.
     {"id":"run-scope-fresh-rerun-disjoint","expect":{"claim_id_overlap":0,"shared_prefix_only":"clm1"}},
     {"id":"run-scope-same-job-replay","expect":{"claim_id_overlap":1.0}},
     {"id":"reader-wrong-run-canonical","expect":{"syntactically_valid":true,"current_scope":"run-A","claim_scope":"run-B","rejects":true,"legacy_fallback":false}},
+    {"id":"snapshot-scope-cross-branch-collision","expect":{"raw_encoded_anonymous_output_spaces_disjoint":true}},
+    {"id":"replay-export-independent-scope","expect":{"top_level_run_scope_id":"mint scope","missing_legacy_export_context":"unresolved joins; text readable"}},
     {"id":"snapshot-scope-lossy-sanitization","expect":{"snapshot_ids":["a:b","a-b"],"outcome":"reject invalid scope or injectively encode; never same scope"}},
     {"id":"empty-run-scope-id","expect":{"raises_before_evidence":true,"evidence_emitted":0}},
     {"id":"nonstring-run-scope-id","expect":{"raises_before_evidence":true}},
