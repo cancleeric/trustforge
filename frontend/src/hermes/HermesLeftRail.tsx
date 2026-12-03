@@ -261,11 +261,11 @@ export default function HermesLeftRail({
         <button type="button" className="hermes-mode-toggle" onClick={onReducedMotionToggle} aria-pressed={reducedMotion} title={reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}>
           {reducedMotion ? t('dynamicOff') : t('dynamicOn')}
         </button>
-        <button type="button" className="hermes-help-toggle" onClick={() => { setNavigationOpen(false); onHelp?.() }} aria-label={t('openBeginnerHelp')}>{t('helpToggle')}</button>
+        <button type="button" className="hermes-help-toggle" onClick={() => { setNavigationOpen(false); if (window.matchMedia('(max-width: 560px)').matches) navigationTrigger.current?.focus(); onHelp?.() }} aria-label={t('openBeginnerHelp')}>{t('helpToggle')}</button>
         {/* N70（CEO：「一樣改到左邊選單，上方只留狀態」）：艦體升級原本只在完整
             模式出現。跟導覽同一個道理——能按的一律留在左軌，新手模式減的是
             版面密度不是功能的存在，所以拿掉 `!beginnerMode` 這道門。 */}
-        <button type="button" className="hermes-ship-toggle" onClick={() => { setNavigationOpen(false); onToggleShip?.() }}>{t('shipToggle')}</button>
+        <button type="button" className="hermes-ship-toggle" onClick={() => { setNavigationOpen(false); if (window.matchMedia('(max-width: 560px)').matches) navigationTrigger.current?.focus(); onToggleShip?.() }}>{t('shipToggle')}</button>
         {/* N72（CEO：「中文 英文 放右上，不要拿到左邊很怪」）：語言切換不是本產品
             的功能，是整個介面的全域偏好——跟導覽、模式開關擺在一起，會讓人以為
             它跟「分析什麼」同一層。這顆已搬到頂欄最右（`HermesTopBar`）。

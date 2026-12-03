@@ -1,3 +1,4 @@
+import { useDialogFocus } from '../lib/useDialogFocus'
 import { useMemo, useState } from 'react'
 import { postHermesUpgradeDecision, type HermesUpgradeData } from '../lib/endpoints'
 import { loadSessionToken } from '../lib/adminConsole'
@@ -7,6 +8,7 @@ interface Props { data: HermesUpgradeData | null; loading: boolean; onClose: () 
 
 export default function HermesUpgradeShip({ data, loading, onClose, onRefresh }: Props) {
   const { t } = useHermesI18n()
+  const dialog = useDialogFocus(true, onClose)
   const channelLabel: Record<string, string> = {
     'sandbox-policy': t('shipChannelSandboxPolicy'), 'reviewed-release': t('shipChannelReviewedRelease'),
     'model-gate': t('shipChannelModelGate'), 'core-release': t('shipChannelCoreRelease'),
@@ -37,11 +39,11 @@ export default function HermesUpgradeShip({ data, loading, onClose, onRefresh }:
     if (result.ok) onRefresh()
   }
 
-  return <section className="hermes-upgrade-overlay" role="dialog" aria-modal="true" aria-label={t('shipAriaLabel')}>
+  return <section ref={dialog} tabIndex={-1} className="hermes-upgrade-overlay" role="dialog" aria-modal="true" aria-label={t('shipAriaLabel')}>
     <header className="hermes-upgrade-head">
       <span className="ship-mark">⬡</span><strong>{t('shipTitle')}</strong>
       <small>{t('shipSubtitle')}</small><i />
-      <span className="ship-projection">{t('shipOuterModulesTemplate', { count: modules.length || '—' })}</span><button type="button" onClick={onClose}>{t('shipClose')}</button>
+      <span className="ship-projection">{t('shipOuterModulesTemplate', { count: modules.length || '—' })}</span><button type="button" data-dialog-initial-focus onClick={onClose}>{t('shipClose')}</button>
     </header>
     <div className="upgrade-control-body">
       {loading && !data ? <div className="ship-loading">{t('shipLoading')}</div> : null}

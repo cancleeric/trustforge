@@ -1,3 +1,4 @@
+import { useDialogFocus } from '../lib/useDialogFocus'
 import { useEffect, useState } from 'react'
 import { rememberHermesOnboarding } from '../lib/beginnerExperience'
 import { useHermesI18n } from './hermesI18n'
@@ -16,6 +17,7 @@ export default function HermesOnboarding({ open, onClose }: { open: boolean; onC
     if (open) setStep(0)
   }, [open])
 
+  const dialog = useDialogFocus<HTMLDivElement>(open, () => { rememberHermesOnboarding(); onClose() })
   if (!open) return null
   const item = steps[step]
   const finish = () => {
@@ -24,7 +26,7 @@ export default function HermesOnboarding({ open, onClose }: { open: boolean; onC
   }
 
   return (
-    <div className="hermes-onboarding" role="dialog" aria-modal="true" aria-labelledby="hermes-onboarding-title">
+    <div ref={dialog} tabIndex={-1} className="hermes-onboarding" role="dialog" aria-modal="true" aria-labelledby="hermes-onboarding-title">
       <button className="hermes-onboarding-scrim" type="button" aria-label={t('obCloseAria')} onClick={finish} />
       <section className="hermes-onboarding-card">
         <div className="hermes-onboarding-eyebrow">{item.eyebrow}</div>
@@ -40,7 +42,7 @@ export default function HermesOnboarding({ open, onClose }: { open: boolean; onC
           {steps.map((_, index) => <i key={index} className={index === step ? 'is-active' : ''} />)}
         </div>
         <footer>
-          <button type="button" className="is-quiet" onClick={finish}>{t('obSkip')}</button>
+          <button type="button" className="is-quiet" data-dialog-initial-focus onClick={finish}>{t('obSkip')}</button>
           <div>
             {step > 0 && <button type="button" className="is-secondary" onClick={() => setStep((value) => value - 1)}>{t('obPrev')}</button>}
             <button type="button" className="is-primary" onClick={() => step === steps.length - 1 ? finish() : setStep((value) => value + 1)}>

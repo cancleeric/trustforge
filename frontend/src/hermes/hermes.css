@@ -5128,8 +5128,8 @@
   .hermes-rail-menu > .hermes-mobile-nav-toggle {
     display: block !important;
     position: fixed;
-    top: auto;
-    bottom: 12px;
+    top: calc(var(--hermes-topbar) + var(--hermes-topbar-wrapped));
+    bottom: auto;
     left: 10px;
     min-height: 44px;
     min-width: 44px;
@@ -5144,8 +5144,8 @@
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    top: auto;
-    bottom: 60px;
+    top: calc(var(--hermes-topbar) + var(--hermes-topbar-wrapped) + 44px);
+    bottom: auto;
     z-index: 60;
     max-height: calc(100dvh - 190px);
     overflow-y: auto;
@@ -5161,9 +5161,14 @@
 @media (max-width: 768px) {
   .bridge-side-rail, .bridge-engine-deck, .bridge-holo-display, .bridge-display-mode { display: none; }
   .bridge-workspace-grid { display: block; min-width: 0; }
-  .bridge-workspace { display: block; min-height: 100dvh; }
+  .bridge-workspace { display: block; height: auto; overflow: visible; min-height: 100dvh; }
   .bridge-hologram-bay { min-width: 0; overflow: visible; padding-top: 40px; }
   .bridge-route-viewport { position: relative; inset: auto; overflow: visible; height: auto; min-height: 0; }
   .bridge-route-viewport > main { overflow: visible; height: auto; min-height: 0; }
   .app-header a, .app-header button { min-height: 44px; min-width: 44px; }
+}
+
+@media (max-width: 560px) {
+  /* The topbar owns its own rows, not the separate navigation strip. */
+  .hermes-topbar { height: calc(var(--hermes-topbar) + var(--hermes-topbar-wrapped)) !important; }
 }
