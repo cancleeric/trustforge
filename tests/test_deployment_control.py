@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 
@@ -897,30 +898,26 @@ def test_checkpoint_rollback_and_tamper_fail_terminal_head_challenge(tmp_path):
 def test_concurrent_checkpoint_readers_never_observe_partial_file(tmp_path):
     control = _control(tmp_path)
     _start_canary(control, "checkpoint-concurrency")
-    records = control._records()
-    terminal = records[-1]
-    errors = []
+    terminal = control._records()[-1]
+    start = threading.Barrier(4)
 
     def writer():
+        start.wait(timeout=30)
         for _ in range(30):
             control._write_checkpoint(terminal_record=terminal)
 
     def reader():
+        start.wait(timeout=30)
         for _ in range(100):
-            try:
-                control.routing_snapshot()
-            except Exception as exc:  # asserted below
-                errors.append(exc)
+            control.routing_snapshot()
 
-    workers = [threading.Thread(target=writer)] + [
-        threading.Thread(target=reader) for _ in range(3)
-    ]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join(5)
-        assert not worker.is_alive()
-    assert errors == []
+    # This verifies atomic publication, not a five-second host-speed SLA.
+    # Start all four workers together and surface exceptions from writers too.
+    # A bounded wait still detects a deadlock without depending on CI load.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(writer)] + [pool.submit(reader) for _ in range(3)]
+        for future in futures:
+            future.result(timeout=30)
 
 
 def test_clock_rollback_blocks_b_and_start_but_status_remains_available(tmp_path):
