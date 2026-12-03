@@ -1,0 +1,16 @@
+# Build from repository root: docker build -f frontend/Dockerfile.gcp .
+FROM node:22-alpine AS build
+WORKDIR /build
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+ENV VITE_TRUSTFORGE_MODE=manual
+RUN npm run build
+
+FROM node:22-alpine
+WORKDIR /app
+COPY --from=build /build/dist/ ./dist/
+COPY frontend/scripts/gcp-server.mjs ./gcp-server.mjs
+USER node
+EXPOSE 8080
+CMD ["node", "gcp-server.mjs"]
