@@ -124,3 +124,12 @@ def test_replay_preserves_existing_encoded_looking_ids_without_remapping():
     result = replay_snapshot(snapshot, query="test")
     assert result["run_scope_id"] == snapshot["snapshot_id"]
     assert all(item["claim_id"].startswith("clm1:" + snapshot["snapshot_id"] + ":") for item in result["evidence"])
+
+
+@pytest.mark.parametrize("snapshot_id", ["replay-btc-2021-07-01", "replay-ABC", "replay-" + "A" * 64])
+def test_replay_preserves_replay_prefixed_ids_outside_anonymous_format(snapshot_id):
+    snapshot = _snapshot({"id": "a", "kind": "regulatory", "text": "BTC regulation update", "published_at": "2021-06-30T12:00:00Z"})
+    snapshot["snapshot_id"] = snapshot_id
+    result = replay_snapshot(snapshot, query="test")
+    assert result["run_scope_id"] == snapshot_id
+    assert all(x["claim_id"].startswith("clm1:" + snapshot_id + ":") for x in result["evidence"])

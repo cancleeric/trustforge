@@ -6,6 +6,7 @@ import json
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 import math
+import re
 from typing import Any, Callable
 
 from .agent.orchestrator import run_agent_pipeline
@@ -70,7 +71,7 @@ def replay_snapshot(snapshot: dict[str, Any], *, query: str, qtype: QuestionType
         # Existing clm1 exports admitted arbitrary colon-free ids. Introducing
         # an encoded namespace could reuse one of those old ids. Preserve exact
         # identities; reject the anonymous namespace rather than remapping it.
-        if snapshot_id.startswith("replay-"):
+        if re.fullmatch(r"replay-[0-9a-f]{64}", snapshot_id):
             raise ValueError("snapshot_id uses reserved anonymous replay namespace")
         run_scope_id = snapshot_id
     else:
