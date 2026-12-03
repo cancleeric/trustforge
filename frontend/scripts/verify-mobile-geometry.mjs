@@ -86,8 +86,8 @@ try {
       })
 
       for (const route of routes) {
-        await page.goto(`${BASE_URL}${route.url}`, { waitUntil: 'domcontentloaded' })
-        await page.waitForSelector(route.selectors.root, { state: 'visible' })
+        await page.goto(`${BASE_URL}${route.url}`, { waitUntil: 'domcontentloaded', timeout: 60000 })
+        await waitForDashboard(page, route.selectors.root)
         // 換掉 networkidle 之後，root 一掛上就量會量到還沒渲染完的星系
         // （375/390 實測 "galaxy is not visible"）。這裡不能改成等每個
         // selector：右軌在 <=900px 根本不掛載、左軌在 <=430px 是刻意隱藏，
@@ -148,8 +148,8 @@ async function runHitTestMatrix(browser, viewport, locale = 'en') {
   const page = await context.newPage()
   await page.setViewportSize(viewport)
   await page.route('**/api/**', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
-  await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded' })
-  await page.waitForSelector('.hermes-dashboard', { state: 'visible', timeout: 60000 })
+  await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded', timeout: 60000 })
+  await waitForDashboard(page)
 
   // N31 (CEO real-browser hit-test audit): beginnerMode defaults ON, so the
   // `.hermes-beginner-narrative` panel is open on every first visit. At
@@ -476,8 +476,8 @@ async function runBeginnerNarrativeSheetChecks(browser, viewport, locale) {
   const page = await context.newPage()
   await page.setViewportSize(viewport)
   await page.route('**/api/**', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
-  await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded' })
-  await page.waitForSelector('.hermes-dashboard', { state: 'visible', timeout: 60000 })
+  await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded', timeout: 60000 })
+  await waitForDashboard(page)
   await page.waitForSelector('.hermes-beginner-narrative', { state: 'visible' })
 
   // Expand it. On a pre-fix build there is no toggle at all (the panel was
@@ -546,8 +546,8 @@ async function runFullExperienceChecks(browser, viewport, locale) {
   const page = await context.newPage()
   await page.setViewportSize(viewport)
   await page.route('**/api/**', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
-  await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded' })
-  await page.waitForSelector('.hermes-dashboard', { state: 'visible', timeout: 60000 })
+  await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded', timeout: 60000 })
+  await waitForDashboard(page)
 
   if (viewport.width <= 560) {
     await page.locator(".hermes-mobile-nav-toggle").click()
@@ -774,6 +774,16 @@ function round(value) {
   return Math.round(value * 10) / 10
 }
 
+async function waitForDashboard(page, selector = '.hermes-dashboard') {
+  await page.locator(selector).waitFor({ state: 'visible', timeout: 60000 })
+  // Root visibility precedes the staged boot layers; measure only once their
+  // actual opacity has settled, rather than racing invisible hit-test surfaces.
+  await page.waitForFunction(() => {
+    const layers = Array.from(document.querySelectorAll('.hermes-boot-layer'))
+    return layers.length > 0 && layers.every(layer => Number(getComputedStyle(layer).opacity) >= 0.99)
+  }, undefined, { timeout: 60000 })
+}
+
 async function waitForServer(processHandle, url) {
   const started = Date.now()
   let stderr = ''
@@ -809,8 +819,8 @@ async function runThemeContrastChecks(browser) {
     for (const route of CONTRAST_ROUTES) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
       await page.addInitScript((value) => localStorage.setItem('tf-theme', value), theme)
-      await page.goto(`${BASE_URL}${route.url}`, { waitUntil: 'domcontentloaded' })
-      await page.waitForSelector('.hermes-dashboard', { state: 'visible', timeout: 60000 })
+      await page.goto(`${BASE_URL}${route.url}`, { waitUntil: 'domcontentloaded', timeout: 60000 })
+      await waitForDashboard(page)
       await page.waitForLoadState('load')
       await page.waitForTimeout(1800)
 
@@ -882,9 +892,9 @@ async function runFirstVisitDialogChecks(browser) {
       try {
         const page = await context.newPage()
         await page.route('**/api/**', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
-        await page.goto(`${BASE_URL}/?${query}`, { waitUntil: 'domcontentloaded' })
+        await page.goto(`${BASE_URL}/?${query}`, { waitUntil: 'domcontentloaded', timeout: 60000 })
         console.log(`First-visit dialog: ${width} ${query}`)
-        await page.locator('.hermes-dashboard').waitFor({ state: 'visible', timeout: 60000 })
+        await waitForDashboard(page)
         const dialog = page.locator('.diandian-onboarding-overlay')
         await dialog.waitFor({ state: 'visible' })
         const state = await dialog.evaluate(element => ({
@@ -905,7 +915,7 @@ async function runFirstVisitDialogChecks(browser) {
         await dialog.locator('.diandian-btn-secondary').click()
         await dialog.waitFor({ state: 'detached' })
         await context.clearCookies()
-        await page.reload({ waitUntil: 'domcontentloaded' })
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 })
         await dialog.waitFor({ state: 'visible' })
         await page.keyboard.press('Escape')
         await dialog.waitFor({ state: 'detached' })
