@@ -5172,3 +5172,9 @@
   /* The topbar owns its own rows, not the separate navigation strip. */
   .hermes-topbar { height: calc(var(--hermes-topbar) + var(--hermes-topbar-wrapped)) !important; }
 }
+
+@media (max-width: 560px) {
+  .diandian-container { position: fixed; top: calc(var(--hermes-topbar) + var(--hermes-topbar-wrapped)); right: 10px; }
+  .diandian-avatar { width: 44px; height: 44px; }
+  .hermes-topbar button, .hermes-topbar [role='button'] { min-width: 44px; min-height: 44px; }
+}
