@@ -96,6 +96,7 @@ export default function Header() {
       <button type="button" aria-label={t('language')} onClick={() => setLocale(locale === 'zh-TW' ? 'en' : 'zh-TW')} className="self-center rounded border border-tf-border bg-transparent px-2 py-1 font-mono text-xs text-tf-muted hover:text-tf-text">
         {locale === 'zh-TW' ? 'EN' : '繁中'}
       </button>
+      <div role="group" aria-labelledby="header-nav-secondary" className="flex max-w-full flex-wrap items-center gap-3">
       <span id="header-nav-secondary" className="self-center font-mono text-xs text-tf-muted">{navigationGroupLabel('secondary', locale)}</span>
       <UtilityLink to="/asset-context" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         {t('hdrAssetContext')}
@@ -126,6 +127,7 @@ export default function Header() {
       <UtilityLink to="/help" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         ? {t('help')}
       </UtilityLink>
+      </div>
       <span className="self-center">
         <ThemeToggle />
       </span>
