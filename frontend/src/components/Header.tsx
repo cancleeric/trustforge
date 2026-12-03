@@ -1,5 +1,5 @@
 import { CONTEXTUAL_NAVIGATION, WORKSPACE_NAVIGATION, navigationGroup, navigationGroupLabel, type NavigationGroup } from '../lib/workspaceNavigation'
-import { Fragment, useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { Link, useMatch } from 'react-router-dom'
 import ThemeToggle from './ThemeToggle'
 import { getHealth } from '../lib/endpoints'
@@ -75,11 +75,13 @@ export default function Header() {
       {/* Primary navigation owns a wrapping row at every width; tier labels
           must not squeeze any core link behind horizontal scrolling. */}
       <nav aria-label={t('mainNav')} className="flex w-full min-w-0 flex-wrap items-center gap-1">
-        {navItems.map((item, index) => (
-          <Fragment key={item.to}>
-            {(index === 0 || navItems[index - 1].group !== item.group) && <span id={`header-nav-${item.group}`} className="self-center whitespace-nowrap px-1 font-mono text-xs text-tf-muted">{navigationGroupLabel(item.group, locale)}</span>}
-            <WorkspaceLink to={item.to} label={item.label} group={item.group} />
-          </Fragment>
+        {(['core', 'monitoring'] as const).map((group) => (
+          <div key={group} role="group" aria-labelledby={`header-nav-${group}`} className="flex max-w-full flex-wrap items-center gap-1">
+            <span id={`header-nav-${group}`} className="self-center whitespace-nowrap px-1 font-mono text-xs text-tf-muted">{navigationGroupLabel(group, locale)}</span>
+            {navItems.filter((item) => item.group === group).map((item) => (
+              <WorkspaceLink key={item.to} to={item.to} label={item.label} group={group} />
+            ))}
+          </div>
         ))}
       </nav>
 
