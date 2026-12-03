@@ -1123,10 +1123,12 @@ def test_dead_letter_sqlite_lock_held_longer_than_busy_timeout_is_fail_closed(tm
     try:
         assert ready.wait(5), "writer did not acquire the lock"
         assert not writer_errors
+        started = time.monotonic()
         result = dead_letters(str(db_path), 32)
-        # Wall time includes host descheduling under parallel full-gate load.
-        # Assert the real SQLite timeout contract and fail-closed outcome
-        # while the writer still holds its lock, rather than a host-speed SLA.
+        elapsed = time.monotonic() - started
+        # Check the actual SQLite contract under the held lock. Separately
+        # retain an end-to-end regression ceiling tied to the audit policy,
+        # not the former arbitrary three-second host-speed assumption.
         assert result is None
         assert thread.is_alive()
         assert not released.is_set()
@@ -1135,6 +1137,7 @@ def test_dead_letter_sqlite_lock_held_longer_than_busy_timeout_is_fail_closed(tm
         # Read back the effective setting: whitespace or a later PRAGMA may
         # otherwise override the first setter without matching its spelling.
         assert effective_timeouts == [1000]
+        assert elapsed < AuditLimits.defaults().read_budgets["local-io"].timeout_seconds
     finally:
         released.set()
         thread.join(timeout=5)
