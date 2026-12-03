@@ -148,6 +148,15 @@ from a row above or an equivalent explicit, colon-free, non-content-derived
 scope; a caller with no documented scope is a contract violation that #960 MUST
 close (add the caller's scope source or refactor it through a path that has one).
 
+Snapshot identifiers MUST NOT be made colon-free by lossy replacement (for example
+`a:b` → `a-b`, which collides with an existing `a-b`). A snapshot id that does
+not satisfy the scope syntax must either be rejected explicitly or converted by
+an explicitly versioned, injective encoding of the complete original UTF-8 id.
+The selected implementation and test vectors belong to #960; #959 does not
+change persistence or authorize a schema/data migration. The legacy content-hash
+fallback below is only for a genuinely absent snapshot identifier, not for a
+present malformed identifier.
+
 `run_scope_id` MUST NOT be derived from claim content (that would re-introduce
 cross-run stability). It MUST match `^[^:]+$` (colon-free — colons would
 ambiguously delimit the canonical id `clm1:{run_scope_id}:{fingerprint}`); an
@@ -355,13 +364,14 @@ identity.** Concretely:
 2. **Dual-read adapter** (`#941`): a single `resolve_claim_id(evidence_dict,
    index, run_scope_id)` helper used by all readers, with three disjoint outcomes:
    - `claim_id` **absent** (pre-#960 snapshot) → return the `legacy:` synthetic key.
-   - `claim_id` **present and matches the full §10 regex** `^clm1:[^:]+:[0-9a-f]{16}(\.d[0-9]+)?$` → return it.
+   - `claim_id` **present and matches the full §10 regex** `^clm1:[^:]+:[0-9a-f]{16}(\.d[0-9]+)?$` **and its parsed run-scope segment equals the authoritative `run_scope_id` argument byte-for-byte** → return it. Validate the argument under §2.2 first. A syntactically valid id from another run MUST be rejected; regex validity alone does not establish membership in the current run.
    - `claim_id` **present but does NOT match** (e.g. `clm2:...`, `clm1:invalid`,
      unprefixed garbage) → **reject fail-closed** (raise); it MUST NOT fall through
      to a `legacy:` key, because an explicitly-present unknown scheme is a
      contract violation per §2.1 (`unknown-scheme-rejected`), not a legacy
      snapshot. This prevents a corrupted/unknown id from masquerading as legacy
      and violating the join/no-dangling invariants.
+   - A present, syntactically valid canonical id whose scope differs from the current run is a contract violation, never a legacy fallback. Reader adapters MUST NOT infer the current run from the id being checked.
 3. **Lazy, read-path-only**: no background migration job, no schema rewrite, no
    replay of old runs. The cost is paid once per read of an old snapshot.
 4. **Deprecation**: `evidence_idx`-as-identity is documented as deprecated at
@@ -539,6 +549,8 @@ of `Evidence.claim_id` values produced by one `build_report` invocation.
     {"id":"determinism-within-run","expect":{"byte_identical_across_repeats":true}},
     {"id":"run-scope-fresh-rerun-disjoint","expect":{"claim_id_overlap":0,"shared_prefix_only":"clm1"}},
     {"id":"run-scope-same-job-replay","expect":{"claim_id_overlap":1.0}},
+    {"id":"reader-wrong-run-canonical","expect":{"syntactically_valid":true,"current_scope":"run-A","claim_scope":"run-B","rejects":true,"legacy_fallback":false}},
+    {"id":"snapshot-scope-lossy-sanitization","expect":{"snapshot_ids":["a:b","a-b"],"outcome":"reject invalid scope or injectively encode; never same scope"}},
     {"id":"empty-run-scope-id","expect":{"raises_before_evidence":true,"evidence_emitted":0}},
     {"id":"nonstring-run-scope-id","expect":{"raises_before_evidence":true}},
     {"id":"dedup-survivor-single-id","expect":{"evidence_claim_ids_after_dedup":"exactly_one_per_admitted_row"}},
@@ -644,3 +656,20 @@ All claims above are grounded in the current `develop` tree:
 - `frontend/src/components/InsightExplainabilityPanel.tsx:33` reads `c.claim_id`.
 - `frontend/src/components/CrossSourceSignalPanel.tsx:63` reads
   `signal.supporting_claim_ids`.
+
+
+## 2026-12-03 continuation audit (design only)
+
+The July status and line references above are historical evidence, not a claim
+that #960 is wholly unimplemented. The current develop source already includes
+canonical `Evidence.claim_id`, `BasisItem.claim_ids`, and the PR2a minting path in
+`agent/orchestrator.build_report`. Do not reimplement those slices.
+
+The read-adapter scope check specified in §5.1 remains required regardless of
+whether any consumer currently implements that adapter. This is a contract gap,
+not evidence of an exploitable deployed adapter. The current
+`historical_replay.replay_snapshot` replaces colons in a present snapshot id,
+which maps distinct `a:b` and `a-b` identifiers to one scope. #960 owns correcting
+that source behavior and verifying snapshot compatibility; this document only
+makes the existing disjoint-run requirement testable. No stored snapshot is
+rewritten, no migration or deployment is performed by this contract update.
