@@ -1,3 +1,5 @@
+import { Link } from 'react-router-dom'
+import { WORKSPACE_NAVIGATION } from '../lib/workspaceNavigation'
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { modeLabel, useHermesI18n } from './hermesI18n'
@@ -74,13 +76,10 @@ export default function HermesLeftRail({
   const goalsDialogRef = useRef<HTMLElement>(null)
   // N70：從 HermesTopBar 原封搬過來（含 description，nav 的 tooltip/無障礙說明
   // 都靠它），只換了容器。
-  const navItems = [
-    { id: 'analyze' as const, label: t('analyze'), description: locale === 'zh-TW' ? '找出風險、原因與可追溯證據' : 'Find risks, reasons, and traceable evidence' },
-    { id: 'compare' as const, label: t('compare'), description: locale === 'zh-TW' ? '並排比較兩個資產的可信狀態' : 'Compare two assets side by side' },
-    { id: 'history' as const, label: t('history'), description: locale === 'zh-TW' ? '查看信任與資料完整度如何變化' : 'Review trust and completeness over time' },
-    { id: 'status' as const, label: t('sources'), description: locale === 'zh-TW' ? '確認資料來源是否正常更新' : 'Check whether sources are updating' },
-    { id: 'costs' as const, label: t('costs'), description: locale === 'zh-TW' ? '查看分析使用量與模型費用' : 'Review analysis usage and model cost' },
-  ]
+  const navItems = WORKSPACE_NAVIGATION.map((item) => ({
+    ...item, label: t(item.label), description: locale === 'zh-TW' ? item.zh : item.en,
+  }))
+
   // N42: 訊息串永遠停在 scrollTop 0，最新一則被切在容器下緣——實測 14 組
   // （2 locale × 7 視窗）全部 `scrollTop: 0`，而 scrollHeight 最高 1403、
   // clientHeight 只有 140。也就是說使用者從來看不到 HERMES 剛剛回了什麼，
@@ -195,7 +194,7 @@ export default function HermesLeftRail({
             ⚠️ ≤560px 這一區會被抽成頂欄下的橫向控制條，標題在那裡是純浪費寬度，
             已在 hermes.css 的 N70/N71 手機段落 `display:none`。 */}
         <p className="hermes-rail-group">{t('railGroupNav')}</p>
-        <button type="button" className="hermes-nav-item" onClick={onHome} aria-pressed={activeModule === null}>
+        <button type="button" className="hermes-nav-item" onClick={onHome} aria-pressed={activeModule === null} aria-current={activeModule === null ? 'page' : undefined}>
           {t('homeAria')}
         </button>
         {/* N70（CEO：「使用者要按要點的功能統一到最左邊的選單欄中」）：
@@ -203,6 +202,9 @@ export default function HermesLeftRail({
             比較的入口——角度已改由題目推導，而推導器不會產生 comparison。
             導覽是「有哪些功能」，不是進階選項，五項一律顯示；新手模式該減的
             是版面密度，不是功能的存在。 */}
+        <Link to="/plan" className="hermes-nav-item" style={{ textDecoration: 'none' }} data-nav-group="core" data-description={locale === 'zh-TW' ? '規劃分析問題與資料需求' : 'Plan a question and its data requirements'}>
+          {locale === 'zh-TW' ? '規劃' : 'PLAN'}
+        </Link>
         {navItems.map((item) => (
           <button
             type="button"
@@ -210,6 +212,8 @@ export default function HermesLeftRail({
             className="hermes-nav-item"
             onClick={() => onModuleSelect?.(item.id)}
             aria-pressed={activeModule === item.id}
+            aria-current={activeModule === item.id ? 'page' : undefined}
+            data-nav-group={item.group}
             aria-description={item.description}
             data-description={item.description}
           >

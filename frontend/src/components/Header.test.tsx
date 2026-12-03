@@ -78,3 +78,19 @@ describe('Header 導覽入口', () => {
     expect(hrefs).toContain('/settings')
   })
 })
+
+
+describe('shared workspace active route', () => {
+  it.each(['/analyze?coin=ETH', '/compare?coin=BTC&coin2=ETH', '/history', '/status', '/costs'])('marks exactly one current route for %s', async (path) => {
+    vi.resetModules()
+    const { default: Header } = await import('./Header')
+    const { HermesI18nProvider } = await import('../hermes/hermesI18n')
+    const { container } = render(<MemoryRouter initialEntries={[path]}><HermesI18nProvider><Header /></HermesI18nProvider></MemoryRouter>)
+    const current = container.querySelectorAll('[aria-current="page"]')
+    expect(current).toHaveLength(1)
+    expect(current[0].getAttribute('href')).toBe(path.split('?')[0])
+    expect(container.querySelector('a[href="/"]')).toBeTruthy()
+    expect(container.querySelectorAll('[data-nav-group="core"]').length).toBe(5)
+    expect(container.querySelectorAll('[data-nav-group="monitoring"]').length).toBe(2)
+  })
+})
