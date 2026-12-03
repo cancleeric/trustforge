@@ -1081,10 +1081,13 @@ def test_dead_letter_sqlite_lock_held_longer_than_busy_timeout_is_fail_closed(tm
     writer_errors: list[BaseException] = []
     connections: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     statements: list[str] = []
+    effective_timeouts: list[int] = []
 
     class ObservedConnection(sqlite3.Connection):
         def execute(self, sql, parameters=(), /):
             statements.append(sql)
+            if sql.lstrip().upper().startswith("SELECT "):
+                effective_timeouts.append(super().execute("PRAGMA busy_timeout").fetchone()[0])
             return super().execute(sql, parameters)
 
     def observe_connect(*args, **kwargs):
@@ -1129,6 +1132,9 @@ def test_dead_letter_sqlite_lock_held_longer_than_busy_timeout_is_fail_closed(tm
         assert not released.is_set()
         assert connections == [(("file:" + str(db_path) + "?mode=ro",), {"uri": True, "timeout": 1})]
         assert [sql for sql in statements if sql.startswith("PRAGMA busy_timeout=")] == ["PRAGMA busy_timeout=1000"]
+        # Read back the effective setting: whitespace or a later PRAGMA may
+        # otherwise override the first setter without matching its spelling.
+        assert effective_timeouts == [1000]
     finally:
         released.set()
         thread.join(timeout=5)
