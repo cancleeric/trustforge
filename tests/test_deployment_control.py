@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+from queue import SimpleQueue
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 
@@ -898,41 +899,48 @@ def test_checkpoint_rollback_and_tamper_fail_terminal_head_challenge(tmp_path):
 def test_concurrent_checkpoint_readers_never_observe_partial_file(tmp_path):
     control = _control(tmp_path)
     _start_canary(control, "checkpoint-concurrency")
-    records = control._records()
-    terminal = records[-1]
-    errors = []
-    ready = threading.Barrier(5)
+    terminal = control._records()[-1]
+    start = threading.Barrier(4)
+    stop = threading.Event()
+    errors = SimpleQueue()
 
     def writer():
-        ready.wait(timeout=30)
-        try:
-            for _ in range(30):
-                control._write_checkpoint(terminal_record=terminal)
-        except Exception as exc:
-            errors.append(exc)
+        for _ in range(30):
+            if stop.is_set():
+                return
+            control._write_checkpoint(terminal_record=terminal)
 
     def reader():
-        ready.wait(timeout=30)
         for _ in range(100):
-            try:
-                control.routing_snapshot()
-            except Exception as exc:  # asserted below
-                errors.append(exc)
+            if stop.is_set():
+                return
+            control.routing_snapshot()
 
-    workers = [threading.Thread(target=writer)] + [
-        threading.Thread(target=reader) for _ in range(3)
+    def run(action):
+        try:
+            start.wait(timeout=30)
+            action()
+        except BaseException as exc:
+            errors.put(exc)
+
+    # Preserve all 30 writes/300 reads with a simultaneous start. Worker errors
+    # must fail the test, including writer errors. Daemon workers are confined to
+    # this test's private control/tmp_path and cannot hold the isolated pytest
+    # process open if the deadlock assertion fires.
+    workers = [threading.Thread(target=run, args=(writer,), daemon=True)] + [
+        threading.Thread(target=run, args=(reader,), daemon=True) for _ in range(3)
     ]
     for worker in workers:
         worker.start()
-    ready.wait(timeout=30)
-    # This tests atomicity, not a five-second replay throughput budget. All
-    # 300 authenticated snapshots and 30 durable writes remain exercised;
-    # one shared deadline still catches a lock that does not make progress.
     deadline = time.monotonic() + 30
-    for worker in workers:
-        worker.join(max(0, deadline - time.monotonic()))
-    assert not any(worker.is_alive() for worker in workers), "checkpoint concurrency workers exceeded shared 30s deadline"
-    assert errors == []
+    try:
+        for worker in workers:
+            worker.join(max(0, deadline - time.monotonic()))
+        assert not any(worker.is_alive() for worker in workers), "checkpoint workers stalled"
+        if not errors.empty():
+            raise errors.get()
+    finally:
+        stop.set()
 
 
 def test_clock_rollback_blocks_b_and_start_but_status_remains_available(tmp_path):
