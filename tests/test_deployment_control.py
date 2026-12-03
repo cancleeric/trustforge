@@ -5,7 +5,8 @@ import hashlib
 import json
 import os
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from queue import SimpleQueue
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 
@@ -900,24 +901,46 @@ def test_concurrent_checkpoint_readers_never_observe_partial_file(tmp_path):
     _start_canary(control, "checkpoint-concurrency")
     terminal = control._records()[-1]
     start = threading.Barrier(4)
+    stop = threading.Event()
+    errors = SimpleQueue()
 
     def writer():
-        start.wait(timeout=30)
         for _ in range(30):
+            if stop.is_set():
+                return
             control._write_checkpoint(terminal_record=terminal)
 
     def reader():
-        start.wait(timeout=30)
         for _ in range(100):
+            if stop.is_set():
+                return
             control.routing_snapshot()
 
-    # This verifies atomic publication, not a five-second host-speed SLA.
-    # Start all four workers together and surface exceptions from writers too.
-    # A bounded wait still detects a deadlock without depending on CI load.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(writer)] + [pool.submit(reader) for _ in range(3)]
-        for future in futures:
-            future.result(timeout=30)
+    def run(action):
+        try:
+            start.wait(timeout=30)
+            action()
+        except BaseException as exc:
+            errors.put(exc)
+
+    # Preserve all 30 writes/300 reads with a simultaneous start. Worker errors
+    # must fail the test, including writer errors. Daemon workers are confined to
+    # this test's private control/tmp_path and cannot hold the isolated pytest
+    # process open if the deadlock assertion fires.
+    workers = [threading.Thread(target=run, args=(writer,), daemon=True)] + [
+        threading.Thread(target=run, args=(reader,), daemon=True) for _ in range(3)
+    ]
+    for worker in workers:
+        worker.start()
+    deadline = time.monotonic() + 30
+    try:
+        for worker in workers:
+            worker.join(max(0, deadline - time.monotonic()))
+        assert not any(worker.is_alive() for worker in workers), "checkpoint workers stalled"
+        if not errors.empty():
+            raise errors.get()
+    finally:
+        stop.set()
 
 
 def test_clock_rollback_blocks_b_and_start_but_status_remains_available(tmp_path):
