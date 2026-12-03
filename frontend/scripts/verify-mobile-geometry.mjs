@@ -875,12 +875,14 @@ async function runThemeContrastChecks(browser) {
 // first-visit transparency or keyboard-focus regression.
 async function runFirstVisitDialogChecks(browser) {
   for (const width of [320, 390]) {
-    for (const query of ['qa=1', 'qa=1&reducedMotion=1']) {
+    for (const query of ['qa=1', 'reducedMotion=1']) {
       const context = await browser.newContext({ viewport: { width, height: 844 } })
       try {
         const page = await context.newPage()
         await page.route('**/api/**', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
         await page.goto(`${BASE_URL}/?${query}`, { waitUntil: 'domcontentloaded' })
+        console.log(`First-visit dialog: ${width} ${query}`)
+        await page.locator('.hermes-dashboard').waitFor({ state: 'visible', timeout: 60000 })
         const dialog = page.locator('.diandian-onboarding-overlay')
         await dialog.waitFor({ state: 'visible' })
         const state = await dialog.evaluate(element => ({
