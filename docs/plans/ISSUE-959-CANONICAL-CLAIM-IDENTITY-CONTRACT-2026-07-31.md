@@ -152,17 +152,17 @@ Snapshot identifiers MUST NOT be made colon-free by lossy replacement (for examp
 `a:b` → `a-b`, which collides with an existing `a-b`). A snapshot id that does
 not satisfy the scope syntax must either be rejected explicitly or converted by
 an explicitly versioned, injective encoding of the complete original UTF-8 id.
-All accepted-input branches together MUST be collision-free: raw explicit ids,
-encoded explicit ids, and anonymous content-hash scopes have disjoint output
-spaces. The selected #960 compatibility mapping keeps ordinary colon-free ids
-unchanged, reserves `replay-` for anonymous scopes, and reserves `snapshot-id-v1-`
-for encoded explicit ids. Any explicit id starting with either reserved prefix
-is encoded as `snapshot-id-v1-` plus lowercase hex of the complete original UTF-8
-id. All other explicit ids pass through; malformed (empty/nonstring/colon)
-ids are rejected. Encoding an already-prefixed id encodes its entire text, not
-its decoded payload. Thus raw outputs have neither prefix, encoded outputs have
-only the encoded prefix, and anonymous outputs have only the fallback prefix.
-Test vectors and runtime implementation belong to #960; #959 does not
+For the existing `clm1` scheme, #960 MUST NOT introduce a newly encoded
+explicit-id namespace: any colon-free output could equal another snapshot's
+previously exported raw scope. Preserve ordinary accepted explicit ids exactly;
+reject the `replay-` prefix reserved by the existing anonymous fallback, rather
+than remapping it. A proposed wider encoding requires a separately reviewed,
+versioned identity scheme with an explicit old/new-artifact coexistence plan.
+The v1 accepted explicit domain is non-empty colon-free strings not starting
+with `replay-`; anonymous scopes start with `replay-`, so the admitted branches
+are disjoint without inventing a new mapping. Previously exported artifacts are
+not rewritten and historical collisions are not declared repaired by this
+validation-only patch. Test vectors and runtime implementation belong to #960; #959 does not
 change persistence or authorize a schema/data migration. The legacy content-hash
 fallback below is only for a genuinely absent snapshot identifier, not for a
 present malformed identifier.
