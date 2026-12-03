@@ -110,14 +110,17 @@ def test_replay_preserves_valid_snapshot_identity_without_aliasing():
         replay_snapshot(snapshot, query="test")
 
 
-def test_replay_explicit_id_cannot_alias_anonymous_scope_or_encoded_scope():
+def test_replay_explicit_id_cannot_alias_anonymous_scope():
     snapshot = _snapshot({"id": "a", "kind": "regulatory", "text": "BTC regulation update", "published_at": "2021-06-30T12:00:00Z"})
     anonymous = replay_snapshot(snapshot, query="test")
     snapshot["snapshot_id"] = anonymous["run_scope_id"]
-    explicit = replay_snapshot(snapshot, query="test")
-    snapshot["snapshot_id"] = explicit["run_scope_id"]
-    prefixed = replay_snapshot(snapshot, query="test")
-    assert len({anonymous["run_scope_id"], explicit["run_scope_id"], prefixed["run_scope_id"]}) == 3
-    assert {x["claim_id"] for x in anonymous["evidence"]}.isdisjoint(x["claim_id"] for x in explicit["evidence"])
-    assert {x["claim_id"] for x in explicit["evidence"]}.isdisjoint(x["claim_id"] for x in prefixed["evidence"])
-    assert replay_snapshot(snapshot, query="test")["run_scope_id"] == prefixed["run_scope_id"]
+    with pytest.raises(ValueError, match="reserved anonymous replay namespace"):
+        replay_snapshot(snapshot, query="test")
+
+
+def test_replay_preserves_existing_encoded_looking_ids_without_remapping():
+    snapshot = _snapshot({"id": "a", "kind": "regulatory", "text": "BTC regulation update", "published_at": "2021-06-30T12:00:00Z"})
+    snapshot["snapshot_id"] = "snapshot-id-v1-7265706c61792d627463"
+    result = replay_snapshot(snapshot, query="test")
+    assert result["run_scope_id"] == snapshot["snapshot_id"]
+    assert all(item["claim_id"].startswith("clm1:" + snapshot["snapshot_id"] + ":") for item in result["evidence"])

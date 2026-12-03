@@ -67,13 +67,12 @@ def replay_snapshot(snapshot: dict[str, Any], *, query: str, qtype: QuestionType
         # An explicitly malformed identity is not an anonymous legacy snapshot.
         if not isinstance(snapshot_id, str) or not snapshot_id or ":" in snapshot_id:
             raise ValueError("snapshot_id must be a non-empty, colon-free string")
-        # Reserve the anonymous fallback and encoded-id namespaces. Encode any
-        # explicit id in either namespace, including the complete prefix, so a
-        # raw id can never alias an anonymous scope or an encoded explicit id.
-        run_scope_id = (
-            "snapshot-id-v1-" + snapshot_id.encode("utf-8").hex()
-            if snapshot_id.startswith(("replay-", "snapshot-id-v1-")) else snapshot_id
-        )
+        # Existing clm1 exports admitted arbitrary colon-free ids. Introducing
+        # an encoded namespace could reuse one of those old ids. Preserve exact
+        # identities; reject the anonymous namespace rather than remapping it.
+        if snapshot_id.startswith("replay-"):
+            raise ValueError("snapshot_id uses reserved anonymous replay namespace")
+        run_scope_id = snapshot_id
     else:
         run_scope_id = "replay-" + hashlib.sha256(
             json.dumps(snapshot, sort_keys=True, default=str).encode("utf-8")
