@@ -313,9 +313,25 @@ HTTP 200 is exactly `{ok: true, data: Result}`. Result is a closed object with
 required `schema_version` (`open-question-result/v1`), `contract_version`
 (`open-question/v1`), `result_id`, `job_id`, `run_scope_id`, `locale` and `report`.
 IDs and normalized locale follow the receipt rules; run_scope_id equals the
-stored owning job_id. `report` follows the existing Report/Evidence public
-schema, including real limitations for partial results and #959 canonical
-references. This reuses the report schema, not an untyped provider payload.
+stored owning job_id. `evidence` is also a required sibling field in Result:
+an array of the existing typed public Evidence objects, including #959 canonical
+claim IDs. It is not nested inside `report` (legacy Report has no evidence
+field). Basis references join only this result's evidence/registry, under its
+independent authoritative run_scope_id; partial results carry real limitations.
+
+`report` is a new closed `OpenQuestionReportV1`, not a relabeled legacy Report.
+Its allowed/required fields and individual field types are exactly the current
+OpenAPI Report properties/required set, except: remove `coin`; add required
+`schema_version` literal `open-question-report/v1` and required `assets` (array
+of unique canonical asset symbols retained from the validated executed plan,
+possibly empty when no asset is resolved); replace legacy `question_type` enum
+with the sole literal `open-question`; and bind required `question` to the
+accepted exact trimmed original question. All remaining existing Report fields
+and their constraints, including decision state and optional typed official
+state, retain their public meaning. No extra properties or untyped provider
+payload is permitted. #966 must implement this separate serializer/OpenAPI type
+and keep legacy Report/AnalyzeSingleData unchanged. Unknown or combined intent
+must not be coerced to an enum or dummy coin to satisfy the old schema.
 A receipt with a non-null result_id MUST read that immutable result directly;
 it must not substitute the job's newest result or another locale's result.
 Job projection's result_id can point to the currently authoritative result,
@@ -363,7 +379,8 @@ foreign caller gets identical 404/no-store; swapped result/job ownership fails.
     "clarification-closed-projection-no-result", "partial-requires-real-result-and-safe-error",
     "receipt-immutable-while-job-state-changes",
     "different-hints-no-content-reuse", "same-content-different-caller-no-reuse",
-    "immutable-result-owner-read", "localized-receipt-reads-exact-result",
+    "immutable-result-owner-read", "localized-receipt-reads-exact-result", "typed-result-carries-sibling-evidence",
+    "open-report-unknown-and-multiasset-no-legacy-enum-coercion",
     "uncertain-provider-projects-nonterminal-reconciling",
     "owner-reads-all-statuses-private-no-store", "pre-version-parser-v1-compatible",
     "job-id-100-character-receipt-query-roundtrip", "pending-409-retry-after-required"
