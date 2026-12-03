@@ -142,3 +142,25 @@ it('#947 exposes navigation disclosure and closes on Escape', () => {
   expect(trigger).toHaveAttribute('aria-expanded', 'false')
   expect(document.activeElement).toBe(trigger)
 })
+
+
+it('#947 keeps a null-relatedTarget pointer transition actionable and closes for overlays', () => {
+  const onModuleSelect = vi.fn()
+  const onToggleShip = vi.fn()
+  const { container } = render(<MemoryRouter><HermesI18nProvider><HermesLeftRail hermesMessage="" hasOrder={false} focus="risk" coin="BTC" query="" submitLabel="送出" onQuery={vi.fn()} onSubmit={vi.fn()} onModuleSelect={onModuleSelect} onToggleShip={onToggleShip} /></HermesI18nProvider></MemoryRouter>)
+  const trigger = container.querySelector('.hermes-mobile-nav-toggle')!
+  const nav = container.querySelector('#hermes-workspace-navigation')!
+  fireEvent.click(trigger)
+  fireEvent.blur(trigger, { relatedTarget: null })
+  expect(trigger).toHaveAttribute('aria-expanded', 'true')
+  fireEvent.click(nav.querySelectorAll('button')[1])
+  expect(onModuleSelect).toHaveBeenCalledWith('analyze')
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  fireEvent.click(trigger)
+  fireEvent.click(container.querySelector('.hermes-ship-toggle')!)
+  expect(onToggleShip).toHaveBeenCalledOnce()
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  fireEvent.click(trigger)
+  fireEvent.pointerDown(document.body)
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+})
