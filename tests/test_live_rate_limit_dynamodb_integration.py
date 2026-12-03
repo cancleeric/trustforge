@@ -96,14 +96,18 @@ def test_shared_counter_enforces_each_side_of_window_rollover(monkeypatch, fixed
     table = _FakeDynamoDBTable()
     monkeypatch.setattr(rate_limit_store, "_default_store_instance", _make_store(table))
     ip = "203.0.113.13"
-    # Exhaust the old bucket immediately before its boundary, then independently
-    # exhaust the new bucket. A clock rollover must not make the test flaky or
+    # Exhaust the old bucket at its start and deny again before its end, then
+    # independently exhaust the new bucket. A clock rollover must not cause flake or
     # weaken either window's quota assertions.
-    for now in [1001 * web._RATE_WINDOW - 0.001, 1001 * web._RATE_WINDOW]:
+    for now in [1000 * web._RATE_WINDOW, 1001 * web._RATE_WINDOW]:
         fixed_rate_clock[0] = now
         for _ in range(web._RATE_MAX):
             web._check_live_rate_limit(ip)
         with pytest.raises(web.TooManyRequests):
             web._check_live_rate_limit(ip)
+        if now == 1000 * web._RATE_WINDOW:
+            fixed_rate_clock[0] = 1001 * web._RATE_WINDOW - 0.001
+            with pytest.raises(web.TooManyRequests):
+                web._check_live_rate_limit(ip)
     assert web._rate_buckets == {}
-    assert table.call_count == 2 * (web._RATE_MAX + 1)
+    assert table.call_count == 2 * (web._RATE_MAX + 1) + 1
