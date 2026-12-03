@@ -1179,7 +1179,7 @@ def test_connect_handoff_orders_stop_and_does_not_lock_hanging_response(
 
         def connect_ex(self, _address):
             connect_entered.set()
-            assert allow_connect.wait(1)
+            assert allow_connect.wait(30)
             return 0
 
         def settimeout(self, _timeout):
@@ -1200,7 +1200,7 @@ def test_connect_handoff_orders_stop_and_does_not_lock_hanging_response(
             connect_timeout=0.1,
         ):
             connected.set()
-            release_hang.wait(2)
+            release_hang.wait()
 
     def stop():
         control.prepare(
@@ -1210,24 +1210,40 @@ def test_connect_handoff_orders_stop_and_does_not_lock_hanging_response(
         )
         stop_done.set()
 
-    worker = threading.Thread(target=hanging_candidate)
+    errors = SimpleQueue()
+
+    def observe(action):
+        try:
+            action()
+        except BaseException as exc:
+            errors.put(exc)
+
+    worker = threading.Thread(target=observe, args=(hanging_candidate,), daemon=True)
+    stopper = threading.Thread(target=observe, args=(stop,), daemon=True)
     worker.start()
-    assert connect_entered.wait(1)
-    stopper = threading.Thread(target=stop)
-    stopper.start()
-    assert not stop_done.wait(0.05)
-    allow_connect.set()
-    assert connected.wait(1)
-    assert stop_done.wait(0.5)
-    assert worker.is_alive()
-    assert control.ledger.epoch_stopped(
-        ledger_id=control._records()[0]["ledger_id"], canary_epoch=epoch
-    )
-    release_hang.set()
-    worker.join(1)
-    stopper.join(1)
+    try:
+        assert connect_entered.wait(30)
+        stopper.start()
+        assert not stop_done.wait(0.05)
+        allow_connect.set()
+        assert connected.wait(30)
+        # The response stays blocked until finally releases it. This checks
+        # lock ownership directly, not a 500ms host-speed assumption.
+        assert stop_done.wait(30)
+        assert worker.is_alive()
+        assert control.ledger.epoch_stopped(
+            ledger_id=control._records()[0]["ledger_id"], canary_epoch=epoch
+        )
+    finally:
+        allow_connect.set()
+        release_hang.set()
+        worker.join(30)
+        if stopper.ident is not None:
+            stopper.join(30)
     assert not worker.is_alive()
     assert not stopper.is_alive()
+    if not errors.empty():
+        raise errors.get()
 
 
 def test_candidate_connect_uses_hard_nonblocking_select_deadline(tmp_path, monkeypatch):
