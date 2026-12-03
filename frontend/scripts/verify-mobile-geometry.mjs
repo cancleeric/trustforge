@@ -15,6 +15,7 @@ const VIEWPORTS = [
 // "the width the bug was originally found at" can't silently leave 11 other
 // breakpoints broken (or newly break them).
 const HIT_TEST_VIEWPORTS = [
+  { width: 320, height: 568 },
   { width: 375, height: 667 }, { width: 390, height: 844 }, { width: 430, height: 932 },
   { width: 540, height: 720 }, { width: 561, height: 700 }, { width: 680, height: 500 },
   { width: 768, height: 1024 }, { width: 900, height: 620 }, { width: 960, height: 482 },
@@ -71,7 +72,7 @@ const vite = spawn(
 
 try {
   await waitForServer(vite, BASE_URL)
-  const browser = await chromium.launch()
+  const browser = await chromium.launch({ channel: process.env.TRUSTFORGE_BROWSER_CHANNEL || undefined })
   try {
     for (const viewport of VIEWPORTS) {
       const page = await browser.newPage({ viewport })
@@ -876,7 +877,7 @@ async function runThemeContrastChecks(browser) {
 async function runFirstVisitDialogChecks(browser) {
   for (const width of [320, 390]) {
     for (const query of ['qa=1', 'reducedMotion=1']) {
-      const context = await browser.newContext({ viewport: { width, height: 844 } })
+      const context = await browser.newContext({ viewport: { width, height: width === 320 ? 568 : 844 } })
       try {
         const page = await context.newPage()
         await page.route('**/api/**', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
