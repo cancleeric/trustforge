@@ -74,10 +74,28 @@ and each exact hint. It must not reuse the v1 coin/mode fingerprint with dummy
 coin/mode values. Scope/key/fingerprint HMAC secrets remain purpose-separated
 per #957; no new key or spending authority is implied here.
 
-Transport namespace is version-bound. Same key + same validated request replays
+Transport receipt namespaces are version-bound, but admission ownership is not.
+The server MUST atomically bind `(trusted caller identity, transport key identity)`
+to the first admitted contract version in a shared intent-owner authority before
+any version-specific side effect. Its caller/key identities use the approved
+#957 authority and key-lifecycle semantics, never client-controlled scope or raw
+keys in storage/logs. Same caller/key presented under a different contract
+version returns fixed 409 with zero new admission, provider work or reservation;
+it does not expose or reinterpret the other version's receipt.
+
+An existing v1 receipt is authoritative even if no owner-guard row exists yet.
+The migration/dual-read path must atomically inspect/bind that ownership before
+v2 admission; it cannot create a v2 owner then discover an old v1 receipt later.
+Where the guard and legacy receipt cannot share an atomic authority, v2 remains
+disabled. All v1 admission producers must participate in the shared guard, or
+stop accepting new work while retaining old receipt reads, before v2 is enabled.
+An old unguarded v1 binary must not remain an admitting rollback target. This is
+an activation prerequisite, not permission to mutate production storage.
+
+Within the bound version, same key + same validated request replays
 the original receipt with no new admission, provider work or cost; same key +
 different request in the same namespace returns 409. A client must not change
-version on retry. A fresh rerun allocates a new intent key and job/run identity;
+version on retry; the server guard enforces this even for buggy or hostile clients. A fresh rerun allocates a new intent key and job/run identity;
 retrying that rerun uses the same key. Never reinterpret old durable receipts.
 
 ## 4. Durable boundary and execution
@@ -162,7 +180,9 @@ in-doubt/recoverable and cannot be blindly submitted again as legacy.
     "zh-TW", "en", "mixed-language", "no-client-enum-whitelist",
     "duplicate-json-key-rejected-before-work", "unknown-version-no-fallback",
     "missing-key-no-side-effects", "same-key-replay-zero-new-cost",
-    "same-key-changed-hints-conflict", "fresh-intent-disjoint-run",
+    "same-key-changed-hints-conflict", "same-key-cross-version-zero-cost-conflict",
+    "concurrent-v1-v2-single-intent-owner", "legacy-receipt-binds-owner-before-v2",
+    "unguarded-v1-producer-blocks-v2-activation", "fresh-intent-disjoint-run",
     "caller-cannot-supply-authoritative-plan", "provider-plan-cannot-grant-tools",
     "executor-disabled-no-false-acceptance", "authority-failure-no-local-fallback",
     "legacy-scheduled-unchanged", "legacy-comparison-unchanged",
