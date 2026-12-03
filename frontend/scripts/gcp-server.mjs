@@ -110,7 +110,7 @@ async function proxyRequest(request, response, path, backend, getToken, fetchReq
   const type = upstream.headers.get('content-type') ?? ''
   if (!/^application\/json(?:\s*;|$)/i.test(type)) {
     await upstream.body?.cancel()
-    return sendJson(response, 502, 'upstream_unavailable')
+    return sendJson(response, upstream.status === 503 ? 503 : 502, 'upstream_unavailable')
   }
   const payload = upstream.body && await readBounded(upstream.body, maxResponse)
   if (!payload) return sendJson(response, 502, 'upstream_unavailable')

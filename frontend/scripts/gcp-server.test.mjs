@@ -118,6 +118,13 @@ test('invalid audience or non-JSON upstream errors fail closed', async t => {
   assert.deepEqual(await error.json(), { error: 'upstream_unavailable' })
 })
 
+test('an empty upstream overload response keeps the 503 status without exposing upstream data', async t => {
+  const { url } = await start(t, { upstream: () => new Response(null, { status: 503 }) })
+  const response = await fetch(url + '/health')
+  assert.equal(response.status, 503)
+  assert.deepEqual(await response.json(), { error: 'upstream_unavailable' })
+})
+
 test('serves the UI and immutable assets without obtaining identity', async t => {
   const { requests, url } = await start(t)
   const home = await fetch(url + '/')
