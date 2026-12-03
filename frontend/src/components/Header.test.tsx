@@ -94,3 +94,13 @@ describe('shared workspace active route', () => {
     expect(container.querySelectorAll('[data-nav-group="monitoring"]').length).toBe(2)
   })
 })
+
+
+it.each(['/settings', '/settings/', '/settings/unknown'])('#938 utility route matching for %s', async (path) => {
+  vi.resetModules()
+  const { default: Header } = await import('./Header')
+  const { HermesI18nProvider } = await import('../hermes/hermesI18n')
+  const { container } = render(<MemoryRouter initialEntries={[path]}><HermesI18nProvider><Header /></HermesI18nProvider></MemoryRouter>)
+  const settings = container.querySelector('a[href="/settings"]')!
+  expect(settings.getAttribute('aria-current')).toBe(path === '/settings/unknown' ? null : 'page')
+})
