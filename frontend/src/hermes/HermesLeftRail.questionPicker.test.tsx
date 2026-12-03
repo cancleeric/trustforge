@@ -134,4 +134,10 @@ it('#947 exposes navigation disclosure and closes on Escape', () => {
   expect(trigger).toHaveAttribute('aria-expanded', 'false')
   expect(nav.classList.contains('is-open')).toBe(false)
   expect(document.activeElement).toBe(trigger)
+  fireEvent.click(trigger)
+  const item = nav.querySelector('button')!
+  item.focus()
+  fireEvent.keyDown(item, { key: 'Escape' })
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  expect(document.activeElement).toBe(trigger)
 })

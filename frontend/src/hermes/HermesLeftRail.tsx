@@ -73,21 +73,6 @@ export default function HermesLeftRail({
   const [goalsOpen, setGoalsOpen] = useState(false)
   const [navigationOpen, setNavigationOpen] = useState(false)
   const navigationTrigger = useRef<HTMLButtonElement>(null)
-  useEffect(() => {
-    const frame = navigationTrigger.current?.closest<HTMLElement>('.hermes-frame')
-    const topbar = frame?.querySelector<HTMLElement>('.hermes-topbar')
-    if (!frame || !topbar) return
-    const update = () => frame.style.setProperty('--mobile-navigation-top', `${topbar.getBoundingClientRect().bottom}px`)
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(topbar)
-    window.addEventListener('resize', update)
-    return () => {
-      observer.disconnect()
-      window.removeEventListener('resize', update)
-      frame.style.removeProperty('--mobile-navigation-top')
-    }
-  }, [])
   const goalsTriggerRef = useRef<HTMLButtonElement>(null)
   const goalsDialogRef = useRef<HTMLElement>(null)
   // N70：從 HermesTopBar 原封搬過來（含 description，nav 的 tooltip/無障礙說明
@@ -164,7 +149,10 @@ export default function HermesLeftRail({
         else element.setAttribute('aria-hidden', ariaHidden)
         ;(element as HTMLElement).inert = inert
       }
-      if (trigger?.isConnected) trigger.focus()
+      if (trigger?.isConnected) {
+        const target = trigger.getClientRects().length ? trigger : navigationTrigger.current
+        target?.focus()
+      }
     }
   }, [goalsOpen])
   return (
@@ -198,7 +186,12 @@ export default function HermesLeftRail({
           `.hermes-rail-split`）：≥1280px 並排成四格，窄螢幕自動退回今天已驗證
           的單欄堆疊。左側總寬仍然只由 `--hermes-rail` 表示，所以中間全息區、
           底部管線條、右軌那些 `left: var(--hermes-rail)` 的規則一行都不用改。 */}
-      <div className="hermes-rail-menu" onBlur={(event) => {
+      <div className="hermes-rail-menu" onKeyDown={(event) => {
+        if (event.key === 'Escape' && navigationOpen) {
+          setNavigationOpen(false)
+          navigationTrigger.current?.focus()
+        }
+      }} onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) setNavigationOpen(false)
       }}>
       {/* N70 控制區：原本散在頂欄右半邊的所有可按項目。市場遙測（原本佔這個
