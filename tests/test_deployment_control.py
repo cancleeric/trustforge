@@ -1172,13 +1172,29 @@ def test_connect_handoff_orders_stop_and_does_not_lock_hanging_response(
     connected = threading.Event()
     release_hang = threading.Event()
     stop_done = threading.Event()
+    progress = threading.Condition()
+    errors = SimpleQueue()
+
+    def signal(event):
+        with progress:
+            event.set()
+            progress.notify_all()
+
+    def wait_event(event):
+        with progress:
+            reached = progress.wait_for(
+                lambda: event.is_set() or not errors.empty(), timeout=30
+            )
+            if not errors.empty():
+                raise errors.get()
+            assert reached and event.is_set(), "handoff worker stalled"
 
     class BoundedSocket:
         def setblocking(self, _enabled):
             return None
 
         def connect_ex(self, _address):
-            connect_entered.set()
+            signal(connect_entered)
             assert allow_connect.wait(30)
             return 0
 
@@ -1199,7 +1215,7 @@ def test_connect_handoff_orders_stop_and_does_not_lock_hanging_response(
             reservation_id=reservation_id,
             connect_timeout=0.1,
         ):
-            connected.set()
+            signal(connected)
             release_hang.wait()
 
     def stop():
@@ -1208,28 +1224,28 @@ def test_connect_handoff_orders_stop_and_does_not_lock_hanging_response(
             _authorization(control, "stop", "stop-hanging-b"),
             now=NOW,
         )
-        stop_done.set()
-
-    errors = SimpleQueue()
+        signal(stop_done)
 
     def observe(action):
         try:
             action()
         except BaseException as exc:
-            errors.put(exc)
+            with progress:
+                errors.put(exc)
+                progress.notify_all()
 
     worker = threading.Thread(target=observe, args=(hanging_candidate,), daemon=True)
     stopper = threading.Thread(target=observe, args=(stop,), daemon=True)
     worker.start()
     try:
-        assert connect_entered.wait(30)
+        wait_event(connect_entered)
         stopper.start()
         assert not stop_done.wait(0.05)
         allow_connect.set()
-        assert connected.wait(30)
+        wait_event(connected)
         # The response stays blocked until finally releases it. This checks
         # lock ownership directly, not a 500ms host-speed assumption.
-        assert stop_done.wait(30)
+        wait_event(stop_done)
         assert worker.is_alive()
         assert control.ledger.epoch_stopped(
             ledger_id=control._records()[0]["ledger_id"], canary_epoch=epoch
