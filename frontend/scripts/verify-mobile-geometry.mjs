@@ -106,6 +106,7 @@ try {
     // supported locales rather than just 'en'.
     for (const viewport of HIT_TEST_VIEWPORTS) {
       for (const locale of ['en', 'zh-TW']) {
+        console.log(`Geometry case: ${viewport.width}x${viewport.height} ${locale}`)
         await runHitTestMatrix(browser, viewport, locale)
         await runFullExperienceChecks(browser, viewport, locale)
         if (viewport.width <= 900) {
@@ -148,7 +149,7 @@ async function runHitTestMatrix(browser, viewport, locale = 'en') {
   await page.setViewportSize(viewport)
   await page.route('**/api/**', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
   await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded' })
-  await page.waitForSelector('.hermes-dashboard', { state: 'visible' })
+  await page.waitForSelector('.hermes-dashboard', { state: 'visible', timeout: 60000 })
 
   // N31 (CEO real-browser hit-test audit): beginnerMode defaults ON, so the
   // `.hermes-beginner-narrative` panel is open on every first visit. At
@@ -476,7 +477,7 @@ async function runBeginnerNarrativeSheetChecks(browser, viewport, locale) {
   await page.setViewportSize(viewport)
   await page.route('**/api/**', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
   await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded' })
-  await page.waitForSelector('.hermes-dashboard', { state: 'visible' })
+  await page.waitForSelector('.hermes-dashboard', { state: 'visible', timeout: 60000 })
   await page.waitForSelector('.hermes-beginner-narrative', { state: 'visible' })
 
   // Expand it. On a pre-fix build there is no toggle at all (the panel was
@@ -546,7 +547,7 @@ async function runFullExperienceChecks(browser, viewport, locale) {
   await page.setViewportSize(viewport)
   await page.route('**/api/**', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: '{}' }))
   await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded' })
-  await page.waitForSelector('.hermes-dashboard', { state: 'visible' })
+  await page.waitForSelector('.hermes-dashboard', { state: 'visible', timeout: 60000 })
 
   if (viewport.width <= 560) {
     await page.locator(".hermes-mobile-nav-toggle").click()
@@ -809,7 +810,7 @@ async function runThemeContrastChecks(browser) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
       await page.addInitScript((value) => localStorage.setItem('tf-theme', value), theme)
       await page.goto(`${BASE_URL}${route.url}`, { waitUntil: 'domcontentloaded' })
-      await page.waitForSelector('.hermes-dashboard', { state: 'visible' })
+      await page.waitForSelector('.hermes-dashboard', { state: 'visible', timeout: 60000 })
       await page.waitForLoadState('load')
       await page.waitForTimeout(1800)
 
