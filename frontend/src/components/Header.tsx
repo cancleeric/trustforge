@@ -20,7 +20,7 @@ function WorkspaceLink({ to, label, group }: { to: string; label: string; group:
   const active = Boolean(useMatch({ path: to, end: true }))
   return (
     <Link to={to} data-nav-group={group} aria-current={active ? 'page' : undefined}
-      className={`relative flex min-h-[24px] items-center px-2 py-1 font-mono text-xs no-underline xl:h-full ${active ? 'text-tf-link' : 'text-tf-muted hover:text-tf-text'}`}
+      className={`relative flex min-h-[24px] items-center whitespace-nowrap px-2 py-1 font-mono text-xs no-underline xl:h-full ${active ? 'text-tf-link' : 'text-tf-muted hover:text-tf-text'}`}
       style={active ? { textShadow: '0 0 8px rgba(77,216,224,.45)' } : {}}>
       {label}
       {active && <span className="absolute inset-x-1 bottom-0 h-[2px] bg-tf-link" aria-hidden="true" />}
