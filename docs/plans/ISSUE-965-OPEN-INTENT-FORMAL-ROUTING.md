@@ -74,6 +74,16 @@ and each exact hint. It must not reuse the v1 coin/mode fingerprint with dummy
 coin/mode values. Scope/key/fingerprint HMAC secrets remain purpose-separated
 per #957; no new key or spending authority is implied here.
 
+Content reuse is a different, domain-separated identity: trusted caller scope,
+contract version, exact trimmed question, ordered canonical asset-hint count and
+each hint. The authority retains this tuple from admission, never reconstructs
+it from a report. Locale is outside this content identity so #957's provider-free
+relocalization may derive a separately immutable localized result; transport
+fingerprints still include locale. `fresh=true` always bypasses content reuse.
+Different hints (including their order) or caller/version MUST NOT share a
+content result. Same question with BTC versus ETH hints is a mandatory negative
+reuse case; no dummy legacy coin/mode may stand in for this identity.
+
 Transport receipt namespaces are version-bound, but admission ownership is not.
 The server MUST atomically bind `(trusted caller identity, transport key identity)`
 to the first admitted contract version in a shared intent-owner authority before
@@ -171,7 +181,7 @@ HTTP 202 body (new admission and exact replay use the identical shape):
 `fingerprint_version` are exactly the shown literals. `receipt_id`,
 `question_id` and non-null `result_id` are strings matching #957's safe-id
 pattern `^[A-Za-z][A-Za-z0-9._:-]{0,127}$`; `job_id` uses the colon-free subset
-`^[A-Za-z][A-Za-z0-9._-]{0,127}$` because it is the formal claim run scope.
+`^[A-Za-z][A-Za-z0-9._-]{0,99}$` (maximum 100 characters), matching the existing job-query parser, because it is the formal claim run scope.
 `result_id` is a safe-id string or null. `state` is exactly `accepted` or
 `execution_uncertain`; it is never rewritten to runtime progress.
 `disposition` is `created|reused|relocalized|fresh-created`. `locale` is the
@@ -184,7 +194,16 @@ stored HTTP/body and allowlisted headers, including `Idempotency-Replayed: true`
 
 ### 5.2 Closed errors
 
-Every error body has exactly `ok: false` and `error: {code, message}`; both
+Before a version can be identified, the shared HTTP/body parser retains the
+existing v1-compatible error envelope and statuses: missing/invalid framing
+(411/400), unsupported content type (415), body too large (413), malformed
+JSON/UTF-8 (400). These failures cannot acquire an intent or produce side effects.
+Do not guess a version from malformed bytes. After a valid discriminator is
+parsed, the closed v2 table below applies; an unknown discriminator returns
+fixed common 400 and never falls back to v1. #966 must regression-test the shared
+pre-discriminator boundary and both versions' valid-body dispatch separately.
+
+Every version-identified v2 error body has exactly `ok: false` and `error: {code, message}`; both
 nested fields are strings and no data/receipt/payload is included. The message
 is the fixed wire constant below, independent of provider exceptions. The UI
 localizes by code; it does not display internal text.
@@ -205,7 +224,8 @@ localizes by code; it does not display internal text.
 `job_not_found` is only for the owner-scoped job projection: unknown and
 not-owned ids are indistinguishable. Cross-version intent conflicts use the
 same fixed `idempotency_conflict`, disclosing no other version's receipt.
-429 and pending-owner 409 may include policy-derived numeric `Retry-After`;
+Pending-owner 409 MUST include a policy-derived numeric `Retry-After`;
+429 MAY include it according to rate policy;
 428 may include only the #957 scope-cookie establishment header. No error
 response reflects the raw question, hints, caller/key/fingerprint HMAC, secret,
 internal path, tool endpoint or raw provider error. Logs use #943 allowlists.
@@ -214,7 +234,9 @@ internal path, tool endpoint or raw provider error. Logs use #943 allowlists.
 
 `GET /api/analysis-job` selects this projection from the durable job's stored
 contract version after #957 caller/owner authorization; a client cannot select
-it to reinterpret a legacy job. Successful HTTP 200 is exactly
+it to reinterpret a legacy job. Every success and error response from the
+owner-scoped job/result reads MUST use `Cache-Control: private, no-store`,
+including indistinguishable not-found responses. Successful HTTP 200 is exactly
 `{ok: true, data: Job}`. `Job` has exactly:
 
 - schema_version: literal `open-question-job/v1`.
@@ -222,7 +244,7 @@ it to reinterpret a legacy job. Successful HTTP 200 is exactly
 - job_id: the same colon-free safe id as the receipt.
 - run_scope_id: literal equality with that authoritative job_id, never inferred
   from a claim id or supplied by the client.
-- state: `queued|running|needs_clarification|partial|completed|failed`.
+- state: `queued|running|reconciling|needs_clarification|partial|completed|failed`.
 - phase: `planning|sources|verify|reason|report|package` or null.
 - result_id: safe-id string or null, referring to an owner-authorized result.
 - updated_at: RFC3339 UTC timestamp from the trusted job authority.
@@ -241,7 +263,12 @@ clarification and error; needs_clarification has non-null clarification and null
 result/error; completed has non-null result and null clarification/error;
 partial has a non-null schema-valid partial result and non-null safe runtime
 error, with null clarification; failed has null result/clarification and a
-non-null safe runtime error. A phase is activity context, never an ETA.
+non-null safe runtime error. Reconciling is nonterminal, with null result,
+clarification, error and phase: provider dispatch may have occurred but its
+outcome is unknown. Retain the admitted reservation, do not retry provider work,
+and transition only on authoritative reconciliation. It does not claim that an
+executor is currently running; it is not failure or an invitation to resubmit.
+A phase is activity context, never an ETA.
 
 Clarification does not rewrite/re-dispatch the accepted intent: show the reason,
 settle actual planner usage/release unused leases under the formal cost policy,
@@ -272,6 +299,30 @@ browser caller scope establishment as #957; 429 approved admission exhausted;
 503 unavailable authority/executor/provider policy. Safe error details are fixed
 codes/messages; no internal exception text. In-doubt durable ownership stays
 in-doubt/recoverable and cannot be blindly submitted again as legacy.
+
+### 5.4 Immutable owner-scoped result read
+
+#966 MUST implement `GET /api/analysis-result?result_id=<safe-id>` before this
+projection can be enabled. This is a new versioned read, not an assertion that
+such an endpoint already exists. Resolve the result's stored contract version
+and verify the trusted caller owns that exact result/job; query parameters may
+not override caller, locale, job or run scope. Unknown and not-owned IDs use the
+same fixed 404 `job_not_found`; all responses are private/no-store.
+
+HTTP 200 is exactly `{ok: true, data: Result}`. Result is a closed object with
+required `schema_version` (`open-question-result/v1`), `contract_version`
+(`open-question/v1`), `result_id`, `job_id`, `run_scope_id`, `locale` and `report`.
+IDs and normalized locale follow the receipt rules; run_scope_id equals the
+stored owning job_id. `report` follows the existing Report/Evidence public
+schema, including real limitations for partial results and #959 canonical
+references. This reuses the report schema, not an untyped provider payload.
+A receipt with a non-null result_id MUST read that immutable result directly;
+it must not substitute the job's newest result or another locale's result.
+Job projection's result_id can point to the currently authoritative result,
+without rewriting earlier receipts/results. Relocalization creates a new result
+ID retaining the same authorized job and content identity. Mandatory HTTP cases:
+original and relocalized receipt each resolve their own immutable result; a
+foreign caller gets identical 404/no-store; swapped result/job ownership fails.
 
 ## 6. Compatibility, migration and rollback plan
 
@@ -310,7 +361,12 @@ in-doubt/recoverable and cannot be blindly submitted again as legacy.
     "old-receipt-not-reinterpreted", "rollback-retains-v2-receipt-readability",
     "report-evidence-log-export-same-run", "public-error-no-sensitive-values", "receipt-closed-fields-and-literals",
     "clarification-closed-projection-no-result", "partial-requires-real-result-and-safe-error",
-    "receipt-immutable-while-job-state-changes"
+    "receipt-immutable-while-job-state-changes",
+    "different-hints-no-content-reuse", "same-content-different-caller-no-reuse",
+    "immutable-result-owner-read", "localized-receipt-reads-exact-result",
+    "uncertain-provider-projects-nonterminal-reconciling",
+    "owner-reads-all-statuses-private-no-store", "pre-version-parser-v1-compatible",
+    "job-id-100-character-receipt-query-roundtrip", "pending-409-retry-after-required"
   ]
 }
 ```
