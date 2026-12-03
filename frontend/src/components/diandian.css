@@ -145,6 +145,11 @@
   color: #dce9f2;
 }
 
+.diandian-onboarding-actions > button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
 .diandian-onboarding-actions {
   display: flex;
   gap: 12px;

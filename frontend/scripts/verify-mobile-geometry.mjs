@@ -891,6 +891,21 @@ async function runFirstVisitDialogChecks(browser) {
           focused: element.contains(document.activeElement),
         }))
         if (state.opacity < 0.99 || !state.focused) failures.push(`${width} ${query}: first-visit dialog invisible or unfocused`)
+        for (const button of await dialog.locator('button').all()) {
+          const box = await button.boundingBox()
+          const height = width === 320 ? 568 : 844
+          if (!box || box.width < 44 || box.height < 44 || box.x < 0 || box.y < 0 || box.x + box.width > width || box.y + box.height > height) {
+            throw new Error(`${width} ${query}: first-visit action is clipped or below 44px: ${JSON.stringify(box)}`)
+          }
+          await button.click({ trial: true })
+        }
+        await dialog.locator('.diandian-btn-primary').click()
+        await dialog.locator('.diandian-onboarding-dots').waitFor({ state: 'visible' })
+        await dialog.locator('.diandian-btn-secondary').click()
+        await dialog.waitFor({ state: 'detached' })
+        await context.clearCookies()
+        await page.reload({ waitUntil: 'domcontentloaded' })
+        await dialog.waitFor({ state: 'visible' })
         await page.keyboard.press('Escape')
         await dialog.waitFor({ state: 'detached' })
         if (!await page.locator('.hermes-mobile-nav-toggle').evaluate(element => element === document.activeElement)) {
