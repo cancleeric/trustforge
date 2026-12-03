@@ -155,11 +155,11 @@ an explicitly versioned, injective encoding of the complete original UTF-8 id.
 For the existing `clm1` scheme, #960 MUST NOT introduce a newly encoded
 explicit-id namespace: any colon-free output could equal another snapshot's
 previously exported raw scope. Preserve ordinary accepted explicit ids exactly;
-reject the `replay-` prefix reserved by the existing anonymous fallback, rather
+reject only the full anonymous format `^replay-[0-9a-f]{64}$` reserved by the existing fallback, rather
 than remapping it. A proposed wider encoding requires a separately reviewed,
 versioned identity scheme with an explicit old/new-artifact coexistence plan.
-The v1 accepted explicit domain is non-empty colon-free strings not starting
-with `replay-`; anonymous scopes start with `replay-`, so the admitted branches
+The v1 accepted explicit domain is non-empty colon-free strings not matching
+`^replay-[0-9a-f]{64}$`; anonymous scopes match that exact format, so the admitted branches
 are disjoint without inventing a new mapping. Previously exported artifacts are
 not rewritten and historical collisions are not declared repaired by this
 validation-only patch. Test vectors and runtime implementation belong to #960; #959 does not
@@ -382,7 +382,7 @@ identity.** Concretely:
      snapshot. This prevents a corrupted/unknown id from masquerading as legacy
      and violating the join/no-dangling invariants.
    - A present, syntactically valid canonical id whose scope differs from the current run is a contract violation, never a legacy fallback. Reader adapters MUST NOT infer the current run from the id being checked.
-   - Independent replay exports MUST carry top-level `run_scope_id` from the exact mint invocation, outside the claim ids themselves. Formal exports use the job/receipt authority; replay exports use their mint-context metadata (identity context, not a signature or authorization proof). A reader given neither independent scope metadata nor a trusted caller context MUST mark canonical joins unresolved/fail-closed; it may display report text but MUST NOT infer scope from the id, invent an id, or treat a present canonical id as legacy. Existing exports without metadata are not rewritten; #941 owns this explicit unresolved-view compatibility behavior. The scope-match check never replaces run access control.
+   - Independent replay exports MUST carry top-level `run_scope_id` from the exact mint invocation, outside the claim ids themselves. Formal exports use the job/receipt authority; replay exports use their mint-context metadata (identity context, not a signature or authorization proof). A reader given neither independent scope metadata nor a trusted caller context MUST mark canonical joins unresolved/fail-closed; it may display report text but MUST NOT infer scope from the id, invent an id, or treat a present canonical id as legacy. Existing exports without metadata are not rewritten; #941 owns this explicit unresolved-view compatibility behavior. All non-formal `/api/analyze` and `/analyze.json` exports likewise MUST carry the exact caller-provided mint scope as independent `run_scope_id` metadata; the export producer must retain this context from invocation through serialization, not recover it from Evidence ids. Comparison exports MUST preserve each side's own scope beside its report/evidence payload; a top-level merged scope is not valid. #960 owns initial producer/API/types synchronization and #941 owns remaining consumers. Until those producers are wired, their canonical joins are not certified by this contract. The scope-match check never replaces run access control.
 3. **Lazy, read-path-only**: no background migration job, no schema rewrite, no
    replay of old runs. The cost is paid once per read of an old snapshot.
 4. **Deprecation**: `evidence_idx`-as-identity is documented as deprecated at
@@ -561,7 +561,8 @@ of `Evidence.claim_id` values produced by one `build_report` invocation.
     {"id":"run-scope-fresh-rerun-disjoint","expect":{"claim_id_overlap":0,"shared_prefix_only":"clm1"}},
     {"id":"run-scope-same-job-replay","expect":{"claim_id_overlap":1.0}},
     {"id":"reader-wrong-run-canonical","expect":{"syntactically_valid":true,"current_scope":"run-A","claim_scope":"run-B","rejects":true,"legacy_fallback":false}},
-    {"id":"snapshot-scope-cross-branch-collision","expect":{"accepted_explicit_and_anonymous_disjoint":true,"ordinary_ids_preserved":true,"reserved_prefix_rejected":true}},
+    {"id":"snapshot-scope-cross-branch-collision","expect":{"accepted_explicit_and_anonymous_disjoint":true,"ordinary_ids_preserved":true,"reserved_anonymous_format_rejected":true}},
+    {"id":"nonformal-comparison-export-scopes","expect":{"nonformal":"exact invocation scope","comparison":"per-side scope, not merged"}},
     {"id":"replay-export-independent-scope","expect":{"top_level_run_scope_id":"mint scope","missing_legacy_export_context":"unresolved joins; text readable"}},
     {"id":"snapshot-scope-lossy-sanitization","expect":{"snapshot_ids":["a:b","a-b"],"outcome":"invalid_id_rejected; no new clm1 encoding"}},
     {"id":"empty-run-scope-id","expect":{"raises_before_evidence":true,"evidence_emitted":0}},
