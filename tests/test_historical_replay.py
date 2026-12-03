@@ -86,3 +86,38 @@ def test_replay_range_records_missing_days_without_fabricating_data():
     results, skipped = replay_date_range("BTC", datetime(2021, 7, 1).date(), datetime(2021, 7, 2).date(), query="test", load_snapshot=lambda _coin, day: available.get(day))
     assert len(results) == 1
     assert skipped == [{"date": "2021-07-02", "reason": "snapshot_missing"}]
+
+
+@pytest.mark.parametrize("snapshot_id", ["a:b", "", None, 123, False])
+def test_replay_rejects_malformed_identity_without_pipeline(monkeypatch, snapshot_id):
+    snapshot = _snapshot({"id": "a", "kind": "regulatory", "text": "BTC regulation update", "published_at": "2021-06-30T12:00:00Z"})
+    snapshot["snapshot_id"] = snapshot_id
+    def forbidden(*args, **kwargs):
+        raise AssertionError("malformed identity must not reach pipeline")
+    monkeypatch.setattr("trustforge.historical_replay.run_agent_pipeline", forbidden)
+    with pytest.raises(ValueError, match="snapshot_id must be a non-empty, colon-free string"):
+        replay_snapshot(snapshot, query="test")
+
+
+def test_replay_preserves_valid_snapshot_identity_without_aliasing():
+    snapshot = _snapshot({"id": "a", "kind": "regulatory", "text": "BTC regulation update", "published_at": "2021-06-30T12:00:00Z"})
+    snapshot["snapshot_id"] = "a-b"
+    result = replay_snapshot(snapshot, query="test")
+    assert result["evidence"]
+    assert all(item["claim_id"].startswith("clm1:a-b:") for item in result["evidence"])
+    snapshot["snapshot_id"] = "a:b"
+    with pytest.raises(ValueError, match="snapshot_id"):
+        replay_snapshot(snapshot, query="test")
+
+
+def test_replay_explicit_id_cannot_alias_anonymous_scope_or_encoded_scope():
+    snapshot = _snapshot({"id": "a", "kind": "regulatory", "text": "BTC regulation update", "published_at": "2021-06-30T12:00:00Z"})
+    anonymous = replay_snapshot(snapshot, query="test")
+    snapshot["snapshot_id"] = anonymous["run_scope_id"]
+    explicit = replay_snapshot(snapshot, query="test")
+    snapshot["snapshot_id"] = explicit["run_scope_id"]
+    prefixed = replay_snapshot(snapshot, query="test")
+    assert len({anonymous["run_scope_id"], explicit["run_scope_id"], prefixed["run_scope_id"]}) == 3
+    assert {x["claim_id"] for x in anonymous["evidence"]}.isdisjoint(x["claim_id"] for x in explicit["evidence"])
+    assert {x["claim_id"] for x in explicit["evidence"]}.isdisjoint(x["claim_id"] for x in prefixed["evidence"])
+    assert replay_snapshot(snapshot, query="test")["run_scope_id"] == prefixed["run_scope_id"]
