@@ -1,0 +1,14 @@
+# Frontend-specific context allowlist. Do not send repository data, credentials,
+# Git history, Python source or node_modules symlink targets to this build.
+**
+!frontend/
+!frontend/**
+frontend/node_modules
+frontend/**/node_modules
+frontend/dist
+frontend/**/.env*
+frontend/.env*
+frontend/**/.git
+frontend/**/*.log
+frontend/**/*.pem
+frontend/**/*.key
