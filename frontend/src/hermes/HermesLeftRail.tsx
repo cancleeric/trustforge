@@ -113,6 +113,7 @@ export default function HermesLeftRail({
     if (!goalsOpen) return
     const overlay = goalsDialogRef.current?.parentElement
     const trigger = goalsTriggerRef.current
+    const mobileTrigger = navigationTrigger.current
     const background = [...document.body.children].filter((element) => element !== overlay)
     const previousBodyOverflow = document.body.style.overflow
     const previousBackgroundState = background.map((element) => ({
@@ -160,7 +161,7 @@ export default function HermesLeftRail({
       }
       if (trigger?.isConnected) {
         const hiddenMobileTrigger = window.matchMedia('(max-width: 560px)').matches && !trigger.getClientRects().length
-        const target = hiddenMobileTrigger ? navigationTrigger.current : trigger
+        const target = hiddenMobileTrigger ? mobileTrigger : trigger
         target?.focus()
       }
     }
