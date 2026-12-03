@@ -92,6 +92,12 @@ stop accepting new work while retaining old receipt reads, before v2 is enabled.
 An old unguarded v1 binary must not remain an admitting rollback target. This is
 an activation prerequisite, not permission to mutate production storage.
 
+Intent-owner retention and lookups MUST retain #957's terminal/tombstone and
+current/previous HMAC-key rotation semantics. A rotation must resolve to one
+logical owner, not reset ownership into a new slot. Do not expire the owner
+binding while a matching receipt/tombstone remains eligible for replay or work;
+keys outside the approved horizon are rejected, never treated as fresh intent.
+
 Within the bound version, same key + same validated request replays
 the original receipt with no new admission, provider work or cost; same key +
 different request in the same namespace returns 409. A client must not change
@@ -134,6 +140,11 @@ accepted receipt retains #957's receipt_id/question_id/job_id and immutable
 replay semantics and adds the explicit version discriminator. Public responses
 must not echo the raw question, caller/key/fingerprint HMAC, secret, internal
 path or raw provider error. Logs follow #943 allowlists.
+
+An authenticated, same-version immutable receipt replay is a read, not new
+admission. Resolve and replay it before checking executor availability or new-work
+quotas; stopping an executor must not destroy accepted receipt readability or
+charge again. Unavailable receipt authority still fails closed per #957.
 
 Durable job states remain distinguishable from displayed planning phases:
 queued -> running -> completed/failed/partial, with explicit clarification when
