@@ -1,0 +1,3 @@
+# Nested runner meta-tests create their own pytest worker pools.
+# Keep their inner scheduling checks isolated from outer gate contention.
+tests/test_batched_pytest_runner.py
