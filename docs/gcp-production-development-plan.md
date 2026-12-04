@@ -4,7 +4,7 @@
 
 ## 交付範圍與順序
 
-首輪生產發布在 Cloud Run 原生 HTTPS 驗收。Web 與 CLI 提供人工評分和結果讀回，API 維持私有，結果保存於專用 PostgreSQL。AWS 盤點、既有業務資料搬遷、正式網域 DNS／TLS 與流量切換排入後續切換，AWS 服務與資料留在原處。切換前須確認移轉範圍、完成對帳並備妥回退證據。
+首輪生產發布限 Cloud Run 首建，以原生 HTTPS 驗收。Web 與 CLI 提供人工評分和結果讀回，API 維持私有，結果保存於專用 PostgreSQL。AWS 盤點、既有業務資料搬遷、正式網域 DNS／TLS 與流量切換排入後續切換，AWS 服務與資料留在原處。切換前須確認移轉範圍、完成對帳並備妥回退證據。
 
 估時以有效工時為準，每張不超過 24 小時。等待核准、雲端作業排隊與 DNS 傳播另在工單記錄。表中的工作代號也用於 GitHub 子工單，供追溯本計畫。
 
@@ -17,14 +17,14 @@
 | D2 | 完成 TrustForge 受控 migration 及同版收據 | CDO | 14 小時 | D1 |
 | H3 | 整合與受控安裝 hAuth 生產發布執行器 | hAuth／發布工程 | 16 小時 | H1、H2 |
 | I1 | 登記核准 Cloud Run profile 與 Secret Manager 版本 | GCP 部署維運 | 8 小時 | H3 |
-| R1 | 凍結 GCP 原生 HTTPS 候選並送出 NeiNei 授權卡 | 發布工程 | 6 小時 | H3、D2、I1、GCP 回退基線 |
+| R1 | 凍結 GCP 原生 HTTPS 首建候選並送出 NeiNei 授權卡 | 發布工程 | 6 小時 | H3、D2、I1、同版 GCP 首建回退證據 |
 | R2 | 依 NeiNei 核准部署 TrustForge 首版並驗收 | 發布工程／QA | 8 小時 | R1 |
 | T1 | 交付正式網域 origin 更新與 revision 回退路徑 | 發布工程 | 14 小時 | H2 |
 | R3 | 切換正式 DNS／TLS 及驗收正式網址 | 發布工程／QA | 6 小時 | R2、T1、A1、既有業務資料切換證據 |
 
-H1、H2、D1 可並行開工。R1 須先收齊正式 hAuth provider、Cloud SQL 備份與隔離還原、核准 migration、核准的 Cloud Run profile 與 GCP 回退基線。R2 要有 Eric 對原請求的有效核准。R3 須先完成原生 HTTPS 實機驗收、正式 origin 的更新與回退準備、A1 和資料切換對帳，再依切換 scope 申請授權。
+H1、H2、D1 可並行開工。R1 須先收齊正式 hAuth provider、Cloud SQL 備份與隔離還原、核准 migration、核准的 Cloud Run profile 與同版 GCP 首建回退證據。R2 要有 Eric 對原請求的有效核准。R3 須先完成原生 HTTPS 實機驗收、正式 origin 的更新與回退準備、A1 和資料切換對帳，再依切換 scope 申請授權。
 
-這張表記錄新版工程順序。GitHub #1492 仍把 #1488 列為直接相依，送卡前須由工單主責把現行相依與首輪範圍對齊。#1488 留在正式網域與資料切換的 #1495 之前。 [首輪發卡 #1492](https://github.com/cancleeric/trustforge/issues/1492) · [AWS 盤點 #1488](https://github.com/cancleeric/trustforge/issues/1488) · [正式切換 #1495](https://github.com/cancleeric/trustforge/issues/1495)
+GitHub #1492 的直接相依為 #1490、#1489、#1491 與同版 GCP 首建回退證據。AWS 盤點 #1488 由正式網域與資料切換的 #1495 承接。 [首輪發卡 #1492](https://github.com/cancleeric/trustforge/issues/1492) · [AWS 盤點 #1488](https://github.com/cancleeric/trustforge/issues/1488) · [正式切換 #1495](https://github.com/cancleeric/trustforge/issues/1495)
 
 ## 工單範圍與驗收
 
@@ -88,7 +88,7 @@ H1、H2、D1 可並行開工。R1 須先收齊正式 hAuth provider、Cloud SQL 
 
 重查 PR #1478 的 head／base，完成必要的本機品質證據並將 PR 標為可審查。將來源、映像、正式 provider、核准 profile、Cloud SQL 備份及隔離還原、核准 migration 和 GCP 回退收據綁定同一次精確授權。核對應建立的版本標籤及指向。
 
-Cloud Run 首建時，留存 Service 與 Job 尚無同名資源的查核結果，並寫明未通過驗收時暫停公開或停止導流的核准路徑。若為既有服務更新，留存部署前可回復的 revision、流量分布和映像摘要。兩種情境都要有可核對的回退目標與觸發條件。
+Cloud Run 首建須留存 Service 與 Job 無同名資源的當次查核結果，並寫明驗收失敗時暫停公開或停止導流的核准路徑。若目標已有服務，停止首建流程。既有服務更新由另案受控流程執行，另行核准可回復的 revision、流量分布和映像摘要。
 
 **驗收標準**
 
@@ -96,7 +96,7 @@ Cloud Run 首建時，留存 Service 與 Job 尚無同名資源的查核結果�
 
 ### R2 依 NeiNei 核准部署 TrustForge 首版並驗收
 
-在 Eric 核准且原請求有效後，使用正式 provider 與核准 profile 執行。先重驗 Cloud SQL 備份及隔離還原、核准 migration 與 GCP 回退基線，再沿同一範圍發佈兩映像、促升 release、建立正式版本標籤及部署 Cloud Run API 與 Web。先驗私有 API 及專用 Web 連通，再公開原生 HTTPS 的 Web。
+在 Eric 核准且原請求有效後，使用正式 provider 與核准 profile 執行。先重驗 Cloud SQL 備份及隔離還原、核准 migration 與 GCP 首建回退證據，再沿同一範圍發佈兩映像、促升 release、建立正式版本標籤及首建 Cloud Run API 與 Web。先驗私有 API 及專用 Web 連通，再公開原生 HTTPS 的 Web。
 
 **驗收標準**
 
