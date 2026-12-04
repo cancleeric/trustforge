@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { WORKSPACE_NAVIGATION, navigationGroupLabel } from '../lib/workspaceNavigation'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { modeLabel, useHermesI18n } from './hermesI18n'
 import DiandianAvatar from '../components/DiandianAvatar'
@@ -74,13 +75,10 @@ export default function HermesLeftRail({
   const goalsDialogRef = useRef<HTMLElement>(null)
   // N70：從 HermesTopBar 原封搬過來（含 description，nav 的 tooltip/無障礙說明
   // 都靠它），只換了容器。
-  const navItems = [
-    { id: 'analyze' as const, label: t('analyze'), description: locale === 'zh-TW' ? '找出風險、原因與可追溯證據' : 'Find risks, reasons, and traceable evidence' },
-    { id: 'compare' as const, label: t('compare'), description: locale === 'zh-TW' ? '並排比較兩個資產的可信狀態' : 'Compare two assets side by side' },
-    { id: 'history' as const, label: t('history'), description: locale === 'zh-TW' ? '查看信任與資料完整度如何變化' : 'Review trust and completeness over time' },
-    { id: 'status' as const, label: t('sources'), description: locale === 'zh-TW' ? '確認資料來源是否正常更新' : 'Check whether sources are updating' },
-    { id: 'costs' as const, label: t('costs'), description: locale === 'zh-TW' ? '查看分析使用量與模型費用' : 'Review analysis usage and model cost' },
-  ]
+  const navItems = WORKSPACE_NAVIGATION.map((item) => ({
+    ...item, label: t(item.label), description: locale === 'zh-TW' ? item.zh : item.en,
+  }))
+
   // N42: 訊息串永遠停在 scrollTop 0，最新一則被切在容器下緣——實測 14 組
   // （2 locale × 7 視窗）全部 `scrollTop: 0`，而 scrollHeight 最高 1403、
   // clientHeight 只有 140。也就是說使用者從來看不到 HERMES 剛剛回了什麼，
@@ -192,10 +190,9 @@ export default function HermesLeftRail({
             hover 沒反應、選中只有一層極淡底色，下面五顆開關又是三種不同外觀的
             9px 小膠囊，掃過去像散落的標籤。這裡補上兩個分組標題（功能／設定），
             CSS 端把兩組都排成等節奏的整列列項、選中列加左側指示條。
-            ⚠️ ≤560px 這一區會被抽成頂欄下的橫向控制條，標題在那裡是純浪費寬度，
-            已在 hermes.css 的 N70/N71 手機段落 `display:none`。 */}
-        <p className="hermes-rail-group">{t('railGroupNav')}</p>
-        <button type="button" className="hermes-nav-item" onClick={onHome} aria-pressed={activeModule === null}>
+            ≤560px 保留橫向控制條與可見分組；抽屜與捲動重設由 #947 處理。 */}
+        <p id="home-nav-core" className="hermes-rail-group">{navigationGroupLabel('core', locale)}</p>
+        <button type="button" className="hermes-nav-item" onClick={onHome} aria-describedby="home-nav-core" aria-pressed={activeModule === null} aria-current={activeModule === null ? 'page' : undefined}>
           {t('homeAria')}
         </button>
         {/* N70（CEO：「使用者要按要點的功能統一到最左邊的選單欄中」）：
@@ -203,42 +200,49 @@ export default function HermesLeftRail({
             比較的入口——角度已改由題目推導，而推導器不會產生 comparison。
             導覽是「有哪些功能」，不是進階選項，五項一律顯示；新手模式該減的
             是版面密度，不是功能的存在。 */}
-        {navItems.map((item) => (
+        {navItems.map((item, index) => (
+          <Fragment key={item.id}>
+          {item.group === 'monitoring' && (index === 0 || navItems[index - 1].group !== item.group) && <p id="home-nav-monitoring" className="hermes-rail-group">{navigationGroupLabel('monitoring', locale)}</p>}
           <button
             type="button"
-            key={item.id}
             className="hermes-nav-item"
             onClick={() => onModuleSelect?.(item.id)}
             aria-pressed={activeModule === item.id}
+            aria-current={activeModule === item.id ? 'page' : undefined}
+            data-nav-group={item.group}
+            aria-describedby={`home-nav-${item.group} home-nav-description-${item.id}`}
             aria-description={item.description}
             data-description={item.description}
           >
             {item.label}
           </button>
+          <span id={`home-nav-description-${item.id}`} hidden>{item.description}</span>
+          </Fragment>
         ))}
         <div className="hermes-rail-controls-sep" role="separator" />
-        <p className="hermes-rail-group">{t('railGroupSettings')}</p>
-        <button ref={goalsTriggerRef} type="button" className="hermes-nav-item" onClick={() => setGoalsOpen(true)}>
+        <p id="home-nav-secondary" className="hermes-rail-group">{navigationGroupLabel('secondary', locale)}</p>
+        <button ref={goalsTriggerRef} type="button" data-nav-group="secondary" aria-describedby="home-nav-secondary" className="hermes-nav-item" onClick={() => setGoalsOpen(true)}>
           {locale === 'zh-TW' ? '🎯 專案目標' : '🎯 Goals'}
         </button>
-        <a href="/carbon" className="hermes-nav-item" style={{ textDecoration: 'none' }} target="_blank" rel="noopener noreferrer">
+        <a href="/carbon" data-nav-group="secondary" aria-describedby="home-nav-secondary" className="hermes-nav-item" style={{ textDecoration: 'none' }} target="_blank" rel="noopener noreferrer">
           {locale === 'zh-TW' ? '🌱 碳足跡' : '🌱 Carbon'}
         </a>
-        <button type="button" className="hermes-mode-toggle" onClick={() => onBeginnerModeChange?.(!beginnerMode)} aria-pressed={beginnerMode}>
+        <button type="button" className="hermes-mode-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary" onClick={() => onBeginnerModeChange?.(!beginnerMode)} aria-pressed={beginnerMode}>
           {beginnerMode ? t('beginnerModeOn') : t('beginnerModeOff')}
         </button>
         {/* N62：這顆按鈕原本掛 aria-label（「啟用低動態模式」），而 aria-label 是
             「取代」不是「補充」可見文字——螢幕閱讀器唸到的名稱跟眼睛看到的
             「動態」對不上，語音操作使用者照著唸也點不到（WCAG 2.5.3 Label in
             Name）。狀態交給 aria-pressed，動作提示留在 title。 */}
-        <button type="button" className="hermes-mode-toggle" onClick={onReducedMotionToggle} aria-pressed={reducedMotion} title={reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}>
+        <button type="button" className="hermes-mode-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary home-nav-motion-hint" onClick={onReducedMotionToggle} aria-pressed={reducedMotion} title={reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}>
           {reducedMotion ? t('dynamicOff') : t('dynamicOn')}
         </button>
-        <button type="button" className="hermes-help-toggle" onClick={onHelp} aria-label={t('openBeginnerHelp')}>{t('helpToggle')}</button>
+        <span id="home-nav-motion-hint" hidden>{reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}</span>
+        <button type="button" className="hermes-help-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary" onClick={onHelp} aria-label={t('openBeginnerHelp')}>{t('helpToggle')}</button>
         {/* N70（CEO：「一樣改到左邊選單，上方只留狀態」）：艦體升級原本只在完整
             模式出現。跟導覽同一個道理——能按的一律留在左軌，新手模式減的是
             版面密度不是功能的存在，所以拿掉 `!beginnerMode` 這道門。 */}
-        <button type="button" className="hermes-ship-toggle" onClick={onToggleShip}>{t('shipToggle')}</button>
+        <button type="button" className="hermes-ship-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary" onClick={onToggleShip}>{t('shipToggle')}</button>
         {/* N72（CEO：「中文 英文 放右上，不要拿到左邊很怪」）：語言切換不是本產品
             的功能，是整個介面的全域偏好——跟導覽、模式開關擺在一起，會讓人以為
             它跟「分析什麼」同一層。這顆已搬到頂欄最右（`HermesTopBar`）。
