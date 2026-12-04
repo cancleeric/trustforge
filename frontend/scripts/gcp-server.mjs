@@ -10,6 +10,18 @@ const cloudRunOrigin = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ru
 const resultPath = '/api/manual/runs/result'
 const runIdHeader = 'x-trustforge-run-id'
 const runIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+const contentSecurityPolicy = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self' https://fonts.googleapis.com",
+  "font-src https://fonts.gstatic.com",
+  "connect-src 'self'",
+  "img-src 'self'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ')
+const permissionsPolicy = 'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
 const mimeTypes = {
   '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
@@ -165,6 +177,8 @@ export function createManualWebServer({ backend, root, fetchRequest = fetch }) {
     response.setHeader('X-Content-Type-Options', 'nosniff')
     response.setHeader('Referrer-Policy', 'no-referrer')
     response.setHeader('X-Frame-Options', 'DENY')
+    response.setHeader('Content-Security-Policy', contentSecurityPolicy)
+    response.setHeader('Permissions-Policy', permissionsPolicy)
     const [path, query] = request.url.split('?', 2)
     try {
       if (path === '/health' || path === '/api' || path.startsWith('/api/')) {

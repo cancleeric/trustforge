@@ -1,12 +1,14 @@
 """Real loopback HTTP tests with an explicitly injected non-production store."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 from copy import deepcopy
 import http.client
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import threading
@@ -16,7 +18,7 @@ import pytest
 
 from trustforge.manual_client import main as client_main, request_json, validate_base_url
 from trustforge.manual_service import score_run
-from trustforge.manual_web import MAX_BODY_BYTES, main as web_main, make_server
+from trustforge.manual_web import MAX_BODY_BYTES, MAX_CONNECTIONS, main as web_main, make_server
 
 
 class InjectedStore:
@@ -66,14 +68,20 @@ def payload():
     }]}
 
 
-def raw_request(runtime, method, path, body=None, headers=None):
+def raw_response(runtime, method, path, body=None, headers=None):
     _, server, _ = runtime
     connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
-    connection.request(method, path, body=body, headers=headers or {})
-    response = connection.getresponse()
-    status, decoded = response.status, json.loads(response.read())
-    connection.close()
-    return status, decoded
+    try:
+        connection.request(method, path, body=body, headers=headers or {})
+        response = connection.getresponse()
+        return response.status, dict(response.getheaders()), response.read()
+    finally:
+        connection.close()
+
+
+def raw_request(runtime, method, path, body=None, headers=None):
+    status, _, payload = raw_response(runtime, method, path, body=body, headers=headers)
+    return status, json.loads(payload)
 
 
 def test_http_submit_readback_and_cli_share_one_api(runtime, tmp_path, capsys):
@@ -160,6 +168,55 @@ def test_same_origin_submit_and_unknown_legacy_routes(runtime):
     assert status == 201 and body["persisted"] is True
     for route in ["/", "/api/analyze", "/api/admin/config", "/api/manual/runs", "/api/capabilities?legacy=1"]:
         assert raw_request(runtime, "GET", route)[0] == 404
+
+
+@pytest.mark.parametrize("method,path,status,error,allow", [
+    ("GET", "/health", 200, None, None),
+    ("GET", "/missing", 404, "route_not_enabled", None),
+    ("OPTIONS", "/api/manual/runs", 405, "method_not_allowed", "POST"),
+    ("PUT", "/api/capabilities", 501, "method_not_implemented", None),
+])
+def test_manual_api_json_headers_on_read_and_method_responses(runtime, method, path, status, error, allow):
+    received_status, headers, response = raw_response(runtime, method, path)
+    assert received_status == status
+    assert headers["Cache-Control"] == "no-store"
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["Content-Type"] == "application/json; charset=utf-8"
+    assert headers.get("Allow") == allow
+    if error:
+        assert json.loads(response) == {"error": error}
+    else:
+        assert json.loads(response)["status"] == "ok"
+
+
+def test_private_api_rejects_head_with_json_headers_but_no_response_body(runtime):
+    _, server, _ = runtime
+    _, options_headers, _ = raw_response(runtime, "OPTIONS", "/api/capabilities")
+    with socket.create_connection(("127.0.0.1", server.server_port), timeout=3) as connection:
+        connection.sendall(b"HEAD /api/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        with connection.makefile("rb") as wire:
+            headers, body = wire.read().split(b"\r\n\r\n", 1)
+    status, *fields = headers.decode("ascii").split("\r\n")
+    assert status == "HTTP/1.0 405 Method Not Allowed"
+    actual = dict(field.split(": ", 1) for field in fields)
+    for name in ("Allow", "Cache-Control", "Content-Type", "X-Content-Type-Options"):
+        assert actual[name] == options_headers[name]
+    assert actual["Allow"] == "GET"
+    assert "Content-Length" not in actual
+    assert body == b""
+
+
+def test_manual_api_overload_preserves_empty_503_and_security_headers(runtime):
+    _, server, _ = runtime
+    with ExitStack() as slots:
+        for _ in range(MAX_CONNECTIONS):
+            slots.enter_context(server.slots)
+        status, headers, body = raw_response(runtime, "GET", "/health")
+    assert status == 503
+    assert headers["Cache-Control"] == "no-store"
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["Content-Length"] == "0"
+    assert body == b""
 
 
 @pytest.mark.parametrize("body,headers,expected", [
