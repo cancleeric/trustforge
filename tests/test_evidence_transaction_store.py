@@ -518,3 +518,69 @@ def test_symlink_canonical_and_tombstone_fail_closed(tmp_path: Path) -> None:
     (tmp_path / CANONICAL_NAME).unlink()
     os.symlink(target, tmp_path / TOMBSTONE_NAME)
     assert not _store(tmp_path).eligibility().eligible
+
+
+def test_atime_only_read_change_does_not_prevent_canonical_rollback(monkeypatch, tmp_path: Path) -> None:
+    real_fstat = os.fstat
+    reads = 0
+
+    def read_updates_access_time(fd):
+        nonlocal reads
+        metadata = real_fstat(fd)
+        reads += 1
+        fields = list(metadata)
+        fields[7] += reads
+        return os.stat_result(fields, {
+            "st_atime_ns": metadata.st_atime_ns + reads * 1_000_000_000,
+            "st_mtime_ns": metadata.st_mtime_ns,
+            "st_ctime_ns": metadata.st_ctime_ns,
+        })
+
+    monkeypatch.setattr(os, "fstat", read_updates_access_time)
+
+    def fail(point):
+        if point == "canonical:dir-fsync" or point.startswith("tombstone:"):
+            raise OSError("injected")
+
+    with pytest.raises(EvidenceTransactionError):
+        _store(tmp_path, fail)._publish(b"PASS")
+    assert not (tmp_path / CANONICAL_NAME).exists()
+    assert not _store(tmp_path).eligibility().eligible
+
+
+@pytest.mark.parametrize("field", [
+    "st_dev", "st_ino", "st_mode", "st_nlink", "st_uid", "st_gid",
+    "st_size", "st_mtime_ns", "st_ctime_ns",
+])
+def test_read_rejects_identity_or_content_metadata_change(monkeypatch, tmp_path: Path, field: str) -> None:
+    store = _store(tmp_path)
+    (tmp_path / "sample").write_bytes(b"payload")
+    directory_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    real_fstat = os.fstat
+    calls = 0
+    indexes = {"st_mode": 0, "st_ino": 1, "st_dev": 2, "st_nlink": 3,
+               "st_uid": 4, "st_gid": 5, "st_size": 6}
+
+    def changed_metadata(fd):
+        nonlocal calls
+        original = real_fstat(fd)
+        calls += 1
+        if calls != 2:
+            return original
+        fields = list(original)
+        extra = {"st_atime_ns": original.st_atime_ns,
+                 "st_mtime_ns": original.st_mtime_ns,
+                 "st_ctime_ns": original.st_ctime_ns}
+        if field in extra:
+            extra[field] += 1  # Even sub-float timestamp changes must fail.
+        else:
+            fields[indexes[field]] += 1
+        return os.stat_result(fields, extra)
+
+    monkeypatch.setattr(os, "fstat", changed_metadata)
+    try:
+        with pytest.raises(EvidenceTransactionError, match="changed while reading"):
+            store._read_name(directory_fd, "sample")
+        assert calls == 2
+    finally:
+        os.close(directory_fd)

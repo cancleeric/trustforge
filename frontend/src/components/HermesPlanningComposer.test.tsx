@@ -115,7 +115,7 @@ describe('HermesPlanningComposer', () => {
     await screen.findByRole('alert')
     expect(screen.getByText('Hermes 規劃暫時不可用，請稍後再試。')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '再試一次' })).toBeInTheDocument()
-    expect(screen.getByRole('alert')).toHaveFocus()
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveFocus())
   })
 
   it('rejects invalid asset hints before calling the client', async () => {
