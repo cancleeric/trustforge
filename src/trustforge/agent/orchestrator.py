@@ -17,6 +17,7 @@ import logging
 import math
 import re
 import time
+from dataclasses import replace
 from typing import Callable, Iterable
 
 from ..bedrock import BedrockClient
@@ -1299,7 +1300,25 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
     # 蓋章 Evidence.claim_id（1:1，每列恰好一個 canonical id）
     for _idx, _ev in enumerate(evidence):
         _ev.claim_id = idx_to_canonical[_idx]
-    # `source_to_canonical` 保留供 PR2b remap insight / cross_source_signal / narrative 引用。
+
+    admitted_claim_order = {claim_id: idx for idx, claim_id in idx_to_canonical.items()}
+    report_claim_references: set[str] = set()
+
+    def _remap_claim_reference(source_id: str) -> str:
+        claim_id = source_to_canonical.get(source_id)
+        if claim_id is None:
+            raise ValueError("unregistered source claim reference in report")
+        report_claim_references.add(claim_id)
+        return claim_id
+
+    def _ordered_claim_references(claim_ids: Iterable[str]) -> list[str]:
+        return sorted(
+            set(claim_ids),
+            key=lambda claim_id: (admitted_claim_order.get(claim_id, len(evidence)), claim_id),
+        )
+
+    def _truncated_claim_references(claim_ids: Iterable[str]) -> list[str]:
+        return sorted({claim_id for claim_id in claim_ids if claim_id not in admitted_claim_order})
 
     # 2. 我方判斷（pipeline 產生，非外部結論）
     # W4：校準信心三態 abstain（見上方 `_ABSTAIN_CALIBRATED_THRESHOLD` 常數
@@ -1551,6 +1570,25 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
     report_cross_signal = cross_signal
     if is_abstain and cross_signal and cross_signal.get("objective_direction") is not None:
         report_cross_signal = None
+    if report_cross_signal is not None:
+        report_cross_signal = dict(report_cross_signal)
+        supporting_ids = _ordered_claim_references(
+            _remap_claim_reference(source_id)
+            for source_id in report_cross_signal["supporting_claim_ids"]
+        )
+        report_cross_signal["supporting_claim_ids"] = supporting_ids
+        cross_references = set(supporting_ids)
+        if stance_pairs := report_cross_signal.get("stance_pairs"):
+            pairs = [
+                {**pair, "claim_id": _remap_claim_reference(pair["claim_id"])}
+                for pair in stance_pairs
+            ]
+            report_cross_signal["stance_pairs"] = pairs
+            report_cross_signal["distinct_sources"] = _dedup_stance_pairs_by_source(pairs)
+            cross_references.update(pair["claim_id"] for pair in pairs)
+        truncated_ids = _truncated_claim_references(cross_references)
+        if truncated_ids:
+            report_cross_signal["truncated_claim_ids"] = truncated_ids
     # Phase 1 獨特洞察層（#24/#15/#21/#72）：純函式、免 LLM，只讀 score() 已
     # 算好的 `scored` 全集 + `brief`，產出非顯而易見、可驗證的洞察（聰明錢
     # 背離 / 操縱爆量 / 來源自我矛盾）。每條洞察攜「兩個以上貢獻來源 + 方向 +
@@ -1558,7 +1596,21 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
     # 三態誠實合約）。與 cross_source_signal 同層級、互補但不重疊——cross_source
     # 是客觀 vs 情緒背離，這裡是更深、更可被抽查的維度。
     from ..trust.insights import detect_insights
-    report_insights = detect_insights(brief, scored if scored is not None else brief.supporting + brief.contrarian, coin, qtype)
+    report_insights = []
+    for insight in detect_insights(brief, effective_scored, coin, qtype):
+        claim_ids = _ordered_claim_references(
+            _remap_claim_reference(source_id) for source_id in insight.claim_ids
+        )
+        contributions = [
+            replace(item, claim_id=_remap_claim_reference(item.claim_id))
+            if item.claim_id is not None else item
+            for item in insight.contributions
+        ]
+        insight_references = set(claim_ids)
+        insight_references.update(item.claim_id for item in contributions if item.claim_id is not None)
+        truncated_ids = _truncated_claim_references(insight_references)
+        meta = {**insight.meta, "truncated_claim_ids": truncated_ids} if truncated_ids else insight.meta
+        report_insights.append(replace(insight, claim_ids=claim_ids, contributions=contributions, meta=meta))
 
     # D1.5 假設驗證題型結構化正反方：顯式 pro/con 證據帳本綁定 Evidence List
     # （pro = 支持方 evidence 索引；con = 反方 evidence 索引），並附信心限制聲明
@@ -1734,9 +1786,7 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
         pass
     # #960 no-dangling（契約 §4.2.2）：緊鄰 return 前、telemetry 之後（此處與 return
     # 之間不得再有其他程式）。任何被引用的 canonical id 必須存在於本 run 的 registry。
-    # PR2a 範圍僅涵蓋已 canonicalized 的欄位——BasisItem.claim_ids 與 Evidence.claim_id；
-    # insight / cross_source_signal / narrative 引用的 remap 與其 dangling 檢查留 PR2b
-    # （未 remap 前它們仍持 raw source 指紋，於此檢查會誤判，故暫不納入）。
+    # Narrative 的公開參照不在本次結構化 insight / cross-source 切片。
     for _bi in key_basis:
         for _cid in _bi.claim_ids:
             if _cid not in canonical_registry:
@@ -1748,6 +1798,8 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
             raise ValueError(
                 f"dangling Evidence.claim_id {_ev.claim_id!r} is not in the canonical registry"
             )
+    if not report_claim_references <= canonical_registry:
+        raise ValueError("dangling insight or cross-source claim_id in report")
     return report, evidence
 
 
