@@ -1,6 +1,11 @@
 # Isolated manual runtime: never install AWS/provider/legacy application dependencies.
-FROM python:3.12-slim
+FROM python:3.12-slim-trixie
 WORKDIR /app
+# Apply Debian security updates even when the official base image still has older packages.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade \
+        libssl3t64 libzstd1 openssl openssl-provider-legacy \
+    && rm -rf /var/lib/apt/lists/*
 # Version verified against the official PyPI release metadata on 2026-12-02.
 RUN pip install --no-cache-dir "psycopg[binary]==3.2.13" \
     && useradd --system --uid 10001 --create-home trustforge
