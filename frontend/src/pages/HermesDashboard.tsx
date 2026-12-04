@@ -29,7 +29,6 @@ import { useAdaptiveQuality } from '../hermes/useAdaptiveQuality'
 import FpsMeter from '../hermes/FpsMeter'
 import WorkspaceStageDrilldown from '../hermes/WorkspaceStageDrilldown'
 import { buildWorkspaceStageDetails } from '../hermes/workspaceStageDetails'
-import DiandianAvatar from '../components/DiandianAvatar'
 import DiandianOnboarding from '../components/DiandianOnboarding'
 
 export type ServiceMonitorState = 'checking' | 'ok' | 'empty' | 'stale' | 'error'
@@ -652,7 +651,7 @@ export default function HermesDashboard() {
         <div style={{ position: 'absolute', right: 6, bottom: 6, width: 34, height: 34, pointerEvents: 'none', zIndex: 11, borderBottom: '2px solid rgba(77,216,224,.55)', borderRight: '2px solid rgba(77,216,224,.55)', boxShadow: '2px 2px 10px rgba(77,216,224,.2)' }} />
 
         <div className="hermes-boot-layer" style={{ opacity: boot.topbar ? 1 : 0, transition: 'opacity .5s ease-out' }}>
-          <HermesTopBar costLedger={costLedger} version={`${runtimeVersion} · ${t('galaxy')}`} degradedMessage={globalError} beginnerMode={beginnerMode} trackedCount={model.coins.length} tierCounts={model.tierCounts} serviceMonitor={serviceMonitor} runtimeStatus={<AgentCoreStatusBadge locale={locale} />} />
+          <HermesTopBar costLedger={costLedger} version={runtimeVersion} degradedMessage={globalError} beginnerMode={beginnerMode} trackedCount={model.coins.length} tierCounts={model.tierCounts} serviceMonitor={serviceMonitor} runtimeStatus={<AgentCoreStatusBadge locale={locale} />} />
         </div>
 
         <HermesHeroTagline />
@@ -685,6 +684,8 @@ export default function HermesDashboard() {
             onReducedMotionToggle={toggleReducedMotion}
             onHelp={() => setOnboardingOpen(true)}
             onToggleShip={toggleShip}
+            diandianAnalyzing={phase === 'loading'}
+            onDiandianClick={() => setDiandianOnboardingOpen(true)}
           />
         </div>
 
@@ -767,11 +768,8 @@ export default function HermesDashboard() {
 
         <HermesOnboarding open={onboardingOpen} onClose={() => setOnboardingOpen(false)} />
 
-        {/* 點點助手 — 右下角頭像 (#1198) */}
-        <DiandianAvatar
-          isAnalyzing={phase === 'loading'}
-          onClick={() => setDiandianOnboardingOpen(true)}
-        />
+        {/* 點點助手 — 在左欄面板內部右上角 (#1198) */}
+        {/* DiandianAvatar moved into left rail below */}
 
         {/* 點點新手引導 (#1199) */}
         {diandianOnboardingOpen && (
@@ -779,8 +777,8 @@ export default function HermesDashboard() {
         )}
 
         {/* FPS 與自適應品質是使用者判斷動態是否被降級的即時狀態，常駐顯示。
-            定位完全交由 hermes.css：桌面在 energy deck 上方左側，≤560px
-            收成小 badge，避免重演 inline bottom:8 壓住 deck 站點的問題。 */}
+            定位完全交由 hermes.css：桌面固定於右上角空白區域，≤560px
+            收成小 badge。 */}
         <FpsMeter
           fps={fps}
           quality={quality}

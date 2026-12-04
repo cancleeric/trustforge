@@ -4,16 +4,25 @@ Governance index:
 
 - [governance/PRE_PUSH_RELEASE_GATES.md](governance/PRE_PUSH_RELEASE_GATES.md) - Canonical pre-push-only policy: disabled GitHub Actions, mandatory `.githooks/pre-push`, PR evidence, reviewer `/codex-review`, security/cost review, and release boundary.
 
-> 本目錄為 TrustForge 的規劃與技術文件索引。文件依生命週期/用途分區：
-> `competition/`（命題與交付規範）、`architecture/`（架構決策）、
-> `plans/`（進行中的活計劃）、`qa/`（測試與研究發現）、`design/`（既有設計資產）、
-> `archive/plans/`（已執行完/被取代的一次性工作單，索引見該目錄 README）。
+> 本目錄為 TrustForge 的規劃、技術與交付文件索引。文件依生命週期/用途分區：
+> `competition/`（命題與交付規範）、`technical-docs/`（Markdown 技術文件；`html/` 另存 HTML 版）、
+> `architecture/`（架構決策）、`plans/`（進行中的活計劃）、`qa/`（測試與研究發現）、
+> `design/`（既有設計資產）、`archive/plans/`（已執行完/被取代的一次性工作單，索引見該目錄 README）。
 >
 > **規矩**：`PLAN-*` 工作單執行完畢或被取代，當輪移入 `archive/plans/`，並在
 > 該目錄的 `README.md` 索引補一行（檔名 + 當初任務 + 結局：已上線版本/被誰取代）。
 
 開發、合併、release 與 production deployment 的權威門控規則見
 [RELEASE-DEPLOY-GOVERNANCE.md](RELEASE-DEPLOY-GOVERNANCE.md)。
+
+AIMS 改善治理草案見 [aims/README.md](aims/README.md)；該文件集未經核准，亦不代表
+ISO/IEC 42001 認證或符合性聲明。
+
+EN 18286／EU AI Act 初步適用性與差距分析見
+[plans/ANALYSIS-EN-18286-EU-AI-ACT-GAP-2026-08-01.md](plans/ANALYSIS-EN-18286-EU-AI-ACT-GAP-2026-08-01.md)；
+EN 18286 bibliographic／publication／official status 及合法標準全文均待 authoritative source；
+目前沒有 Official Journal citation 或 presumption of conformity 主張。該 overlay 尚待 Compliance
+Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certification。
 
 ---
 
@@ -25,8 +34,19 @@ Governance index:
 | [competition/COMPETITION-OFFICIAL.md](competition/COMPETITION-OFFICIAL.md) | 官方附件全文歸檔 + 官方文件間衝突標記（如 AWS 模型約束，待 7/13 向窗口 Mars Li 確認） |
 | [competition/COMPLIANCE-CHECK.md](competition/COMPLIANCE-CHECK.md) | 合規性對照（vs 官方命題文件）：5 能力/交付件/執行限制逐條核對 + 待決策 flag |
 | [competition/SUBMISSION-CHECKLIST.md](competition/SUBMISSION-CHECKLIST.md) | 決賽交付清單 |
+| [competition/AWS-LAMBDA-DEPLOYMENT.md](competition/AWS-LAMBDA-DEPLOYMENT.md) | 比賽帳號 Lambda 離線部署契約、Live 啟用門檻與 token rotation SOP |
 | [competition/PROPOSAL.md](competition/PROPOSAL.md) | 競賽企劃書：產品定位、Demo 敘事腳本、評審價值故事 |
 | [competition/TEAM.md](competition/TEAM.md) | 團隊/角色分工 |
+
+## technical-docs/ — 技術文件（Markdown 主版 + HTML 另存）
+
+| 文件 | 說明 |
+|------|------|
+| [technical-docs/README.md](technical-docs/README.md) | 技術文件 Markdown 主索引；主 repo、GitHub review 與 `trustforge/README.md` 導覽以 Markdown 為主 |
+| [technical-docs/index.md](technical-docs/index.md) | 技術文件首頁（Markdown 版） |
+| [technical-docs/00-evidence-map.md](technical-docs/00-evidence-map.md) | 真實佐證矩陣，方便評審或交接者快速查核技術主張 |
+| [technical-docs/16-competition-submission.md](technical-docs/16-competition-submission.md) | 比賽投稿與交付口徑 |
+| [technical-docs/html/index.html](technical-docs/html/index.html) | HTML 靜態版另存入口；保留原 devlog 視覺版與舊編號 redirect |
 
 ## architecture/ — 架構決策
 
@@ -34,7 +54,7 @@ Governance index:
 |------|------|
 | [architecture/architecture-overview.html](architecture/architecture-overview.html) | 人類閱讀版架構頁：系統總覽、Kernel 邊界、升級控制、跨專案 Agent Platform 抽取邊界，內嵌四張 SVG 圖 |
 | [architecture/ARCHITECTURE-OVERVIEW.md](architecture/ARCHITECTURE-OVERVIEW.md) | 架構圖技術註記與 PlantUML/SVG/PNG 來源索引 |
-| [architecture/AGENT-PLATFORM-EXTRACTION-FEASIBILITY-2026-07-22.md](architecture/AGENT-PLATFORM-EXTRACTION-FEASIBILITY-2026-07-22.md) | AgentCore／Bedrock 定位、三套件拆分可行性、現況耦合與風險評估 |
+| [architecture/AGENT-PLATFORM-EXTRACTION-FEASIBILITY-2026-07-22.md](architecture/AGENT-PLATFORM-EXTRACTION-FEASIBILITY-2026-07-22.md) | AgentCore／Bedrock 定位、三套件拆分可行性、Gyre 第二 consumer 與 Brain Cloud shared runtime gate、現況耦合與風險評估 |
 | [architecture/ARCHITECTURE.md](architecture/ARCHITECTURE.md) | 三層管線與信任演算法設計 |
 | [architecture/AWS-ARCHITECTURE.md](architecture/AWS-ARCHITECTURE.md) | AWS 服務架構（決賽簡報用），含前後端分離對外拓樸 |
 | [architecture/BACKFILL-SYSTEM.md](architecture/BACKFILL-SYSTEM.md) | 歷史回填系統：5年 OHLCV 逐日 replay，三層啟停控制 |
@@ -50,6 +70,8 @@ Governance index:
 
 | 文件 | 說明 |
 |------|------|
+| [plans/COMMERCIAL-MVP-ONCHAIN-RISK-SCOPE-2026-08-05.md](plans/COMMERCIAL-MVP-ONCHAIN-RISK-SCOPE-2026-08-05.md) | #1423 第一個商用 MVP 邊界：鏈上風險信任校準的輸入、輸出、非目標與 3 分鐘 buyer demo path |
+| [plans/PLAN-POST-COMPETITION-COMMERCIALIZATION-2026-08-04.md](plans/PLAN-POST-COMPETITION-COMMERCIALIZATION-2026-08-04.md) | 賽後商用化開發計劃：鏈上風控 MVP、trust-first 工程底座、POC 交付包與 ≤12h issue 拆解／相依性 |
 | [plans/WORLD-FIRST-MASTER-PLAN.md](plans/WORLD-FIRST-MASTER-PLAN.md) | **三軸+Axis D master 世界第一開發計劃（總綱，唯一權威，v3 2026-07-03 精簡權威版）**：最終標準宣言（多護城核心疊起來）+ A LIVE 現況表（grep/curl/pytest 逐項實證）+ B 三軸現況＋新 Axis D 多核心擴充 + C 誠實資料卡/gated 清單 + D 下一步連環疊核心序。仍有未執行項（商業級 UI 4 項狀態需覆核、Axis D #3/#4 等），持續更新中 |
 | [plans/DEV-PLAN.md](plans/DEV-PLAN.md) | 開發計劃：分階段 Backlog、必做 vs 加分、里程碑。**仍有未執行 backlog**：P0-4 HOYA BIT 企業數據連接器，等 7/13 工作坊取得 API 規格後才能接 |
 | [plans/CEO-ISSUE-PR-DEVELOPMENT-SWEEP-2026-07-17.md](plans/CEO-ISSUE-PR-DEVELOPMENT-SWEEP-2026-07-17.md) | CEO issue/PR 處理計劃：#218 release gate、#207/#209/#215 evidence 同步；每小時 sweep 只產生待互動式 CEO 審查的建議，不自行派工、merge 或 deploy |
@@ -87,6 +109,7 @@ Governance index:
 | [plans/AI-AGENT-CONTEXT-GAP-AUDIT-2026-07-27.md](plans/AI-AGENT-CONTEXT-GAP-AUDIT-2026-07-27.md) | AI Agent 新手脈絡三模組缺口稽核：已落地證據、未達標項、P0/P1/P2 改善順序與驗證紀錄 |
 | [reports/OUTER-FRAMEWORK-UPGRADE-GOVERNANCE-2026-07-27.md](reports/OUTER-FRAMEWORK-UPGRADE-GOVERNANCE-2026-07-27.md) | 外框模組與升級治理：31 個控制面模組、5 個 policy family、sandbox、人審 gate、active pointer 與 rollback 邊界 |
 | [reports/FIRST-PRINCIPLES-REVIEW-2026-07-27.md](reports/FIRST-PRINCIPLES-REVIEW-2026-07-27.md) | 第一性原理審視報告：Evidence-first 閉環、真正護城河、主要風險、不可變原則與 P0/P1/P2 建議路線 |
+| [reports/POST-COMPETITION-COMMERCIALIZATION-ANALYSIS-2026-08-04.md](reports/POST-COMPETITION-COMMERCIALIZATION-ANALYSIS-2026-08-04.md) | 賽後商用化分析：信任校準層定位、鏈上風控 MVP、顧問＋POC 導入路線與 trust-first 產品化風險 |
 | [reports/HERMES-LEVEL-MEMORY-SKILL-CAPABILITY-GAP-2026-07-29.md](reports/HERMES-LEVEL-MEMORY-SKILL-CAPABILITY-GAP-2026-07-29.md) | Hermes 等級 Memory / Skill 能力缺口報告：Memory OS、Skill Registry、Context Builder、Tool Capability Registry 與 Agent OS UI 路線圖 |
 | [reports/REPORT-2026-07-23-hardcoded-paths-portability.md](reports/REPORT-2026-07-23-hardcoded-paths-portability.md) | 本機排程硬編碼路徑事故：#518／PR #536 根治、審查證據、未執行真機驗收與剩餘 freshness 告警風險 |
 

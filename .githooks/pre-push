@@ -56,6 +56,14 @@ run_gate() {
   fi
 }
 
+# Consume Git's pre-push ref tuples before any test process can read stdin.
+# Each new commit is scanned from its immutable Git tree, not from the current
+# checkout, so pushing another ref or a multi-commit range cannot bypass P0.
+run_gate \
+  "security gate (exact pushed commits)" \
+  env PYTHONPATH=src "$PYTHON" scripts/security_gate_push.py \
+    --repo . --remote-location "${2:-}" --out out/pre-push/security-gate-push
+
 # Node version gate (issue #660): Vite 8 bundled rolldown needs util.styleText (Node >=20.12).
 NODE_MIN_MAJOR=20
 NODE_MIN_MINOR=12
@@ -92,7 +100,8 @@ case "$PYTEST_WORKERS" in
     echo "[pre-push] pytest workers: ${PYTEST_WORKERS} (isolated per-file batches)"
     run_gate \
       "backend tests (isolated batches)" \
-      env PYTHONPATH=src "$PYTHON" scripts/run_batched_pytest.py --chunk-size 1
+      env PYTHONPATH=src "$PYTHON" scripts/run_batched_pytest.py \
+      --chunk-size 1 --workers "$PYTEST_WORKERS"
     run_gate \
       "backend coverage" \
       "$PYTHON" -m coverage report --show-missing --fail-under=75
@@ -183,6 +192,9 @@ run_gate \
       exit 1
     fi
     grep -q "adversarial test hooks are forbidden" "$log"'
+run_gate \
+  "NF2/NF3 reproducible musl double-build + verify_static" \
+  "$PYTHON" scripts/build_nf_reproducible.py --double-build --verify-static
 run_gate "competition QA" env TRUSTFORGE_BEDROCK_DAILY_USD_CAP=0 "$PYTHON" scripts/run_question_bank.py --limit 24 --out out/pre-push/question-bank-results.json
 if [ ! -x frontend/node_modules/.bin/vitest ]; then
   # The caller may export NODE_ENV=production (for example, OpenClaw and

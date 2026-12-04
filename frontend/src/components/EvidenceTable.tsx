@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import type { Evidence, EvidenceGroup } from '../lib/types'
 import { getRenderGroups, trendLabel } from '../lib/evidenceGrouping'
 import { sourceDisplayName } from '../lib/sourceBrand'
@@ -10,6 +10,22 @@ function trustColor(trust: number): string {
   if (trust < 0.3) return 'var(--color-tf-bad)'
   if (trust < 0.6) return 'var(--color-tf-warn)'
   return 'var(--color-tf-good)'
+}
+
+function compareDeterministicText(a: string, b: string): number {
+  const aCjkFirst = /^[\u3400-\u9fff]/u.test(a) ? 0 : 1
+  const bCjkFirst = /^[\u3400-\u9fff]/u.test(b) ? 0 : 1
+  if (aCjkFirst !== bCjkFirst) return aCjkFirst - bCjkFirst
+
+  const max = Math.max(a.length, b.length)
+  for (let i = 0; i < max; i += 1) {
+    const aCode = a.codePointAt(i)
+    const bCode = b.codePointAt(i)
+    if (aCode === undefined) return -1
+    if (bCode === undefined) return 1
+    if (aCode !== bCode) return aCode - bCode
+  }
+  return 0
 }
 
 function EvidenceRow({ ev, idx }: { ev: Evidence; idx: number }) {
@@ -24,7 +40,6 @@ function EvidenceRow({ ev, idx }: { ev: Evidence; idx: number }) {
           <summary className="flex cursor-pointer flex-wrap items-center gap-1.5 text-sm">
             <span className="font-semibold text-tf-text">{sourceDisplayName(ev.source)}</span>
             <TierBadge kind={ev.kind} />
-            <span className="text-[0.68rem] text-tf-muted">{ev.fetched_at}</span>
             {isLow && <LowTrustBadge />}
             <FlagBadge flags={ev.flags} />
             <InfoFlagBadge infoFlags={ev.info_flags} />
@@ -66,6 +81,8 @@ function EvidenceRow({ ev, idx }: { ev: Evidence; idx: number }) {
           </div>
         </details>
       </td>
+      <td className="max-w-md px-3 py-2 align-top text-xs text-tf-text2">{ev.content_reference}</td>
+      <td className="whitespace-nowrap px-3 py-2 align-top text-xs text-tf-muted">{ev.fetched_at}</td>
       <td className="px-3 py-2 align-top">
         <div className="flex items-center gap-2">
           <div className="h-1.5 w-16 overflow-hidden rounded-full bg-tf-border">
@@ -146,6 +163,8 @@ function EvidenceGroupRow({ group, evidence }: { group: EvidenceGroup; evidence:
             <p className="mt-0.5 text-xs text-tf-muted">最新：{group.latest_value}</p>
           )}
         </td>
+        <td className="max-w-md px-3 py-2 align-top text-xs text-tf-text2">{rep.content_reference}</td>
+        <td className="whitespace-nowrap px-3 py-2 align-top text-xs text-tf-muted">{rep.fetched_at}</td>
         <td className="px-3 py-2 align-top">
           <div className="flex items-center gap-2">
             <div className="h-1.5 w-16 overflow-hidden rounded-full bg-tf-border">
@@ -168,6 +187,8 @@ function EvidenceGroupRow({ group, evidence }: { group: EvidenceGroup; evidence:
   )
 }
 
+type EvidenceSort = 'default' | 'source' | 'summary' | 'trust' | 'time'
+
 export default function EvidenceTable({
   evidence,
   evidenceGroups,
@@ -175,17 +196,59 @@ export default function EvidenceTable({
   evidence: Evidence[]
   evidenceGroups?: EvidenceGroup[] | null
 }) {
+  const [sortState, setSortState] = useState<{ key: EvidenceSort; descending: boolean }>({
+    key: 'default',
+    descending: true,
+  })
+  const { key: sort, descending } = sortState
   const groups = getRenderGroups(evidenceGroups)
-  const useGrouped = groups.length > 0
+  const useGrouped = groups.length > 0 && sort === 'default'
+  const sortedEvidence = useMemo(() => evidence.map((ev, idx) => ({ ev, idx })).sort((a, b) => {
+    if (sort === 'default') return a.idx - b.idx
+    const direction = descending ? -1 : 1
+    if (sort === 'source') return direction * a.ev.source.localeCompare(b.ev.source)
+    if (sort === 'summary') {
+      const summaryOrder = compareDeterministicText(a.ev.content_reference, b.ev.content_reference)
+      return summaryOrder === 0 ? a.idx - b.idx : direction * summaryOrder
+    }
+    if (sort === 'trust') return direction * (a.ev.trust - b.ev.trust)
+    return direction * (Date.parse(a.ev.fetched_at) - Date.parse(b.ev.fetched_at))
+  }), [descending, evidence, sort])
+  const chooseSort = (next: EvidenceSort) => {
+    setSortState((current) => {
+      if (current.key === next) return { ...current, descending: !current.descending }
+      return { key: next, descending: next === 'trust' || next === 'time' }
+    })
+  }
+  const restoreGroupedView = () => {
+    setSortState({ key: 'default', descending: true })
+  }
+  const sortLabel = (key: EvidenceSort) => sort === key ? (descending ? ' ▼' : ' ▲') : ''
 
   return (
     <div className="overflow-x-auto hermes-clip rounded-lg border border-tf-border bg-tf-card">
-      <table className="w-full border-collapse text-left">
+      <table className="min-w-[760px] w-full border-collapse text-left">
         <thead>
           <tr className="border-b border-tf-border text-xs text-tf-muted">
             <th className="px-3 py-2 font-medium">#</th>
-            <th className="px-3 py-2 font-medium">來源（點展開）</th>
-            <th className="px-3 py-2 font-medium">信任分</th>
+            <th className="px-3 py-2 font-medium"><button type="button" onClick={() => chooseSort('source')}>來源{sortLabel('source')}</button></th>
+            <th className="px-3 py-2 font-medium"><button type="button" onClick={() => chooseSort('summary')}>摘要{sortLabel('summary')}</button></th>
+            <th className="px-3 py-2 font-medium"><button type="button" onClick={() => chooseSort('time')}>時間{sortLabel('time')}</button></th>
+            <th className="px-3 py-2 font-medium">
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={() => chooseSort('trust')}>信任分{sortLabel('trust')}</button>
+                {groups.length > 0 && sort !== 'default' && (
+                  <button
+                    type="button"
+                    onClick={restoreGroupedView}
+                    className="rounded border border-tf-border px-1.5 py-0.5 text-[0.68rem] text-tf-muted hover:text-tf-text"
+                    aria-label="清除排序並回到分組檢視"
+                  >
+                    回分組
+                  </button>
+                )}
+              </div>
+            </th>
           </tr>
         </thead>
         <tbody className="divide-y divide-tf-border">
@@ -197,8 +260,8 @@ export default function EvidenceTable({
                 evidence={evidence}
               />
             ))
-            : evidence.map((ev, i) => (
-              <EvidenceRow key={i} ev={ev} idx={i} />
+            : sortedEvidence.map(({ ev, idx }) => (
+              <EvidenceRow key={idx} ev={ev} idx={idx} />
             ))}
         </tbody>
       </table>

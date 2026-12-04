@@ -57,15 +57,17 @@ export default function HermesRightRail({
            高的帶狀區域不再有東西填，就變成右下角一個空格（老闆原話
            「右下空了一格」）。跟 N44 左軌的處理一致：軌道自己貼到畫面底緣。 */
         height: 'calc(100% - var(--hermes-top))', zIndex: 5,
-        borderLeft: '1px solid var(--color-hermes-bd)', padding: '14px 16px',
-        display: 'flex', flexDirection: 'column', gap: 12,
-        overflowY: 'auto',
+        borderLeft: '1px solid var(--color-hermes-bd)', padding: 0,
+        display: 'flex', flexDirection: 'column',
+        overflow: 'hidden',
       }}
     >
+      {/* === 固定頂部：信任分數 + 引擎狀態 === */}
+      <div style={{ flexShrink: 0, padding: '14px 16px 10px', borderBottom: '1px solid var(--color-hermes-bd)' }}>
       <div style={{ fontSize: 10, letterSpacing: '1.2px', color: 'var(--color-hermes-tx2)' }}>{t('focused')}: <b style={{ color: 'var(--color-hermes-cyan)' }}>{full}</b></div>
 
       {/* gauge */}
-      <div className="hermes-clip" style={{ background: 'var(--color-hermes-card)', border: '1px solid var(--color-hermes-bd)', borderRadius: 8, padding: 14, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+      <div data-testid="right-rail-trust-panel" style={{ background: 'transparent', padding: 14, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
         <div style={{ alignSelf: 'flex-start', fontSize: 10, letterSpacing: '1.2px', color: 'var(--color-hermes-tx3)', marginBottom: 6 }}><GlossaryTerm term="trustScore" label={t('trustScore')} compact /></div>
         <div style={{ position: 'relative', width: 140, height: 140 }}>
           <svg viewBox="0 0 200 200" width="140" height="140">
@@ -80,7 +82,7 @@ export default function HermesRightRail({
         <div style={{ marginTop: 6, fontSize: 11, fontWeight: 600, letterSpacing: '.5px', color: scoreColor, background: scoreDim, border: `1px solid ${scoreColor}`, borderRadius: 4, padding: '3px 10px' }}>{scoreLabel}</div>
       </div>
 
-      <div className="hermes-clip" style={{ background: 'var(--color-hermes-card)', border: '1px solid var(--color-hermes-bd)', borderRadius: 8, padding: '9px 12px' }}>
+      <div data-testid="right-rail-engine-panel" style={{ background: 'transparent', padding: '9px 12px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9, letterSpacing: 1, color: 'var(--color-hermes-tx3)', marginBottom: 7 }}>
           <span>{t('continuousEngineLabel')}</span><b style={{ color: activeStages.length ? 'var(--color-hermes-cyan)' : 'var(--color-hermes-amber)' }}>{activeStages.length} {t('runningLabel')}</b>
         </div>
@@ -92,6 +94,11 @@ export default function HermesRightRail({
           <span>{t('queued')} {queued}</span><span>{latestJob ? `${modeLabel(latestJob.mode, t)} · ${jobStateLabel(latestJob.state, t)}` : t('waitingSnapshot')}</span>
         </div>
       </div>
+
+      </div>{/* end fixed top */}
+
+      {/* === 可滾動下方 === */}
+      <div style={{ flex: 1, overflowY: 'auto', padding: '10px 16px 16px', display: 'flex', flexDirection: 'column', gap: 12, scrollbarWidth: 'thin' as unknown as undefined }}>
 
       {/* breakdown */}
       {/* N36: 原本是 `flex: 1, minHeight: 0`——minHeight:0 明確允許這塊被壓到比內容還矮，
@@ -171,6 +178,7 @@ export default function HermesRightRail({
           {divergenceSummary}
         </button>
       </div>
+      </div>{/* end scrollable */}
     </div>
   )
 }

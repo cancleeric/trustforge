@@ -87,6 +87,16 @@ def _safe_regular(metadata: os.stat_result, expected_uid: int) -> bool:
     )
 
 
+def _read_identity(metadata: os.stat_result) -> tuple[int, ...]:
+    # Reading may update atime without changing evidence. Keep every original
+    # identity/content field, with nanosecond precision for mutation timestamps.
+    return (
+        metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_nlink,
+        metadata.st_uid, metadata.st_gid, metadata.st_size,
+        metadata.st_mtime_ns, metadata.st_ctime_ns,
+    )
+
+
 class EvidenceTransactionStore:
     """Publish immutable evidence with fail-closed recovery semantics."""
 
@@ -348,7 +358,7 @@ class EvidenceTransactionStore:
             after = os.fstat(descriptor)
         finally:
             os.close(descriptor)
-        if before != after or len(raw) > MAX_EVIDENCE_BYTES:
+        if _read_identity(before) != _read_identity(after) or len(raw) > MAX_EVIDENCE_BYTES:
             raise EvidenceTransactionError("transaction object changed while reading")
         return bytes(raw), before
 

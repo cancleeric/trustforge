@@ -59,6 +59,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from . import admin_config
 from . import backend_registry
+from . import cmc_secret
 from . import rate_limit_store
 from . import ssm_params
 from . import whale_alert_secret
@@ -465,6 +466,12 @@ def _bedrock_allowed_resolved(cfg=None) -> tuple[bool, str]:
 def _bedrock_allowed(cfg=None) -> bool:
     """live 閘：本請求是否允許真 Bedrock。見 `_bedrock_allowed_resolved`。"""
     return _bedrock_allowed_resolved(cfg)[0]
+
+
+# Composition root: the agent imports a callable port, never this web adapter.
+from .analysis_flow_ports import register_bedrock_allowed as _register_flow_bedrock_allowed
+
+_register_flow_bedrock_allowed(lambda: _bedrock_allowed())
 
 
 def _live_token_effective_layer(cfg=None) -> tuple[str, object]:
@@ -4236,11 +4243,18 @@ def _do_analyze(
         )
         if _force_offline:
             _extra["force_stance_offline"] = True
+        # #960：web 非 formal analyze 路徑須提供 caller-scoped run id（契約 §2.2），
+        # 否則 build_report fail-closed。formal 路徑（analysis_flow job_id）才是權威來源。
+        _web_scope = f"web-{secrets.token_hex(8)}"
         report, evidence, log = run(
-            coin, query, qtype, data_mode="live", llm_mode="off", **_extra,
+            coin, query, qtype, data_mode="live", llm_mode="off",
+            run_scope_id=_web_scope, **_extra,
         )
     else:
-        report, evidence, log = run(coin, query, qtype, offline=not live)
+        report, evidence, log = run(
+            coin, query, qtype, offline=not live,
+            run_scope_id=f"web-{secrets.token_hex(8)}",
+        )
     # 成本會計階段3：只有 real/live（data_mode 最終落在 "live"，真的透過
     # CachedSource 讀連接器資料）才計入「真連接器」服務次數；純離線示範
     # （樣本資料，未觸碰任何連接器/cache）不計，見 `_record_analyze_service_calls`。
@@ -4313,12 +4327,15 @@ def _do_comparison(
         )
         if _force_offline:
             _extra["force_stance_offline"] = True
+        _cmp_scope = f"webcmp-{secrets.token_hex(8)}"
         result = run_comparison(
-            coin_a, coin_b, query, data_mode="live", llm_mode="off", **_extra,
+            coin_a, coin_b, query, data_mode="live", llm_mode="off",
+            run_scope_id=_cmp_scope, **_extra,
         )
     else:
         result = run_comparison(
-            coin_a, coin_b, query, offline=not live
+            coin_a, coin_b, query, offline=not live,
+            run_scope_id=f"webcmp-{secrets.token_hex(8)}",
         )
     # 成本會計階段3：comparison 一次分析兩個幣種，各自都要讀一輪多來源資料，
     # 記 2 次（見 `_record_analyze_service_calls` docstring），理由同 `_do_analyze`。
@@ -5331,7 +5348,7 @@ def _dedup_analyze_call(
 # (Evidence)` 任何欄位若不在這兩個集合裡，測試直接紅，不會悄悄放行。
 _EVIDENCE_PUBLIC_FIELDS = frozenset({
     "schema_version", "source", "fetched_at", "content_reference", "related_claim",
-    "source_url", "kind", "trust", "trust_components", "flags", "info_flags",
+    "source_url", "kind", "direction", "trust", "trust_components", "flags", "info_flags",
     "data_lineage",
     # #960 canonical claim identity (public join key, not sensitive).
     "claim_id",
@@ -5359,6 +5376,15 @@ def _public_evidence_dict(ev) -> dict:
     for field_name in _EVIDENCE_FILTERED_FIELDS:
         d.pop(field_name, None)
     return d
+
+
+# Keep the established private web names as compatibility aliases while the
+# implementation lives in the transport-neutral agent projection module.
+from .analysis_presentation import (
+    aggregate_trust_components as _aggregate_trust_components,
+    price_provenance_data as _price_provenance_data,
+    public_evidence_dict as _public_evidence_dict,
+)
 
 
 def _asset_context_repository() -> AssetContextRepository | None:
@@ -7695,6 +7721,58 @@ def _handle_api_costs(qs: dict | None = None, client_ip: str = "") -> tuple[int,
 # Whale Alert API（大額轉帳即時摘要 + 歷程）
 # ---------------------------------------------------------------------------
 
+def _handle_api_carbon(client_ip: str = "") -> tuple[int, str]:
+    """`/api/carbon`：碳足跡估算 JSON——從成本帳本的 LLM 呼叫紀錄換算碳排放。
+
+    回傳 shape：{total_tokens, total_estimated_kwh, total_estimated_co2e_g,
+    total_estimated_co2e_kg, call_count, breakdown_by_model, methodology,
+    is_estimate, disclaimer}。
+
+    所有數值均為 ESTIMATES（方法論見 data/carbon_intensity.json）。
+    """
+    try:
+        _check_status_rate_limit(client_ip, "carbon")
+    except TooManyRequests as exc:
+        return 429, _json_envelope_err("rate_limited", str(exc))
+    try:
+        from .carbon import carbon_from_llm_events
+        from .ledger import get_ledger
+
+        records = get_ledger().read_all()
+        # Build synthetic llm.cost events from ledger run records
+        llm_events = []
+        for record in records:
+            calls = record.get("calls", [])
+            for call in calls:
+                model = call.get("model") or "unknown"
+                tokens_in = int(call.get("tokens_in", 0) or 0)
+                tokens_out = int(call.get("tokens_out", 0) or 0)
+                llm_events.append({
+                    "tool": "llm.cost",
+                    "params": {
+                        "model": model,
+                        "tokens_in": tokens_in,
+                        "tokens_out": tokens_out,
+                    },
+                })
+
+        summary = carbon_from_llm_events(llm_events)
+        return 200, _json_envelope_ok({
+            "total_tokens": summary.total_tokens,
+            "total_estimated_kwh": summary.total_estimated_kwh,
+            "total_estimated_co2e_g": summary.total_estimated_co2e_g,
+            "total_estimated_co2e_kg": summary.total_estimated_co2e_kg,
+            "call_count": summary.call_count,
+            "breakdown_by_model": summary.breakdown_by_model,
+            "methodology": "token-energy-grid-v1",
+            "is_estimate": True,
+            "disclaimer": "All values are estimates based on public grid emission factors and model energy profiles. Not suitable for regulatory reporting without independent verification.",
+        })
+    except Exception:
+        logging.exception("TrustForge /api/carbon error")
+        return 502, _json_envelope_err("upstream_error", "碳排放資料暫時無法計算，請稍後再試")
+
+
 def _handle_api_whale_summary(qs: dict) -> tuple[int, str]:
     """`/api/whale-summary`：從 cache 讀最新 whale-alert 資料，聚合為即時摘要。
 
@@ -8369,6 +8447,18 @@ def _handle_api_admin_whale_alert_get() -> tuple[int, str]:
     return 200, _json_envelope_ok(state)
 
 
+def _handle_api_admin_cmc_get() -> tuple[int, str]:
+    """Return masked CoinMarketCap credential state; never return plaintext."""
+    try:
+        state = cmc_secret.status().as_dict()
+    except Exception:
+        logging.error("TrustForge CoinMarketCap credential status unavailable")
+        return 502, _json_envelope_err(
+            "upstream_error", "CoinMarketCap API 設定狀態暫時無法讀取"
+        )
+    return 200, _json_envelope_ok(state)
+
+
 def _whale_alert_admin_transport_is_secure(headers) -> bool:
     """Whale Alert 憑證管理端點整體 TLS-only gate（與 `_live_token_over_insecure_transport`
     同立場）：`TRUST_PROXY` 開且 nginx 忠實轉發的 `X-Forwarded-Proto=https` 才放行；
@@ -8422,6 +8512,53 @@ def _handle_api_admin_whale_alert_post(headers, rfile, client_ip: str) -> tuple[
         )
     logging.info(
         "TrustForge Whale Alert credential audit action=%s result=success client_ip=%s",
+        action, client_ip,
+    )
+    return 200, _json_envelope_ok(state.as_dict())
+
+
+def _handle_api_admin_cmc_post(headers, rfile, client_ip: str) -> tuple[int, str]:
+    """Manage the write-only CMC key behind the same TLS/admin gate as Whale Alert."""
+    if not _whale_alert_admin_transport_is_secure(headers):
+        return 426, _json_envelope_err(
+            "upgrade_required",
+            "CoinMarketCap 憑證管理端點須經 HTTPS（TLS 反代）；本服務預設不開放明文連線管理 secret。"
+            "請透過 nginx TLS 反代並設 TRUSTFORGE_TRUST_PROXY=1。",
+        )
+    payload, error = _read_admin_put_body(headers, rfile)
+    if error is not None:
+        return error
+    assert payload is not None
+    action = payload.get("action")
+    allowed = {
+        "set": {"action", "api_key"},
+        "clear": {"action"},
+        "test": {"action"},
+    }
+    if (
+        not isinstance(action, str)
+        or action not in allowed
+        or set(payload) != allowed[action]
+    ):
+        return 400, _json_envelope_err(
+            "bad_request", "action 必須是 set、clear 或 test，且不得帶額外欄位"
+        )
+    try:
+        if action == "set":
+            state = cmc_secret.put_api_key(payload["api_key"])
+        elif action == "clear":
+            state = cmc_secret.clear_api_key()
+        else:
+            state = cmc_secret.verify_connection()
+    except ValueError:
+        return 400, _json_envelope_err("bad_request", "CoinMarketCap API key 格式無效")
+    except Exception:
+        logging.error("TrustForge CoinMarketCap credential action failed: %s", action)
+        return 502, _json_envelope_err(
+            "upstream_error", "CoinMarketCap API 設定操作失敗，請稍後再試"
+        )
+    logging.info(
+        "TrustForge CoinMarketCap credential audit action=%s result=success client_ip=%s",
         action, client_ip,
     )
     return 200, _json_envelope_ok(state.as_dict())
@@ -9035,6 +9172,9 @@ class Handler(BaseHTTPRequestHandler):
                 if u.path == "/api/admin/whale-alert":
                     code, body = _handle_api_admin_whale_alert_get()
                     return self._send(code, body, "application/json; charset=utf-8")
+                if u.path == "/api/admin/cmc":
+                    code, body = _handle_api_admin_cmc_get()
+                    return self._send(code, body, "application/json; charset=utf-8")
                 if u.path == "/api/admin/backend-providers":
                     code, body = _handle_api_admin_backend_providers_get()
                     return self._send(code, body, "application/json; charset=utf-8")
@@ -9105,6 +9245,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(code, body, "application/json; charset=utf-8")
         if u.path == "/api/costs":
             code, body = _handle_api_costs(qs, client_ip)
+            return self._send(code, body, "application/json; charset=utf-8")
+        if u.path == "/api/carbon":
+            code, body = _handle_api_carbon(client_ip)
             return self._send(code, body, "application/json; charset=utf-8")
         if u.path == "/api/overview":
             code, body = _handle_api_overview(client_ip)
@@ -9510,6 +9653,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(code, body, "application/json; charset=utf-8")
             if u.path == "/api/admin/whale-alert":
                 code, body = _handle_api_admin_whale_alert_post(
+                    getattr(self, "headers", {}), self.rfile, client_ip
+                )
+                return self._send(code, body, "application/json; charset=utf-8")
+            if u.path == "/api/admin/cmc":
+                code, body = _handle_api_admin_cmc_post(
                     getattr(self, "headers", {}), self.rfile, client_ip
                 )
                 return self._send(code, body, "application/json; charset=utf-8")
