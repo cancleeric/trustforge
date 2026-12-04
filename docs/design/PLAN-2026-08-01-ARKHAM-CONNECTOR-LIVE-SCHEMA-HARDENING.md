@@ -129,4 +129,3 @@ Canonical 欄位至少包含：
 3. 開發：normalization、parser、telemetry、fixtures 與 tests。
 4. Reviewer：adversarial review，特別檢查靜默資料損失與虛假 attribution。
 5. CEO：親驗 `limit=1` 真實 canary 後才可回報 Arkham connector 完成。
-
