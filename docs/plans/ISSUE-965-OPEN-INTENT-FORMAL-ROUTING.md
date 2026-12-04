@@ -24,7 +24,9 @@ coverage, and has a deterministic fallback for invalid parser output. Its
 product execution, HTTP integration and production enablement belong to later
 phases. The compiler's template metadata and keyword-based fallback can suggest
 operations. Admission and formal routing must accept any valid contract input
-regardless of template or fallback classification.
+regardless of template or fallback classification. The compiler's internal
+template and capability identifiers describe proposed work and are separate
+from the HTTP transport version.
 
 Source audit includes the following files.
 
@@ -42,7 +44,7 @@ The proposed request variant uses `POST /api/analysis-question`.
 
 ```json
 {
-  "contract_version": "open-question/v1",
+  "contract_version": "analysis-question/v2",
   "question": "比較 BTC 與 ETH，並檢查最近消息能否推翻目前風險判斷",
   "locale": "zh-TW",
   "fresh": false,
@@ -66,11 +68,12 @@ part of request identity; changing it under the same key conflicts.
 snapshot, reservation or provider call. The new request may not supply job id,
 run scope, model, tool endpoint, worker queue, price policy or authoritative plan.
 
-Requests without `contract_version` retain their existing v1 validation,
-receipt namespace and scheduled/comparison behavior. The versioned discriminator
-must be validated before acquiring an idempotency key. Unknown versions return
-fixed 400; they do not fall through to legacy. Clients never automatically
-retry/downgrade an open question through coin/mode v1 after an error.
+The explicit discriminator is `analysis-question/v2`, as required by #957
+§12. Requests that omit `contract_version` keep the existing v1 validation,
+fingerprint, receipt namespace and scheduled/comparison behavior. Validate the
+discriminator before acquiring an idempotency key. Unknown versions return a
+fixed 400 without falling through to legacy. Clients never automatically
+retry or downgrade a v2 request through coin/mode v1 after an error.
 
 ## 3. Identity and authoritative input
 
@@ -81,7 +84,7 @@ replace this question or authorize tools/cost. The worker revalidates the plan
 against the durable original input and caller-authorized capabilities.
 
 The new fingerprint is a domain-separated HMAC over length-prefixed UTF-8
-fields. Encode `open-question/v1` first, followed by the trimmed question,
+fields. Encode `analysis-question/v2` first, followed by the trimmed question,
 canonical locale, `true` or `false` for `fresh` as a string, the decimal asset
 count and each hint in wire order. Use the existing #957 unsigned 64-bit
 big-endian byte-length prefixes. Preserve
@@ -89,7 +92,8 @@ the #957 locale mapping (`zh-TW` becomes `zh-Hant`, `en` stays `en`) in the
 fingerprint and receipt. Scope, key and fingerprint use the purpose separation
 defined in #957.
 
-Transport namespace is version-bound. A matching key and request replay the
+Store v2 requests in a namespace distinct from v1 and bind that namespace to
+`analysis-question/v2`. A matching key and request replay the
 stored status, body and allowed replay headers without new admission, provider
 work or cost. A different request in the same namespace returns 409. Keep the
 version and key unchanged on retries. A fresh rerun uses a new key and a new
@@ -137,13 +141,13 @@ A provider plan never becomes executable merely because its JSON is valid.
 ## 5. Receipts, states and safe failures
 
 Return the existing `{ "ok": true, "data": ... }` envelope for HTTP 202. Use
-`formal-run-open-question-receipt/v1` as the `data.schema_version`. Its required
+`formal-run-receipt/v2` as the receipt shape's `data.schema_version`. Its required
 fields are the #957 receipt fields (`receipt_id`, `question_id`, `job_id`,
 nullable `result_id`, `state`, `origin`, `disposition`, `locale`, `created_at`,
 nullable `expires_at`, `schema_version`, `fingerprint_version`), plus
-`contract_version: "open-question/v1"`. The two receipt states are `accepted`
+`contract_version: "analysis-question/v2"`. The two receipt states are `accepted`
 and `execution_uncertain`. Origin is `manual`, fingerprint version is
-`open-question/v1`, and disposition values follow #957. Adopt the approved
+`analysis-question/v2`, and disposition values follow #957. Adopt the approved
 field types and retention rules. The stored receipt and its identifiers do not
 change when the job progresses. Public responses exclude raw questions, caller,
 key and fingerprint HMACs, secrets, internal paths and raw provider errors.
@@ -178,7 +182,7 @@ allowlisted `Retry-After` where applicable.
 - #966 must inventory durable record, API, worker and export changes and select
   a reviewed additive representation. Schema and migration work must follow
   the company's separate authorization and managed migration process.
-- Rollback stops new `open-question/v1` admissions, continues reading and
+- Rollback stops new `analysis-question/v2` admissions, continues reading and
   replaying accepted receipts for that version, and drains or reconciles
   already-owned work. Keep those jobs away from the existing coin/mode worker.
   Prove the compatibility reader and drain procedure before enabling admission,
@@ -191,7 +195,7 @@ allowlisted `Retry-After` where applicable.
 
 ```json
 {
-  "contract": "open-question/v1",
+  "contract": "analysis-question/v2",
   "cases": [
     "official-multi-source", "official-hypothesis", "official-comparison",
     "combined-intent", "unknown-intent", "multiple-assets", "unknown-asset",
@@ -207,7 +211,7 @@ allowlisted `Retry-After` where applicable.
     "authority-failure-no-local-fallback",
     "gcp-manual-profile-preserves-formal-route-404", "coverage-distinguishes-partial",
     "legacy-scheduled-unchanged", "legacy-comparison-unchanged",
-    "old-receipt-not-reinterpreted", "rollback-retains-open-question-receipt-readability",
+    "v1-fingerprint-and-receipt-unchanged", "rollback-retains-v2-receipt-readability",
     "report-evidence-log-export-same-run", "public-error-no-sensitive-values"
   ]
 }
