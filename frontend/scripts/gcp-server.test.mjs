@@ -136,10 +136,35 @@ test('serves the UI and immutable assets without obtaining identity', async t =>
   assert.equal(home.status, 200)
   assert.equal(home.headers.get('cache-control'), 'no-store')
   assert.match(await home.text(), /Manual TrustForge/)
+
+  const csp = home.headers.get('content-security-policy')
+  const directives = csp.split('; ')
+  assert.ok(directives.includes("default-src 'none'"))
+  assert.ok(directives.includes("script-src 'self'"))
+  assert.ok(directives.includes("style-src 'self' https://fonts.googleapis.com"))
+  assert.ok(directives.includes('font-src https://fonts.gstatic.com'))
+  assert.ok(directives.includes("connect-src 'self'"))
+  assert.ok(directives.includes("frame-ancestors 'none'"))
+  const permissions = home.headers.get('permissions-policy')
+  for (const permission of ['camera', 'microphone', 'geolocation', 'payment', 'usb']) {
+    assert.ok(permissions.split(', ').includes(permission + '=()'))
+  }
+
   const asset = await fetch(url + '/assets/app.js', { method: 'HEAD' })
   assert.equal(asset.status, 200)
   assert.match(asset.headers.get('cache-control'), /immutable/)
-  assert.equal((await fetch(url + '/assets/missing.js')).status, 404)
+  assert.equal(await asset.text(), '')
+  const missing = await fetch(url + '/assets/missing.js')
+  assert.equal(missing.status, 404)
+  assert.deepEqual(await missing.json(), { error: 'not_found' })
+  const apiHead = await fetch(url + '/health', { method: 'HEAD' })
+  assert.equal(apiHead.status, 404)
+  assert.equal(await apiHead.text(), '')
+  for (const response of [asset, missing, apiHead]) {
+    assert.equal(response.headers.get('content-security-policy'), csp)
+    assert.equal(response.headers.get('permissions-policy'), permissions)
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
+  }
   assert.equal(requests.length, 0)
 })
 

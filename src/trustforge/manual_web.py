@@ -15,8 +15,15 @@ from ._version import VERSION
 
 MAX_BODY_BYTES = 128 * 1024
 MAX_CONNECTIONS = 16
+SUBMIT_PATH = "/api/manual/runs"
 RESULT_PATH = "/api/manual/runs/result"
 RUN_ID_HEADER = "X-TrustForge-Run-Id"
+ALLOWED_METHODS = {
+    "/health": "GET",
+    "/api/capabilities": "GET",
+    RESULT_PATH: "GET",
+    SUBMIT_PATH: "POST",
+}
 ORIGIN_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 CAPABILITIES = {
     "mode": "manual_rules", "manual_scoring": True,
@@ -44,8 +51,12 @@ class ManualServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
+            # Reject at the connection limit without reading a method or body.
             try:
-                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                request.sendall(
+                    b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n"
+                    b"Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+                )
             finally:
                 self.shutdown_request(request)
             return
@@ -70,20 +81,29 @@ class ManualHandler(BaseHTTPRequestHandler):
         # Request targets, user input and opaque result IDs do not enter logs.
         return
 
-    def _reply(self, status, body):
+    def _reply(self, status, body, *, allow=None):
         encoded = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        send_body = self.command != "HEAD"
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
+        if send_body:
+            self.send_header("Content-Length", str(len(encoded)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
+        if allow is not None:
+            self.send_header("Allow", allow)
         self.end_headers()
         self.close_connection = True
-        self.wfile.write(encoded)
+        if send_body:
+            self.wfile.write(encoded)
 
     def _error(self, status, code):
         self._reply(status, {"error": code})
+
+    def send_error(self, code, message=None, explain=None):
+        # Protocol errors raised by the HTTP handler also use the JSON envelope.
+        self._error(code, "method_not_implemented" if code == 501 else "invalid_request")
 
     def do_GET(self):
         if self.path == "/api/capabilities":
@@ -114,7 +134,7 @@ class ManualHandler(BaseHTTPRequestHandler):
         return self._reply(200, record)
 
     def do_POST(self):
-        if self.path != "/api/manual/runs":
+        if self.path != SUBMIT_PATH:
             return self._error(404, "route_not_enabled")
         origins = self.headers.get_all("Origin", [])
         origin = self.headers.get("Origin")
@@ -155,8 +175,11 @@ class ManualHandler(BaseHTTPRequestHandler):
             return self._error(503, "persistence_unavailable")
         return self._reply(201, saved)
 
-    def do_OPTIONS(self):
-        return self._error(405, "method_not_allowed")
+    def _method_not_allowed(self):
+        return self._reply(405, {"error": "method_not_allowed"}, allow=ALLOWED_METHODS.get(self.path, ""))
+
+    do_HEAD = _method_not_allowed
+    do_OPTIONS = _method_not_allowed
 
 
 def make_server(address, repository=None, scorer=None, *, public_origin=""):
