@@ -1070,38 +1070,79 @@ def test_dead_letter_sqlite_read_respects_busy_timeout_under_a_concurrent_writer
 
 
 def test_dead_letter_sqlite_lock_held_longer_than_busy_timeout_is_fail_closed(tmp_path: Path) -> None:
-    dead_letters = _load_ssm_functions()["dead_letters"]
+    namespace = _load_ssm_functions()
+    dead_letters = namespace["dead_letters"]
     db_path = tmp_path / "trustforge.sqlite3"
     _write_dead_letter_db(db_path, [
         ("job-1", "fetch", "BTC", "m", "q", "s", 1, "TimeoutError: x", "2026-07-30T00:00:00Z"),
     ])
+    ready = threading.Event()
     released = threading.Event()
+    writer_errors: list[BaseException] = []
+    connections: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    statements: list[str] = []
+    effective_timeouts: list[int] = []
+
+    class ObservedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            statements.append(sql)
+            if sql.lstrip().upper().startswith("SELECT "):
+                effective_timeouts.append(super().execute("PRAGMA busy_timeout").fetchone()[0])
+            return super().execute(sql, parameters)
+
+    def observe_connect(*args, **kwargs):
+        connections.append((args, dict(kwargs)))
+        return sqlite3.connect(*args, **kwargs, factory=ObservedConnection)
+
+    # Observe the actual adapter connection without changing the writer's
+    # sqlite module or substituting a fake lock/query implementation.
+    from types import SimpleNamespace
+    namespace["sqlite3"] = SimpleNamespace(connect=observe_connect)
 
     def hold_exclusive_lock() -> None:
-        writer = sqlite3.connect(str(db_path), timeout=5)
-        writer.execute("PRAGMA locking_mode=EXCLUSIVE")
-        writer.execute("BEGIN IMMEDIATE")
-        writer.execute("UPDATE analysis_dead_letters SET attempts = attempts")
-        writer.execute("UPDATE analysis_dead_letters SET attempts = attempts")
-        released.wait(5)
-        writer.commit()
-        writer.close()
+        writer = None
+        try:
+            writer = sqlite3.connect(str(db_path), timeout=5)
+            writer.execute("PRAGMA locking_mode=EXCLUSIVE")
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE analysis_dead_letters SET attempts = attempts")
+            writer.execute("UPDATE analysis_dead_letters SET attempts = attempts")
+            ready.set()
+            if not released.wait(30):
+                raise TimeoutError("reader did not release the test writer")
+            writer.commit()
+        except BaseException as error:
+            writer_errors.append(error)
+            ready.set()
+        finally:
+            if writer is not None:
+                writer.close()
 
-    thread = threading.Thread(target=hold_exclusive_lock)
+    thread = threading.Thread(target=hold_exclusive_lock, daemon=True)
     thread.start()
-    time.sleep(0.05)
     try:
+        assert ready.wait(5), "writer did not acquire the lock"
+        assert not writer_errors
         started = time.monotonic()
         result = dead_letters(str(db_path), 32)
         elapsed = time.monotonic() - started
-        # busy_timeout is 1000ms: a lock held well beyond that must fail
-        # closed (None), never hang or raise, and must not block much longer
-        # than the configured timeout.
+        # Check the actual SQLite contract under the held lock. Separately
+        # retain an end-to-end regression ceiling tied to the audit policy,
+        # not the former arbitrary three-second host-speed assumption.
         assert result is None
-        assert elapsed < 3.0
+        assert thread.is_alive()
+        assert not released.is_set()
+        assert connections == [(("file:" + str(db_path) + "?mode=ro",), {"uri": True, "timeout": 1})]
+        assert [sql for sql in statements if sql.startswith("PRAGMA busy_timeout=")] == ["PRAGMA busy_timeout=1000"]
+        # Read back the effective setting: whitespace or a later PRAGMA may
+        # otherwise override the first setter without matching its spelling.
+        assert effective_timeouts == [1000]
+        assert elapsed < AuditLimits.defaults().read_budgets["local-io"].timeout_seconds
     finally:
         released.set()
         thread.join(timeout=5)
+    assert not thread.is_alive(), "writer did not finish cleanup"
+    assert not writer_errors
 
 
 def test_table_binding_configured_adopts_a_remote_value_that_matches_its_own_approved_name() -> None:

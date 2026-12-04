@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
-import { Link, NavLink } from 'react-router-dom'
+import { CONTEXTUAL_NAVIGATION, WORKSPACE_NAVIGATION, navigationGroup, navigationGroupLabel, type NavigationGroup } from '../lib/workspaceNavigation'
+import { useEffect, useState, type ReactNode } from 'react'
+import { Link, useMatch } from 'react-router-dom'
 import ThemeToggle from './ThemeToggle'
 import { getHealth } from '../lib/endpoints'
 import { useHermesI18n } from '../hermes/hermesI18n'
@@ -9,6 +10,23 @@ import { useHermesI18n } from '../hermes/hermesI18n'
 const FRONTEND_VERSION = import.meta.env.VITE_FRONTEND_VERSION || 'unversioned'
 const BUNDLE_GIT_SHA = import.meta.env.VITE_BUNDLE_GIT_SHA || import.meta.env.VITE_GIT_SHA || ''
 const BUNDLE_GIT_SHA_SHORT = import.meta.env.VITE_BUNDLE_GIT_SHA_SHORT || BUNDLE_GIT_SHA.slice(0, 7) || 'unversioned-sha'
+
+function UtilityLink({ to, className, children }: { to: string; className: string; children: ReactNode }) {
+  const match = useMatch({ path: to, end: true })
+  return <Link to={to} className={className} data-nav-group={navigationGroup(to)} aria-describedby="header-nav-secondary" aria-current={match ? 'page' : undefined}>{children}</Link>
+}
+
+function WorkspaceLink({ to, label, group }: { to: string; label: string; group: NavigationGroup }) {
+  const active = Boolean(useMatch({ path: to, end: true }))
+  return (
+    <Link to={to} data-nav-group={group} aria-describedby={`header-nav-${group}`} aria-current={active ? 'page' : undefined}
+      className={`relative flex min-h-[24px] items-center whitespace-nowrap px-2 py-1 font-mono text-xs no-underline xl:h-full ${active ? 'text-tf-link' : 'text-tf-muted hover:text-tf-text'}`}
+      style={active ? { textShadow: '0 0 8px rgba(77,216,224,.45)' } : {}}>
+      {label}
+      {active && <span className="absolute inset-x-1 bottom-0 h-[2px] bg-tf-link" aria-hidden="true" />}
+    </Link>
+  )
+}
 
 export default function Header() {
   const [backendVersion, setBackendVersion] = useState<string | null>(null)
@@ -20,9 +38,9 @@ export default function Header() {
     : 'Backend unversioned'
   const isVersionDegraded = isFrontendUnversioned || isBundleShaMissing || !backendVersion || /^dev\b/.test(backendVersion)
   const navItems = [
-    { to: '/', label: 'HERMES' }, { to: '/plan', label: locale === 'zh-TW' ? '規劃' : 'PLAN' }, { to: '/analyze', label: t('analyze') },
-    { to: '/compare', label: t('compare') }, { to: '/history', label: t('history') },
-    { to: '/status', label: t('sources') }, { to: '/costs', label: t('costs') },
+    { to: '/', label: 'HERMES', group: 'core' as const },
+    ...CONTEXTUAL_NAVIGATION.map((item) => ({ to: item.to, label: locale === 'zh-TW' ? item.zh : item.en, group: item.group })),
+    ...WORKSPACE_NAVIGATION.map((item) => ({ ...item, label: t(item.label) })),
   ]
 
   useEffect(() => {
@@ -54,41 +72,16 @@ export default function Header() {
         </span>
       </Link>
 
-      {/* N35: 這支 nav 原本是 header 裡唯一帶 `min-w-0 flex-1` 的子項，於是成為
-          唯一的收縮受害者——logo、版號徽章、EN 鈕、4 條次要連結、主題切換都不縮，
-          擠到 320–768px 時 nav 只剩 30–63px 可視寬（內容需 339px），6 條主導航有 5
-          條看不到，且 `overflow-x-auto` 在此寬度不長 scrollbar（實測 scrollbar=0），
-          使用者根本不知道有導航可滾。改成 xl 以下 `w-full` 自成一列（flex-wrap 下
-          100% 寬無法與人共行），寬螢幕才回到原本的 flex-1 行為。 */}
-      {/* 320px 下 6 條連結共需 339px，只靠 overflow-x-auto 的話最後一條「成本」落在
-          x=355（實測點不到，得先橫滾才知道它存在）。窄寬度改成可換行，讓 6 條全部
-          直接可見；xl（1280）以上才維持單列 nowrap。斷點取 xl 而非 lg：lg=1024 時
-          英文標籤在 1024x420 實測仍被擠到點不到。 */}
-      <nav aria-label={t('mainNav')} className="flex w-full min-w-0 flex-wrap items-center gap-1 xl:w-auto xl:flex-1 xl:flex-nowrap xl:items-stretch xl:overflow-x-auto">
-        {navItems.map((item) => (
-          <NavLink
-            key={item.to}
-            to={item.to}
-            end={item.to === '/'}
-            className={({ isActive }) =>
-              // h-full 只在 xl 以上生效：換行模式下每個 link 都撐 h-full 會讓 nav 盒子
-              // 停在單列高度（實測 52px），第二列整排溢出到盒外被版號徽章蓋住點不到。
-              `relative flex min-h-[24px] items-center whitespace-nowrap rounded px-2 py-1 font-mono text-xs uppercase tracking-wider no-underline transition xl:h-full xl:py-0 ${
-                isActive ? 'font-semibold text-tf-link' : 'text-tf-muted hover:text-tf-text'
-              }`
-            }
-            style={({ isActive }) => (isActive ? { textShadow: '0 0 8px rgba(77,216,224,.45)' } : {})}
-          >
-            {({ isActive }) => (
-              <>
-                {item.label}
-                {/* 錨在 nav 的底部（自身 h-full 撐滿 header 高度），不是靠
-                    padding-bottom 撐出間距——設計稿要求的 5 個核心頁籤才有
-                    這條線，Admin/Settings 不在 navItems 裡故天生沒有。 */}
-                {isActive && <span className="absolute inset-x-1 bottom-0 h-[2px] bg-tf-link" aria-hidden="true" />}
-              </>
-            )}
-          </NavLink>
+      {/* Primary navigation owns a wrapping row at every width; tier labels
+          must not squeeze any core link behind horizontal scrolling. */}
+      <nav aria-label={t('mainNav')} className="flex w-full min-w-0 flex-wrap items-center gap-1">
+        {(['core', 'monitoring'] as const).map((group) => (
+          <div key={group} role="group" aria-labelledby={`header-nav-${group}`} className="flex max-w-full flex-wrap items-center gap-1">
+            <span id={`header-nav-${group}`} className="self-center whitespace-nowrap px-1 font-mono text-xs text-tf-muted">{navigationGroupLabel(group, locale)}</span>
+            {navItems.filter((item) => item.group === group).map((item) => (
+              <WorkspaceLink key={item.to} to={item.to} label={item.label} group={group} />
+            ))}
+          </div>
         ))}
       </nav>
 
@@ -103,9 +96,11 @@ export default function Header() {
       <button type="button" aria-label={t('language')} onClick={() => setLocale(locale === 'zh-TW' ? 'en' : 'zh-TW')} className="self-center rounded border border-tf-border bg-transparent px-2 py-1 font-mono text-xs text-tf-muted hover:text-tf-text">
         {locale === 'zh-TW' ? 'EN' : '繁中'}
       </button>
-      <Link to="/asset-context" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
+      <div role="group" aria-labelledby="header-nav-secondary" className="flex max-w-full flex-wrap items-center gap-3">
+      <span id="header-nav-secondary" className="self-center font-mono text-xs text-tf-muted">{navigationGroupLabel('secondary', locale)}</span>
+      <UtilityLink to="/asset-context" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         {t('hdrAssetContext')}
-      </Link>
+      </UtilityLink>
       {/* ⛔ N68：EcoLink（/eco-link）刻意不掛在主導覽——請不要「順手加回來」。
           原因是結構性的、不是資料還沒補：`src/trustforge/ecolink.py` 的
           `OFFICIAL_ECOLINK_HOSTS` 只放行 arbitrum.foundation / blog.arbitrum.io /
@@ -123,15 +118,16 @@ export default function Header() {
       {/* N68：空出來的位子換成 /settings。那頁本來就存在、雙語齊全、主題切換
           是真的串 lib/theme.ts，但全站沒有任何連結指向它——只能手打網址。
           用一個「有路由沒入口」的可用頁，換掉一個「有入口沒資料」的死路。 */}
-      <Link to="/settings" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
+      <UtilityLink to="/settings" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         {t('settings')}
-      </Link>
-      <Link to="/peer-metrics" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
+      </UtilityLink>
+      <UtilityLink to="/peer-metrics" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         {t('hdrPeerCompare')}
-      </Link>
-      <Link to="/help" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
+      </UtilityLink>
+      <UtilityLink to="/help" className="flex min-h-[24px] items-center self-center font-mono text-xs text-tf-muted no-underline hover:text-tf-text">
         ? {t('help')}
-      </Link>
+      </UtilityLink>
+      </div>
       <span className="self-center">
         <ThemeToggle />
       </span>
