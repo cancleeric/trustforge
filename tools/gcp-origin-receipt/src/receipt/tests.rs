@@ -141,6 +141,46 @@ fn rollback_can_follow_successful_canary_without_cutover() {
 }
 
 #[test]
+fn completed_phases_reject_a_probe_url_without_a_tagged_traffic_target() {
+    for phase in [Phase::Cutover, Phase::Rollback] {
+        let mut value = receipt();
+        if phase == Phase::Cutover {
+            value["rollback"] = Value::Null;
+        }
+        value[phase.name()]["urls"] = json!([URI, TAG_URI]);
+        reject(
+            value,
+            phase,
+            &format!("{}: service URLs retain the canary URI", phase.name()),
+        );
+    }
+}
+
+#[test]
+fn completed_phases_allow_missing_empty_or_untagged_service_urls() {
+    let mut value = receipt();
+    value["cutover"].as_object_mut().unwrap().remove("urls");
+    value["rollback"]["urls"] = json!([]);
+    assert!(verify(value.clone(), Phase::Rollback).is_ok());
+    value["cutover"]["urls"] = json!([URI, "https://example-formal-alias.example.com"]);
+    value["rollback"]["urls"] = json!([URI, "https://example-native-alias.example.com"]);
+    assert!(verify(value, Phase::Rollback).is_ok());
+}
+
+#[test]
+fn completed_phases_reject_malformed_service_urls() {
+    for invalid in [Value::Null, json!(URI), json!([URI, 37])] {
+        let mut value = receipt();
+        value["cutover"]["urls"] = invalid;
+        reject(
+            value,
+            Phase::Rollback,
+            "cutover: service URLs must be an array of strings",
+        );
+    }
+}
+
+#[test]
 fn requested_phase_and_complete_history_are_required() {
     reject(
         receipt(),

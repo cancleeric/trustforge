@@ -361,6 +361,24 @@ impl Service {
         )?;
         self.verify_traffic(&self.traffic, scope, phase, false)?;
         self.verify_traffic(&self.traffic_statuses, scope, phase, true)?;
+        if matches!(phase, Phase::Cutover | Phase::Rollback)
+            && let Some(urls) = self.other.get("urls")
+        {
+            let urls = urls
+                .as_array()
+                .filter(|urls| urls.iter().all(Value::is_string))
+                .ok_or(Failure {
+                    phase,
+                    reason: "service URLs must be an array of strings",
+                })?;
+            need(
+                !urls
+                    .iter()
+                    .any(|url| url.as_str() == Some(&scope.canary_uri)),
+                phase,
+                "service URLs retain the canary URI",
+            )?;
+        }
         Ok(generation)
     }
 

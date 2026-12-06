@@ -28,6 +28,8 @@ cargo run --locked --offline --manifest-path tools/gcp-origin-receipt/Cargo.toml
 | `cutover` | 切到正式 origin 後的 v2 Service GET。移除暫用探針標籤，一般流量 100% 進入已核准的正式 revision。 |
 | `rollback` | 回退後的 v2 Service GET。移除暫用探針標籤，一般流量 100% 回到原生 revision。已成功驗證的 canary 可直接回退，`cutover` 欄位可省略。 |
 
+切換與回退快照若有 `urls` 欄位，必須是字串陣列，而且不得再列出本次核准的探針網址。
+
 用同一 Service UID 的真實 v2 GET 快照，保留服務名稱、template、`traffic`、`trafficStatuses`、generation 與 terminal condition 欄位。每個快照的 generation 必須遞增，且與自身 observed generation 一致。工具也會比對 Service 設定、兩份 revision 設定及 Service template，保留 image digest、runtime 身分、資源限制、掛載及其他設定，只接受 API 容器的 `TRUSTFORGE_PUBLIC_ORIGIN` 依階段更新。實際回退對象依 `trafficStatuses` 驗證，最新 ready revision 仍可顯示為正式 revision。 [Service 欄位](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.services) · [Revision 欄位](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.services.revisions) · [流量與標籤](https://docs.cloud.google.com/run/docs/rollouts-rollbacks-traffic-migration)
 
 一般驗收可在 `baseline`、`canary` 或 `cutover` 結束。若 canary 尚未通過，回退時沿用受控發布入口的 operation 及原生入口查驗。這份工具的回退收據涵蓋已驗證 canary 的回退路徑。
