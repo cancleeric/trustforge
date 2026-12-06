@@ -15,6 +15,8 @@ CDO 使用本範本記錄 [D1 #1487](https://github.com/cancleeric/trustforge/is
 
 Cloud SQL 按實例還原，所選目標的原有資料會被覆寫。只選核准的專用演練實例，先確認目標可以覆寫、與來源不同且不承載任何服務。共用來源上的其他資料庫與使用者也可能隨備份還原，因此演練環境不得供其他服務使用，應用驗證範圍僅限 TrustForge 專用 DB。[Cloud SQL 還原總覽](https://docs.cloud.google.com/sql/docs/postgres/backup-recovery/restore)
 
+核准還原目標及開始覆寫前，CDO 須先確認同一專用目標可經核准的隔離路徑完成應用 API 對帳，且撤除該路徑後可符合第 2 節第 4 步的全部斷線條件。Private Services Access（PSA）一旦設定 `privateNetwork` 即無法移除該欄位，因此已設定該欄位的實例不得選用，對帳期間也不得新增此設定。若無符合條件的核准目標及路徑，將收據標為「待補」，並在覆寫前停下。 [Cloud SQL 私有網路欄位](https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1beta4/instances#IpConfiguration)
+
 ## 1. 按需備份與同一份備份的還原
 
 1. 依核准範圍由 Cloud SQL 原生按需備份流程取得 `backupRunId`。在來源實例讀回該 ID、類型 `ON_DEMAND`、狀態 `SUCCESSFUL`、完成時間及無錯誤。記錄相對於 schema 基線的時間點。 [Cloud SQL 標準備份](https://docs.cloud.google.com/sql/docs/postgres/backup-recovery/manage-standard-backups)
