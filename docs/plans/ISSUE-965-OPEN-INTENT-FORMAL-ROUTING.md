@@ -101,10 +101,13 @@ job/run identity. After a possibly successful dispatch, preserve the same
 receipt and reservation and reconcile ownership without resubmitting. Honor
 #957's retention, key-epoch and terminal-response replay rules, including the
 24-hour minimum terminal replay SLA. Never reinterpret old durable receipts.
-Cross-key content reuse stays within the same contract and visibility scope.
-Its content identity includes the trimmed question and ordered hints, and locale
-reuse or relocalization follows #957. It cannot create cross-scope or
-cross-version access to a job, receipt or result.
+Cross-key reuse of a private job, receipt or result requires the same trusted
+caller, contract version and visibility scope. Content identity includes the
+trimmed question and ordered hints, and locale reuse or relocalization follows
+#957. Different trusted callers, including callers with the same tenant
+visibility scope, require separate admission and separate job, receipt and
+result authority. They may share an immutable public artifact only when
+independently authorized under #957.
 
 ## 4. Durable boundary and execution
 
@@ -158,9 +161,11 @@ Expose progress via the caller-authorized job read path. A job moves from
 `needs_clarification`. Those states are distinct from the immutable submission
 receipt and from preview phases. A deployment with the route installed but no
 authorized executor returns a safe 503 for new admission. Replay of a retained
-receipt remains available after admission is disabled. The current
-[manual GCP service](../manual-gcp.md) does not load this route and returns
-`404 route_not_enabled`; its manual endpoints remain unchanged.
+receipt remains available after admission is disabled. In the
+[manual GCP profile](../manual-gcp.md), the public Web proxy rejects
+`POST /api/analysis-question` with `404 not_found` without forwarding the
+request. The private API rejects a direct request to that route with
+`404 route_not_enabled`. Both reject the request before starting any work.
 
 Planning/preview failure does not force a three-enum fallback. It may offer a
 retry of the unchanged raw request using the original key, or an explicit new
@@ -206,10 +211,13 @@ allowlisted `Retry-After` where applicable.
     "omitted-hints-equal-empty", "cross-version-receipt-isolation",
     "terminal-failure-replays-exactly", "uncertain-dispatch-reconciles-without-resend",
     "unavailable-key-epoch-no-acquisition", "caller-scoped-job-read",
+    "same-tenant-different-callers-no-private-reuse",
     "caller-cannot-supply-authoritative-plan", "provider-plan-cannot-grant-tools",
     "executor-disabled-no-false-acceptance", "disabled-admission-replays-retained",
     "authority-failure-no-local-fallback",
-    "gcp-manual-profile-preserves-formal-route-404", "coverage-distinguishes-partial",
+    "gcp-manual-public-proxy-formal-route-404-not-found-without-upstream",
+    "gcp-manual-private-api-formal-route-404-route-not-enabled",
+    "coverage-distinguishes-partial",
     "legacy-scheduled-unchanged", "legacy-comparison-unchanged",
     "v1-fingerprint-and-receipt-unchanged", "rollback-retains-v2-receipt-readability",
     "report-evidence-log-export-same-run", "public-error-no-sensitive-values"
