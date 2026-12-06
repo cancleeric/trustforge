@@ -1,0 +1,53 @@
+{
+  "scope": {
+    "apiService": "projects/example-project/locations/asia-east1/services/example-api",
+    "apiUri": "https://example-api-123.asia-east1.run.app",
+    "nativeOrigin": "https://example-web-123.asia-east1.run.app",
+    "formalOrigin": "https://trust.example.test",
+    "nativeRevision": "example-api-native-001",
+    "formalRevision": "example-api-formal-002",
+    "canaryTag": "origin-probe",
+    "canaryUri": "https://origin-probe---example-api-synthetic.a.run.app",
+    "image": "asia-east1-docker.pkg.dev/example-project/example-images/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "runtimeAccount": "example-runtime@example-project.iam.gserviceaccount.com"
+  },
+  "baseline": {
+    "name": "projects/example-project/locations/asia-east1/services/example-api",
+    "uid": "example-service-synthetic-id",
+    "generation": "11",
+    "observedGeneration": "11",
+    "terminalCondition": { "type": "Ready", "state": "CONDITION_SUCCEEDED" },
+    "latestReadyRevision": "example-api-native-001",
+    "latestCreatedRevision": "example-api-native-001",
+    "uri": "https://example-api-123.asia-east1.run.app",
+    "template": {
+      "serviceAccount": "example-runtime@example-project.iam.gserviceaccount.com",
+      "containers": [{
+        "image": "asia-east1-docker.pkg.dev/example-project/example-images/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "env": [{
+          "name": "TRUSTFORGE_PUBLIC_ORIGIN",
+          "value": "https://example-web-123.asia-east1.run.app"
+        }]
+      }]
+    },
+    "trafficStatuses": [{
+      "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST",
+      "revision": "example-api-native-001",
+      "percent": 100
+    }]
+  },
+  "nativeRevision": {
+    "name": "projects/example-project/locations/asia-east1/services/example-api/revisions/example-api-native-001",
+    "uid": "example-native-synthetic-id",
+    "service": "example-api",
+    "conditions": [{ "type": "Ready", "state": "CONDITION_SUCCEEDED" }],
+    "serviceAccount": "example-runtime@example-project.iam.gserviceaccount.com",
+    "containers": [{
+      "image": "asia-east1-docker.pkg.dev/example-project/example-images/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "env": [{
+        "name": "TRUSTFORGE_PUBLIC_ORIGIN",
+        "value": "https://example-web-123.asia-east1.run.app"
+      }]
+    }]
+  }
+}
