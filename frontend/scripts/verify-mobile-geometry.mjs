@@ -60,12 +60,14 @@ const routes = [
 
 const failures = []
 
+// The npm test entry builds this branch first; preview exercises that exact
+// production bundle without racing Vite's on-demand development transforms.
 const vite = spawn(
   process.platform === 'win32' ? 'npm.cmd' : 'npm',
-  ['run', 'dev', '--', '--host', HOST, '--port', String(PORT), '--strictPort'],
+  ['run', 'preview', '--', '--host', HOST, '--port', String(PORT), '--strictPort'],
   {
     cwd: new URL('..', import.meta.url),
-    env: { ...process.env, NODE_ENV: 'development' },
+    env: { ...process.env, NODE_ENV: 'production' },
     stdio: ['ignore', 'pipe', 'pipe'],
   },
 )
@@ -86,6 +88,7 @@ try {
       })
 
       for (const route of routes) {
+        console.log(`Geometry initial: ${viewport.width}x${viewport.height} ${route.name}`)
         await page.goto(`${BASE_URL}${route.url}`, { waitUntil: 'domcontentloaded', timeout: 60000 })
         await waitForDashboard(page, route.selectors.root)
         // 換掉 networkidle 之後，root 一掛上就量會量到還沒渲染完的星系
@@ -780,7 +783,10 @@ async function waitForDashboard(page, selector = '.hermes-dashboard') {
   // actual opacity has settled, rather than racing invisible hit-test surfaces.
   await page.waitForFunction(() => {
     const layers = Array.from(document.querySelectorAll('.hermes-boot-layer'))
-    return layers.length > 0 && layers.every(layer => Number(getComputedStyle(layer).opacity) >= 0.99)
+    return layers.length > 0 && layers.every(layer => {
+      const target = layer.classList.contains('hermes-galaxy-background') ? 0.28 : 1
+      return Math.abs(Number(getComputedStyle(layer).opacity) - target) < 0.01
+    })
   }, undefined, { timeout: 60000 })
 }
 
