@@ -34,12 +34,15 @@ contradiction 快取條目。ETH 一般 demo 分析現在誠實反映真實（�
 """
 from __future__ import annotations
 
+from dataclasses import asdict
+
 import pytest
 
 from trustforge.agent.orchestrator import (
     OBJECTIVE_KINDS,
     _SENTIMENT_KINDS,
     _STANCE_PAIR_MIN_TRUST,
+    _canonical_claim_id,
     _dedup_stance_pairs_by_source,
     _detect_stance_pairs,
     build_report,
@@ -624,18 +627,27 @@ def test_build_report_stance_pairs_survive_aggregate_truncation_overflow():
         run_scope_id="test-tier2-overflow",
     )
 
-    sig = report.cross_source_signal
+    sig = asdict(report)["cross_source_signal"]
     assert sig is not None, "矛盾配對雖被 aggregate() 截斷擠出 brief，仍應被完整 scored 偵測到"
     assert "stance_pairs" in sig
     pairs = sig["stance_pairs"]
     claim_ids = {p["claim_id"] for p in pairs}
-    assert claim_ids == {"pair-a", "pair-b"}, f"應偵測到被截斷的矛盾配對，實得 {claim_ids}"
+    assert claim_ids == {
+        _canonical_claim_id(pair_a, "test-tier2-overflow"),
+        _canonical_claim_id(pair_b, "test-tier2-overflow"),
+    }
+    assert not claim_ids & {item.claim_id for item in evidence}
+    assert sig["supporting_claim_ids"] == sorted(claim_ids)
+    assert sig["truncated_claim_ids"] == sorted(claim_ids)
+    assert {
+        item["claim_id"] for group in sig["distinct_sources"].values() for item in group
+    } == claim_ids
 
 
 def test_build_report_without_scored_falls_back_to_brief_supporting_contrarian():
-    """向後相容鎖：既有測試/呼叫端若不傳 `scored`（例如直接呼叫
-    `build_report(..., brief=brief)`），行為逐字不變——退回用
-    `brief.supporting + brief.contrarian` 做跨源偵測（截斷後的結果）。
+    """不傳 `scored` 時沿用 `brief.supporting + brief.contrarian` 做跨源偵測。
+
+    輸出指向同一份報告的 Evidence IDs。
     """
     supporting = [_sc("s1", "onchain", "glassnode", "bullish", 0.80)]
     contrarian = [
@@ -660,7 +672,11 @@ def test_build_report_without_scored_falls_back_to_brief_supporting_contrarian()
     assert sig is not None
     pairs = sig.get("stance_pairs", [])
     claim_ids = {p["claim_id"] for p in pairs}
-    assert claim_ids == {"pair-a", "pair-b"}
+    assert claim_ids == {
+        _canonical_claim_id(claim, "test-tier2-fallback") for claim in contrarian
+    }
+    assert claim_ids <= {item.claim_id for item in evidence}
+    assert "truncated_claim_ids" not in sig
 
 
 def test_eth_multi_source_evidence_facts_count_pinned():
