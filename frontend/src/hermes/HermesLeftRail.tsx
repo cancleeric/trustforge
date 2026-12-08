@@ -1,4 +1,4 @@
-import { WORKSPACE_NAVIGATION, navigationGroupLabel } from '../lib/workspaceNavigation'
+import { CONTEXTUAL_NAVIGATION, WORKSPACE_NAVIGATION, navigationGroupLabel } from '../lib/workspaceNavigation'
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { modeLabel, useHermesI18n } from './hermesI18n'
@@ -10,6 +10,7 @@ import type { HermesWorkspaceModule } from './HermesModuleDeck'
 import { pickCompetitionQuestion, type RandomSource } from '../lib/competitionQuestionPicker'
 import type { CoinSymbol } from '../lib/constants'
 import { GoalsContent } from '../pages/GoalsPage'
+import { useNavigationDisclosure } from '../lib/useNavigationDisclosure'
 
 /** N70（CEO：「把選單功能放到最左邊」「能按的都移到左邊欄」）：
  *  頂欄過去同時承載顯示與操作，一般使用者掃不出哪些能按。導覽與四個開關
@@ -19,8 +20,7 @@ import { GoalsContent } from '../pages/GoalsPage'
  *  ⚠️ 手機注意：`hermes.css` 的 `@media (max-width:560px)` 原本對
  *  `[data-region='left-rail']` 下 `display:none !important`——照舊的話所有搬進來
  *  的控制項在 ≤560px 會整組消失。N70 改成 `display:contents` 讓
- *  `.hermes-rail-controls` 穿透出來、定位成頂欄下方可橫向捲動的固定條
- *  （見 hermes.css N70 節，高度已折進 `--hermes-top`）。
+ *  導覽保留，並在窄螢幕由頂欄下方的按鈕展開（見 hermes.css）。
  *  改這裡之前先確認手機路徑還在。 */
 interface HermesLeftRailProps {
   hermesMessage: string
@@ -70,6 +70,7 @@ export default function HermesLeftRail({
   random = Math.random,
 }: HermesLeftRailProps) {
   const { t, locale } = useHermesI18n()
+  const navigation = useNavigationDisclosure()
   const [goalsOpen, setGoalsOpen] = useState(false)
   const goalsTriggerRef = useRef<HTMLButtonElement>(null)
   const goalsDialogRef = useRef<HTMLElement>(null)
@@ -184,17 +185,34 @@ export default function HermesLeftRail({
       <div className="hermes-rail-menu">
       {/* N70 控制區：原本散在頂欄右半邊的所有可按項目。市場遙測（原本佔這個
           位置）反向搬到頂欄做成點擊展開的膠囊——它是狀態顯示，不是操作。 */}
-      <nav className="hermes-rail-controls" aria-label={t('navigation')}>
+      <div className="hermes-rail-navigation" onKeyDown={navigation.onKeyDown} onBlur={navigation.onBlur}>
+      <button
+        type="button"
+        className="mobile-nav-trigger hermes-rail-nav-trigger"
+        ref={navigation.triggerRef}
+        aria-controls="home-navigation"
+        aria-expanded={navigation.expanded}
+        onClick={navigation.toggle}
+      >
+        <span aria-hidden="true">{navigation.expanded ? '×' : '☰'}</span>
+        {t('navigation')}
+      </button>
+      <nav id="home-navigation" className="hermes-rail-controls" data-expanded={navigation.expanded} aria-label={t('navigation')}>
         {/* N71（CEO：「左邊選單 不像選單 再想想辦法」）：搬進來的東西是對的，
             但這一區沒有任何選單的樣子——沒有分組標題、項目是無框透明文字、
             hover 沒反應、選中只有一層極淡底色，下面五顆開關又是三種不同外觀的
             9px 小膠囊，掃過去像散落的標籤。這裡補上兩個分組標題（功能／設定），
             CSS 端把兩組都排成等節奏的整列列項、選中列加左側指示條。
-            ≤560px 保留橫向控制條與可見分組；抽屜與捲動重設由 #947 處理。 */}
+            窄螢幕的展開選單沿用相同分組。 */}
         <p id="home-nav-core" className="hermes-rail-group">{navigationGroupLabel('core', locale)}</p>
-        <button type="button" className="hermes-nav-item" onClick={onHome} aria-describedby="home-nav-core" aria-pressed={activeModule === null} aria-current={activeModule === null ? 'page' : undefined}>
+        <button type="button" className="hermes-nav-item" onClick={() => { navigation.dismiss(); onHome?.() }} aria-describedby="home-nav-core" aria-pressed={activeModule === null} aria-current={activeModule === null ? 'page' : undefined}>
           {t('homeAria')}
         </button>
+        {CONTEXTUAL_NAVIGATION.map((item) => (
+          <a key={item.to} href={item.to} className="hermes-nav-item hermes-mobile-context-link" aria-describedby="home-nav-core">
+            {locale === 'zh-TW' ? item.zh : item.en}
+          </a>
+        ))}
         {/* N70（CEO：「使用者要按要點的功能統一到最左邊的選單欄中」）：
             這裡原本在新手模式只留「分析」。導覽被藏起來的結果是新手模式沒有
             比較的入口——角度已改由題目推導，而推導器不會產生 comparison。
@@ -206,7 +224,7 @@ export default function HermesLeftRail({
           <button
             type="button"
             className="hermes-nav-item"
-            onClick={() => onModuleSelect?.(item.id)}
+            onClick={() => { navigation.dismiss(); onModuleSelect?.(item.id) }}
             aria-pressed={activeModule === item.id}
             aria-current={activeModule === item.id ? 'page' : undefined}
             data-nav-group={item.group}
@@ -249,6 +267,7 @@ export default function HermesLeftRail({
             ⚠️ 頂欄「只留狀態」的規則對它有例外：語言是慣例位置（右上），
             這是 CEO 直接指定，不要又搬回左軌。 */}
       </nav>
+      </div>
         {/* N46: 這張「我想做什麼？」卡片預設攤開，五張 intent 卡（每張都是
             標題＋說明兩行）在 zh-TW 就吃掉 300px 以上，把 HERMES 對話串和
             輸入框一路推到畫面底部——老闆原話「這設計根本有問題 排盤很有問題」
