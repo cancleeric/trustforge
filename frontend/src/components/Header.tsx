@@ -4,6 +4,7 @@ import { Link, useMatch } from 'react-router-dom'
 import ThemeToggle from './ThemeToggle'
 import { getHealth } from '../lib/endpoints'
 import { useHermesI18n } from '../hermes/hermesI18n'
+import { useNavigationDisclosure } from '../lib/useNavigationDisclosure'
 
 // Frontend identity is build-time metadata from frontend/package.json plus the
 // bundle commit. Backend /api/health is runtime identity and must not overwrite it.
@@ -31,6 +32,7 @@ function WorkspaceLink({ to, label, group }: { to: string; label: string; group:
 export default function Header() {
   const [backendVersion, setBackendVersion] = useState<string | null>(null)
   const { locale, setLocale, t } = useHermesI18n()
+  const navigation = useNavigationDisclosure()
   const isFrontendUnversioned = FRONTEND_VERSION === 'unversioned'
   const isBundleShaMissing = BUNDLE_GIT_SHA_SHORT === 'unversioned-sha'
   const backendLabel = backendVersion && !/^dev\b/.test(backendVersion)
@@ -56,9 +58,11 @@ export default function Header() {
   return (
     <header
       className="app-header flex min-h-[52px] flex-wrap items-stretch gap-x-4 gap-y-2 border-b border-tf-border bg-tf-card px-4 py-2 sm:px-6"
+      onKeyDown={navigation.onKeyDown}
+      onBlur={navigation.onBlur}
     >
       {/* N35: 實測 194x20，寬度夠但高度只有 20px，低於 24px 最小點擊目標。 */}
-      <Link to="/" className="inline-flex min-h-[24px] items-center gap-2 self-center no-underline">
+      <Link to="/" className="app-header-home inline-flex min-h-[24px] items-center gap-2 self-center no-underline">
         <span
           style={{
             width: 16, height: 16, position: 'relative', transform: 'rotate(45deg)',
@@ -72,8 +76,26 @@ export default function Header() {
         </span>
       </Link>
 
-      {/* Primary navigation owns a wrapping row at every width; tier labels
-          must not squeeze any core link behind horizontal scrolling. */}
+      <button
+        type="button"
+        className="mobile-nav-trigger app-header-nav-trigger"
+        ref={navigation.triggerRef}
+        aria-expanded={navigation.expanded}
+        aria-controls="app-header-navigation"
+        onClick={navigation.toggle}
+      >
+        <span aria-hidden="true">{navigation.expanded ? '×' : '☰'}</span>
+        {t('navigation')}
+      </button>
+      <div
+        className="app-header-navigation"
+        id="app-header-navigation"
+        data-expanded={navigation.expanded}
+        onClick={(event) => {
+          if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
+            && event.target instanceof Element && event.target.closest('a[href]')) navigation.dismiss()
+        }}
+      >
       <nav aria-label={t('mainNav')} className="flex w-full min-w-0 flex-wrap items-center gap-1">
         {(['core', 'monitoring'] as const).map((group) => (
           <div key={group} role="group" aria-labelledby={`header-nav-${group}`} className="flex max-w-full flex-wrap items-center gap-1">
@@ -131,6 +153,7 @@ export default function Header() {
       <span className="self-center">
         <ThemeToggle />
       </span>
+      </div>
     </header>
   )
 }

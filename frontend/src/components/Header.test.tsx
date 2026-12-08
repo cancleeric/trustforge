@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 
 describe('Header 版本徽章', () => {
@@ -95,6 +95,27 @@ describe('shared workspace active route', () => {
   })
 })
 
+it('dismisses the mobile navigation on Escape and after selecting a route', async () => {
+  vi.resetModules()
+  const { default: Header } = await import('./Header')
+  const { HermesI18nProvider } = await import('../hermes/hermesI18n')
+  const { container } = render(<MemoryRouter><HermesI18nProvider><Header /></HermesI18nProvider></MemoryRouter>)
+  const trigger = container.querySelector<HTMLButtonElement>('[aria-controls="app-header-navigation"]')!
+  const compare = container.querySelector<HTMLAnchorElement>('a[href="/compare"]')!
+
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  fireEvent.click(trigger)
+  expect(trigger).toHaveAttribute('aria-expanded', 'true')
+  compare.focus()
+  fireEvent.keyDown(compare, { key: 'Escape' })
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  expect(trigger).toHaveFocus()
+
+  fireEvent.click(trigger)
+  fireEvent.click(compare)
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  expect(compare).toHaveAttribute('aria-current', 'page')
+})
 
 it.each(['/settings', '/settings/', '/Settings/', '/%73ettings', '/settings/unknown'])('#938 utility route matching for %s', async (path) => {
   vi.resetModules()

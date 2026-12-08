@@ -1,9 +1,7 @@
-"""#960 PR2a — canonical claim identity normative tests.
+"""#960 canonical claim identity tests.
 
 契約：docs/plans/ISSUE-959-CANONICAL-CLAIM-IDENTITY-CONTRACT-2026-07-31.md
-PR2a 範圍：mint helper + run_scope_id 注入 + Evidence/BasisItem 蓋章 + 核心
-no-dangling（BasisItem/Evidence）。insight / cross_source_signal / narrative 的
-remap 與其 dangling 檢查屬 PR2b，本檔不涵蓋。
+涵蓋 mint、Evidence/BasisItem 與公開洞察的同 run 參照。
 """
 from __future__ import annotations
 
@@ -20,7 +18,9 @@ from trustforge.bedrock import BedrockClient
 from trustforge.execlog import ExecutionLog
 from trustforge.ingestion.base import Document
 from trustforge.schema import QuestionType
+from trustforge.trust import insights
 from trustforge.trust.scoring import Claim, ScoredClaim, TrustedBrief
+from trustforge.web import _public_report_dict
 
 _CLAIM_ID_RE = re.compile(r"^clm1:[^:]+:[0-9a-f]{16}(\.d[0-9]+)?$")
 _SCOPE = "test-claim-identity"
@@ -220,6 +220,54 @@ def test_truncated_claims_registered_not_exposed():
     for bi in report.key_basis:
         for cid in bi.claim_ids:
             assert cid in ev_ids
+
+
+def test_report_insight_references_use_canonical_aliases_and_mark_truncation():
+    admitted = _sc("primary#0", "BTC demand rose", trust=0.9)
+    duplicate = _sc("duplicate#0", "BTC demand rose", trust=0.6)
+    truncated = _sc("truncated#0", "BTC demand fell", direction="bearish", trust=0.6)
+    admitted.claim.doc.meta["content_reference"] = "same evidence"
+    duplicate.claim.doc.meta["content_reference"] = "same evidence"
+
+    report, evidence = _build([admitted, duplicate], scored=[duplicate, truncated, admitted])
+
+    assert len(evidence) == 1
+    admitted_id = evidence[0].claim_id
+    assert admitted_id == _canonical_claim_id(admitted, _SCOPE)
+    truncated_id = _canonical_claim_id(truncated, _SCOPE)
+    public_report = _public_report_dict(report)
+    assert public_report is not None
+    insight = next(item for item in public_report["insights"]
+                   if item["insight_type"] == "source_self_contradiction")
+    assert insight["claim_ids"] == [admitted_id, truncated_id]
+    assert [item["claim_id"] for item in insight["contributions"]] == [admitted_id, truncated_id]
+    assert insight["meta"]["truncated_claim_ids"] == [truncated_id]
+
+
+def test_report_insight_preserves_contributions_without_a_claim(monkeypatch):
+    claim = _sc("budget-test#0", "BTC demand rose")
+    contribution = insights.InsightContribution("All sources", "aggregated", None, "Summary", "neutral")
+    insight = insights.Insight(
+        "summary", "Summary", "Summary", "neutral", 0, "covered", "", [contribution], [],
+        meta={"confirmed": True},
+    )
+    monkeypatch.setattr(insights, "detect_insights", lambda *args: [insight])
+
+    report, _ = _build([claim])
+
+    assert report.insights[0].contributions[0].claim_id is None
+    assert report.insights[0].meta == {"confirmed": True}
+
+
+def test_report_rejects_unknown_insight_claim_references(monkeypatch):
+    claim = _sc("known#0", "BTC demand rose")
+    insight = insights.Insight(
+        "summary", "Summary", "Summary", "neutral", 0, "covered", "", [], ["unknown#0"],
+    )
+    monkeypatch.setattr(insights, "detect_insights", lambda *args: [insight])
+
+    with pytest.raises(ValueError, match="unregistered source claim reference"):
+        _build([claim])
 
 
 # ---------------------------------------------------------------------------

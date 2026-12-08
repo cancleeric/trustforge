@@ -962,11 +962,18 @@ def test_e2e_high_trust_other_coin_sentiment_source_does_not_flip_cross_source_s
         f"coin 過濾後應恢復 BTC-only consensus，實得 {report.cross_source_signal}"
     )
     assert "ETH" not in report.cross_source_signal["summary"]
-    assert eth_claim_id not in report.cross_source_signal["supporting_claim_ids"], (
+    # fix/960（canonical-insight-refs）後 cross_source_signal.supporting_claim_ids
+    # 改為 canonical claim id（與 evidence.claim_id 同源），不再使用 scored claim id。
+    supporting = report.cross_source_signal["supporting_claim_ids"]
+    assert eth_claim_id not in supporting, (
         "supporting_claim_ids 不應指向未列入 BTC evidence 的他幣主張"
     )
-    assert mkt_claim_id in report.cross_source_signal["supporting_claim_ids"], (
-        "全市場通用新聞（未提及任何幣別）不應被誤排出跨源訊號"
+    assert not any(e.source == "coindesk-eth" for e in _evidence), (
+        "ETH 來源不應出現在 BTC evidence"
+    )
+    mkt_evidence_id = next(e.claim_id for e in _evidence if e.source == "coindesk-mkt")
+    assert mkt_evidence_id in supporting, (
+        "全市場通用新聞（未提及任何幣別）不應被誤排出跨源訊號（canonical id 空間）"
     )
     for inf in report.inferences:
         assert "ETH" not in inf, f"inferences 不應含他幣內容：{inf}"
