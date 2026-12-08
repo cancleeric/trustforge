@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process'
+import assert from 'node:assert/strict'
 import { chromium } from 'playwright'
 
 const PORT = Number(process.env.TRUSTFORGE_MOBILE_GEOMETRY_PORT ?? 4187)
 const HOST = '127.0.0.1'
 const BASE_URL = `http://${HOST}:${PORT}`
+const SHELL_ONLY = process.env.TRUSTFORGE_MOBILE_SHELL_ONLY === '1'
 const VIEWPORTS = [
   { name: 'iphone-se', width: 375, height: 667 },
   { name: 'iphone-12-mini', width: 390, height: 844 },
@@ -73,6 +75,21 @@ try {
   await waitForServer(vite, BASE_URL)
   const browser = await chromium.launch()
   try {
+    await runMobileShellChecks(browser)
+    if (!SHELL_ONLY) await runDashboardGeometry(browser)
+  } finally {
+    await browser.close()
+  }
+} finally {
+  vite.kill('SIGTERM')
+}
+
+if (failures.length) {
+  console.error(failures.map((failure) => `- ${failure}`).join('\n'))
+  process.exit(1)
+}
+
+async function runDashboardGeometry(browser) {
     for (const viewport of VIEWPORTS) {
       const page = await browser.newPage({ viewport })
       await page.route('**/api/**', (route) => {
@@ -111,26 +128,141 @@ try {
         }
       }
     }
-
     await runThemeContrastChecks(browser)
-  } finally {
-    await browser.close()
+    if (!failures.length) {
+      console.log(`Mobile geometry OK: ${VIEWPORTS.map((viewport) => `${viewport.width}x${viewport.height}`).join(', ')}`)
+      console.log(`Hit-test matrix OK: ${HIT_TEST_VIEWPORTS.map((v) => `${v.width}x${v.height}`).join(', ')}`)
+    }
+}
+
+async function runMobileShellChecks(browser) {
+  const viewports = [
+    { width: 320, height: 568 }, { width: 390, height: 844 },
+    { width: 768, height: 1024 }, { width: 1440, height: 900 },
+  ]
+  for (const viewport of viewports) {
+    for (const locale of ['zh-TW', 'en']) {
+      const label = `${viewport.width}x${viewport.height} ${locale}`
+      const context = await browser.newContext({ viewport })
+      await context.addCookies([{ name: 'trustforge_hermes_locale', value: locale, url: BASE_URL }])
+      await context.route('**/*', (route) => {
+        const url = new URL(route.request().url())
+        if (url.origin !== BASE_URL) return route.abort()
+        if (!url.pathname.startsWith('/api/')) return route.continue()
+        return route.fulfill({ status: 503, contentType: 'application/json', body: '{}' })
+      })
+      const page = await context.newPage()
+      page.setDefaultTimeout(5000)
+      try {
+        await checkWorkspaceShell(page, label, viewport.width)
+        await checkDashboardNavigation(page, label, viewport.width)
+        console.log(`Workspace navigation OK: ${label}`)
+      } catch (error) {
+        failures.push(`${label}: ${error.message}`)
+      } finally {
+        await context.close()
+      }
+    }
   }
-} finally {
-  vite.kill('SIGTERM')
 }
 
-if (failures.length) {
-  console.error(failures.map((failure) => `- ${failure}`).join('\n'))
-  process.exit(1)
+async function checkWorkspaceShell(page, label, width) {
+  await page.goto(`${BASE_URL}/analyze?coin=ETH`, { waitUntil: 'domcontentloaded' })
+  const viewport = page.locator('.bridge-route-viewport')
+  await viewport.waitFor()
+  const trigger = page.locator('.app-header-nav-trigger')
+  const nav = page.locator('#app-header-navigation')
+  const analysis = nav.locator('a[aria-current="page"]')
+  assert.equal(await analysis.getAttribute('href'), '/analyze')
+  await assertPageWidth(page, label)
+
+  if (width > 900) {
+    assert.equal(await trigger.isVisible(), false, 'desktop navigation toggle must stay hidden')
+    assert.equal(await analysis.isVisible(), true, 'desktop core navigation must stay visible')
+    assert.equal(await page.locator('.bridge-engine-deck').isVisible(), true, 'desktop engine deck must remain visible')
+    return
+  }
+
+  const shellGeometry = await viewport.evaluate((el) => ({
+    overflowY: getComputedStyle(el).overflowY,
+    pageScrolls: document.scrollingElement.scrollHeight > document.scrollingElement.clientHeight,
+  }))
+  assert.equal(shellGeometry.overflowY, 'visible', 'workspace scrolling must be on the page')
+  assert.equal(shellGeometry.pageScrolls, true, 'the full analysis form must be reachable by page scrolling')
+  for (const chrome of ['.bridge-side-rail-left', '.bridge-side-rail-right', '.bridge-holo-display', '.bridge-engine-deck']) {
+    assert.equal(await page.locator(chrome).isVisible(), false, `${chrome} must not occupy mobile space`)
+  }
+
+  await assertTouchTarget(trigger, 'workspace navigation trigger')
+  assert.equal(await analysis.isVisible(), false, 'collapsed navigation must not expose links')
+  await trigger.focus()
+  await page.keyboard.press('Enter')
+  for (const route of ['/', '/plan', '/analyze', '/compare', '/history', '/status', '/costs']) {
+    await assertTouchTarget(nav.locator(`a[href="${route}"]`), `workspace route ${route}`)
+  }
+  await assertPageWidth(page, label)
+  await page.keyboard.press('Tab')
+  assert.equal(await page.locator(':focus').getAttribute('href'), '/')
+  await page.keyboard.press('Escape')
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+  assert.equal(await trigger.evaluate((el) => document.activeElement === el), true)
+
+  await page.keyboard.press('Enter')
+  await nav.locator('a[href="/history"]').click()
+  await page.waitForURL('**/history')
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+  assert.equal(await nav.locator('a[aria-current="page"]').getAttribute('href'), '/history')
+  await assertPageWidth(page, label)
 }
 
-console.log(
-  `Mobile geometry OK: ${VIEWPORTS.map((viewport) => `${viewport.width}x${viewport.height}`).join(', ')}`,
-)
-console.log(
-  `Hit-test matrix OK: ${HIT_TEST_VIEWPORTS.map((v) => `${v.width}x${v.height}`).join(', ')}`,
-)
+async function checkDashboardNavigation(page, label, width) {
+  await page.goto(`${BASE_URL}/?qa=1&reducedMotion=1`, { waitUntil: 'domcontentloaded' })
+  const dashboard = page.locator('.hermes-dashboard')
+  await dashboard.waitFor()
+  const trigger = dashboard.locator('.hermes-rail-nav-trigger')
+  const nav = dashboard.locator('#home-navigation')
+  if (width <= 560) {
+    assert.equal(await nav.isVisible(), false, 'phone dashboard navigation must start collapsed')
+    await assertTouchTarget(trigger, 'dashboard navigation trigger')
+    await trigger.focus()
+    await page.keyboard.press('Enter')
+    await nav.waitFor()
+    assert.equal(await nav.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true, 'the dashboard menu must fit horizontally')
+    await assertTouchTarget(nav.locator('a[href="/plan"]'), 'dashboard planning route')
+    await page.keyboard.press('Tab')
+    assert.equal(await page.locator(':focus').getAttribute('aria-current'), 'page')
+    await page.keyboard.press('Escape')
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+    assert.equal(await trigger.evaluate((el) => document.activeElement === el), true)
+    await page.keyboard.press('Enter')
+  } else {
+    assert.equal(await trigger.isVisible(), false, 'the visible rail does not need a toggle')
+  }
+
+  const modules = nav.locator('button.hermes-nav-item')
+  assert.equal(await modules.count(), 6)
+  if (width <= 900) {
+    for (const button of await modules.all()) await assertTouchTarget(button, 'dashboard core or monitoring module')
+  }
+  await assertPageWidth(page, label)
+  await modules.nth(1).click()
+  await page.waitForURL('**/?workspace=analyze*')
+  assert.equal(await modules.nth(1).getAttribute('aria-current'), 'page')
+  if (width <= 560) assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+}
+
+async function assertPageWidth(page, label) {
+  const dimensions = await page.evaluate(() => ({
+    width: document.documentElement.clientWidth,
+    scrollWidth: document.documentElement.scrollWidth,
+  }))
+  assert.ok(dimensions.scrollWidth <= dimensions.width + 1, `${label}: page width ${dimensions.width}, scroll width ${dimensions.scrollWidth}`)
+}
+
+async function assertTouchTarget(locator, label) {
+  const box = await locator.boundingBox()
+  assert.ok(box && box.width >= 44 && box.height >= 44, `${label}: target must be at least 44×44px (${box?.width}×${box?.height})`)
+}
 
 async function runHitTestMatrix(browser, viewport, locale = 'en') {
   const label = `${viewport.width}x${viewport.height} ${locale}`
