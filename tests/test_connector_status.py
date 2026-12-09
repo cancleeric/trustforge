@@ -69,7 +69,8 @@ def test_operator_disabled_connector_surfaces_blocked_with_non_secret_reason(
     clean_env["COINGECKO_API_KEY"] = "cg-secret-value"
     rows = _by_name(
         connector_credential_statuses(
-            clean_env, enabled_fn=lambda name: name != "coingecko"
+            clean_env,
+            enabled_fn=lambda name: not name.startswith("coingecko-"),
         )
     )
     row = rows["coingecko"]
@@ -77,6 +78,69 @@ def test_operator_disabled_connector_surfaces_blocked_with_non_secret_reason(
     assert row["state_reason"] == "connector disabled by operator configuration"
     # Blocked wins over credential state and never echoes the key.
     assert "cg-secret-value" not in json.dumps(row)
+
+
+def test_connector_blocked_only_when_every_real_source_disabled(clean_env) -> None:
+    # CoinGecko gates three real sources (coingecko-price/-sentiment/-dev);
+    # disabling one leaves the connector live, so it must NOT report blocked.
+    clean_env["COINGECKO_API_KEY"] = "cg-secret-value"
+    rows = _by_name(
+        connector_credential_statuses(
+            clean_env,
+            enabled_fn=lambda name: name != "coingecko-price",
+        )
+    )
+    assert rows["coingecko"]["source_state"] == "ready"
+
+
+def test_coingecko_group_blocked_via_real_operator_mechanism(clean_env) -> None:
+    from trustforge.ingestion.base import (
+        reset_source_enabled_overrides,
+        set_source_enabled_override,
+    )
+
+    reset_source_enabled_overrides()
+    try:
+        for source in ("coingecko-price", "coingecko-sentiment", "coingecko-dev"):
+            set_source_enabled_override(source, False)
+        rows = _by_name(connector_credential_statuses(clean_env))
+        assert rows["coingecko"]["source_state"] == "blocked"
+    finally:
+        reset_source_enabled_overrides()
+
+
+def test_whitespace_only_credential_is_not_configured(clean_env) -> None:
+    # .strip() semantics match arkham/coingecko/hoyabit readers; pinned here
+    # so a future reader that skips strip (e.g. CRYPTOPANIC_TOKEN in news.py)
+    # cannot silently diverge the status from reality unnoticed.
+    clean_env["ARKHAM_API_KEY"] = "   "
+    rows = _by_name(
+        connector_credential_statuses(clean_env, enabled_fn=lambda name: True)
+    )
+    assert rows["arkham-intel"]["source_state"] == "credential-gated"
+
+
+def test_blocked_wins_over_archive_required(clean_env) -> None:
+    rows = _by_name(
+        connector_credential_statuses(
+            clean_env,
+            enabled_fn=lambda name: name != "arkham-intel",
+            archive_overrides={"arkham-intel": "archive only"},
+        )
+    )
+    assert rows["arkham-intel"]["source_state"] == "blocked"
+
+
+def test_unconfigured_endpoint_reports_endpoint_reason_not_operator(
+    clean_env,
+) -> None:
+    # hoyabit-ticker is disabled by default when its endpoint env is unset —
+    # that is not an operator action and the reason must say so.
+    rows = _by_name(
+        connector_credential_statuses(clean_env, enabled_fn=lambda name: False)
+    )
+    assert rows["hoyabit-ticker"]["source_state"] == "blocked"
+    assert "TRUSTFORGE_HOYABIT_TICKER_URL" in rows["hoyabit-ticker"]["state_reason"]
 
 
 def test_disabled_wins_over_missing_credential(clean_env) -> None:

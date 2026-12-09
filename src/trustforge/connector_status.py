@@ -47,6 +47,18 @@ class ConnectorCredential:
     # Additional env pointers that also count as "configured" (e.g. a key-file
     # path env or secret-store parameter env). Only their *presence* is read.
     auxiliary_env: tuple[str, ...] = ()
+    # Real ingestion source names this credential gates. The connector is
+    # ``blocked`` only when *every* one of them is disabled through the
+    # operator mechanism (`ingestion.base.get_source_enabled`). Defaults to
+    # the connector name itself.
+    source_names: tuple[str, ...] = ()
+    # When set, a blank value here means the connector is disabled because its
+    # endpoint is unconfigured (not by operator action) — the blocked reason
+    # names this env var instead.
+    endpoint_env: str | None = None
+
+    def effective_source_names(self) -> tuple[str, ...]:
+        return self.source_names or (self.name,)
 
 
 CREDENTIALED_CONNECTORS: tuple[ConnectorCredential, ...] = (
@@ -68,6 +80,7 @@ CREDENTIALED_CONNECTORS: tuple[ConnectorCredential, ...] = (
         name="coingecko",
         provider="CoinGecko",
         credential_env="COINGECKO_API_KEY",
+        source_names=("coingecko-price", "coingecko-sentiment", "coingecko-dev"),
     ),
     ConnectorCredential(
         name="cryptopanic",
@@ -78,6 +91,7 @@ CREDENTIALED_CONNECTORS: tuple[ConnectorCredential, ...] = (
         name="hoyabit-ticker",
         provider="HOYA BIT",
         credential_env="TRUSTFORGE_HOYABIT_API_TOKEN",
+        endpoint_env="TRUSTFORGE_HOYABIT_TICKER_URL",
     ),
 )
 
@@ -121,9 +135,14 @@ def connector_credential_statuses(
             "credential_env": spec.credential_env,
             "credential_present": present,
         }
-        if not is_enabled(spec.name):
+        if not any(is_enabled(source) for source in spec.effective_source_names()):
             row["source_state"] = "blocked"
-            row["state_reason"] = "connector disabled by operator configuration"
+            if spec.endpoint_env and not environ.get(spec.endpoint_env, "").strip():
+                row["state_reason"] = (
+                    f"connector endpoint not configured: set {spec.endpoint_env}"
+                )
+            else:
+                row["state_reason"] = "connector disabled by operator configuration"
         elif spec.name in archive:
             row["source_state"] = "archive-required"
             row["state_reason"] = archive[spec.name]
