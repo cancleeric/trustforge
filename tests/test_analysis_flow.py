@@ -701,6 +701,9 @@ def test_wal_negotiation_failure_is_bounded_and_closes_connection(
             if statement == "PRAGMA journal_mode=WAL":
                 raise sqlite3.OperationalError("database is locked")
 
+        def create_function(self, *_args, **_kwargs):
+            pass
+
         def close(self):
             calls.append("close")
 

@@ -7,7 +7,8 @@
     "agent": {"depends_on": ["core", "platform", "connectors"]},
     "web": {"depends_on": ["core", "platform", "connectors", "agent"]},
     "frontend": {"depends_on": ["web"]},
-    "native": {"depends_on": []}
+    "native": {"depends_on": []},
+    "agent-platform-kit": {"depends_on": []}
   },
   "inventory_globs": [
     "src/**/*.py",
@@ -29,7 +30,7 @@
     ".dockerignore",
     ".gitignore",
     ".nvmrc",
-    "Dockerfile",
+    "Dockerfile*",
     "apprunner.yaml",
     "frontend/package.json",
     "frontend/package-lock.json",
@@ -78,6 +79,8 @@
     "outputs/**"
   ],
   "rules": [
+    {"owner": "agent-platform-kit", "priority": 100, "glob": "src/agent_platform_kit/*.py"},
+    {"owner": "agent-platform-kit", "priority": 100, "glob": "src/agent_platform_kit/**/*.py"},
     {"owner": "core", "priority": 100, "glob": "src/trustforge_core/*.py"},
     {"owner": "core", "priority": 100, "glob": "src/trustforge_core/**/*.py"},
     {"owner": "core", "priority": 100, "glob": "src/trustforge/trust/*.py"},
