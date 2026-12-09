@@ -4426,8 +4426,20 @@ def _render_error_card(title: str, detail: str, *, retry_href: str | None = None
 # ---------------------------------------------------------------------------
 
 
+def _json_default(o):
+    """json.dumps default handler：postgres NUMERIC→Decimal、date/datetime 等
+    非原生型別轉為可序列化形式（sqlite 回 float，postgres 回 Decimal，port 後需此）。"""
+    import datetime as _dt
+    from decimal import Decimal as _Decimal
+    if isinstance(o, _Decimal):
+        return float(o)
+    if isinstance(o, (_dt.datetime, _dt.date)):
+        return o.isoformat()
+    raise TypeError(f"Object of type {o.__class__.__name__} is not JSON serializable")
+
+
 def _json_envelope_ok(data) -> str:
-    return json.dumps({"ok": True, "data": data}, ensure_ascii=False)
+    return json.dumps({"ok": True, "data": data}, ensure_ascii=False, default=_json_default)
 
 
 def _json_envelope_err(code: str, message: str) -> str:
