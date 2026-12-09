@@ -1,3 +1,7 @@
+# ⚠️ DEPRECATED — manual 子集（demo）專用，非正式產品 API。
+# 正式產品（Hermes Dashboard）API 的 Dockerfile 是 repo 根目錄 `Dockerfile`
+# （CMD trustforge.web）。2026-12-09 v0.29.0 部署曾誤用本檔導致容器啟動失敗
+# （manual_web 要求 TRUSTFORGE_PUBLIC_ORIGIN）。見 docs/DEPRECATED-manual-subset.md。
 # ⛔ DEPRECATED DEMO — 這是 manual 人工評分子集的後端 image，非 TrustForge 產品。
 # 生產用根目錄 Dockerfile（trustforge.web）。見 docs/DEPRECATED-manual-subset.md。
 # Isolated manual runtime: never install AWS/provider/legacy application dependencies.
