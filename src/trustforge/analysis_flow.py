@@ -1027,7 +1027,7 @@ class AnalysisFlow:
         self._conn().execute("""
             INSERT INTO analysis_questions VALUES(?,?,?,?,?,?,?)
             ON CONFLICT(coin,mode,question) DO UPDATE SET
-                active=MAX(analysis_questions.active, excluded.active),
+                active=GREATEST(analysis_questions.active, excluded.active),
                 updated_at=excluded.updated_at
         """, (question_id, coin, mode, question, active, now, now))
         message_id = "message-" + hashlib.sha256(
