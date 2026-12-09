@@ -1,5 +1,8 @@
 # AIMS 內稽計畫草案
 
+> **Status: superseded (2026-12-09, #1245).** Controlled copy: `docs/aims/09-audit/audit-programme-and-report.md (AIMS-AUDIT-PLAN-001)`. This file is retained for history only; do not update or cite it as current.
+
+
 | 欄位 | 值 |
 |---|---|
 | 文件 ID | AIMS-AUDIT-001 |

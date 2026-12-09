@@ -33,7 +33,7 @@
 - [供應商與來源卡](07-suppliers/supplier-and-source-cards.md)：資料源、模型、工具、credential boundary 與 review 狀態草案。
 - [量測與監控](08-measurement/kpi-and-monitoring-register.md)：KPI、公式、來源、baseline、target 與缺值規則草案。
 - [內部稽核](09-audit/audit-programme-and-report.md)：audit programme、finding 欄位與獨立性要求草案。
-- [CAPA 與管理審查](10-capa/capa-register-and-management-review.md)：CAPA register、management review pack 與不宣稱有效性的結論邊界草案。
+- [CAPA 與管理審查](10-capa/capa-and-management-review.md)：CAPA register、closure rules、management review pack 與最小結論詞彙（受控版本；舊 `capa-register-and-management-review.md` 已 superseded）。
 
 ## 共通狀態語意
 
@@ -51,9 +51,7 @@
 - [AIMS objectives](05-objectives/objectives.md)：公式、來源、baseline、target、owner、頻率與缺值規則草案。
 - [生命週期控制矩陣](06-lifecycle/lifecycle-control-matrix.md)：設計、資料取得、開發、驗證、發布、運行、監測、事件、變更與退役控制。
 - [供應商與來源卡](07-suppliers/supplier-and-source-cards.md)：模型、雲端、市場資料、新聞、on-chain 與 regulatory source cards。
-- [量測與監測](08-measurement/kpi-and-monitoring.md)：KPI、monitoring event 與缺值處理。
-- [內稽計畫](09-audit/audit-programme.md)：audit programme、auditor independence 與 finding schema。
-- [CAPA 與管理審查](10-capa/capa-and-management-review.md)：CAPA register、closure rules 與 management review pack。
+- 量測／內稽／CAPA 另有三份 2026-12-09 superseded 舊稿（`kpi-and-monitoring.md`、`audit-programme.md`、`capa-register-and-management-review.md`），僅供歷史查閱，受控版本以本索引上方條目為準。
 - [SoA 與 readiness](soa/statement-of-applicability.md)：SoA、traceability 與 independent gap review skeleton。
 
 本版新增的 RISK、LIFE、MEASURE/CAPA、SoA 與 EN 18286 overlay 文件皆為草案。

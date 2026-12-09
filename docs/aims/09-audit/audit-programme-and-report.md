@@ -21,6 +21,7 @@ This is a readiness template, not an internal audit record. It becomes an audit 
 | AUD-LIFE-001 | Lifecycle and supplier/source controls | issue #1243 acceptance criteria and approved lifecycle matrix | sampled source/model cards and behavior-change records | trace source card to runtime/report evidence | pending | independent auditor pending | auditor assignment pending | lifecycle effectiveness findings | planned |
 | AUD-MEAS-001 | KPI, monitoring, CAPA and management review | issue #1245 acceptance criteria and approved KPI/CAPA rules | all P0/P1 CAPA plus KPI samples | register inspection and replay | pending | independent auditor pending | auditor assignment pending | KPI/CAPA finding report | planned |
 | AUD-LEGAL-001 | External legal/compliance claims | issue #1264 claim guardrails and counsel-approved text | sampled external statements and repository docs | compare exact text to approval evidence | pending licensed source/counsel | Compliance Counsel or independent legal reviewer | reviewer independence documented | external-claim disposition | blocked |
+| AUD-RE-001 | AIMS support controls (`docs/aims/05-support/`, 4 files) — readiness exercise, not an independent audit | issue #1242 acceptance criteria; 02-policy document-control vocabulary | all four support files, full content | adversarial document review: placeholder detection, self-reference detection, cross-document vocabulary diff | executed 2026-12-09 | adversarial review agent (did not author the controls) | independence holds at the authoring level: the reviewing agent authored none of the sampled documents; this is still a readiness exercise, not an accredited independent audit | findings AUD-FIND-2026-001..003, all dispositioned in PR #1539/#1540 | executed (readiness exercise) |
 
 ## Finding Template
 
@@ -39,6 +40,14 @@ This is a readiness template, not an internal audit record. It becomes an audit 
 | CAPA link | Required for systemic or recurrence-prone findings. |
 | Status | open, contained, corrected, effectiveness-review, closed. |
 
+## Executed Readiness-Exercise Findings
+
+| Finding ID | Source | Evidence | Severity | Owner | Due date | Status | CAPA link |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| AUD-FIND-2026-001 | AUD-RE-001 | competency register review dates were placeholders (`pending approval`) | P2 | AIMS manager (role) | 2026-12-09 | closed — real scheduled dates recorded in PR #1539 | AIMS-CAPA-0001 |
+| AUD-FIND-2026-002 | AUD-RE-001 | lifecycle trace evidence was self-referential (branch name only, promissory PR URL) | P2 | AIMS manager (role) | 2026-12-09 | closed — real PR URL and two-PR approval path recorded (PR #1539/#1540) | AIMS-CAPA-0001 |
+| AUD-FIND-2026-003 | AUD-RE-001 | approved leg of the document lifecycle had never occurred for any AIMS document | P2 | accountable executive | 2026-12-09 | closed — `document-and-communication-control.md` v1.0 approved-effective via PR #1540 (executive merge as approval act) | AIMS-CAPA-0001 |
+
 ## Current Report Status
 
-No internal audit has been performed by this document. The first audit report remains pending independent auditor assignment, scope approval, sampling plan, evidence collection and management-review disposition.
+AUD-RE-001 is an executed readiness exercise (2026-12-09) with dispositioned findings, recorded above. A formal internal audit remains pending independent auditor assignment, scope approval, sampling plan, evidence collection and management-review disposition; per the programme rules, this exercise must not be represented as that audit.
