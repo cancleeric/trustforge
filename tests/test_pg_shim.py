@@ -111,6 +111,60 @@ def test_connection_pragma_returns_noop_cursor():
 
 
 def test_connection_commit_delegates():
+    # commit() 只在明確 BEGIN 後才下 COMMIT（autocommit 模式，逐句已自動提交）
     raw = _FakeRawConn(rows=[], description=None)
-    PgConnection(raw).commit()
-    assert raw.committed is True
+    conn = PgConnection(raw)
+    conn.commit()  # 無 BEGIN → no-op
+    assert raw.committed is False
+
+
+# ---- transaction handling ----
+
+def test_begin_immediate_translates_to_begin():
+    assert translate_sql("BEGIN IMMEDIATE") == "BEGIN"
+    assert translate_sql("BEGIN") == "BEGIN"
+
+
+def test_connection_begin_commit_flow():
+    class _Raw:
+        def __init__(self): self.sqls = []
+        def cursor(self):
+            raw = self
+            class C:
+                description = None; rowcount = 0
+                def execute(self, s, p=None): raw.sqls.append(s)
+                def fetchone(self): return None
+                def fetchall(self): return []
+                def close(self): pass
+            return C()
+        def close(self): pass
+    raw = _Raw()
+    conn = PgConnection(raw)
+    conn.execute("BEGIN IMMEDIATE")
+    assert conn._in_txn is True
+    conn.execute("INSERT INTO t VALUES(?)", (1,))
+    conn.commit()
+    assert conn._in_txn is False
+    assert raw.sqls == ["BEGIN", "INSERT INTO t VALUES(%s)", "COMMIT"]
+
+
+def test_connection_rollback_only_when_in_txn():
+    class _Raw:
+        def __init__(self): self.sqls = []
+        def cursor(self):
+            raw = self
+            class C:
+                description = None; rowcount = 0
+                def execute(self, s, p=None): raw.sqls.append(s)
+                def fetchone(self): return None
+                def fetchall(self): return []
+                def close(self): pass
+            return C()
+        def close(self): pass
+    raw = _Raw()
+    conn = PgConnection(raw)
+    conn.rollback()  # no-op, not in txn
+    assert raw.sqls == []
+    conn.execute("BEGIN")
+    conn.rollback()
+    assert raw.sqls == ["BEGIN", "ROLLBACK"] and conn._in_txn is False
