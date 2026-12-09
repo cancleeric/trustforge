@@ -18,22 +18,30 @@ This trace demonstrates the evidence that must exist for a real AIMS document tr
 | Transition | Required evidence | Required approver | Status vocabulary |
 | --- | --- | --- | --- |
 | draft -> in review | draft version, change rationale, reviewer list, review request URI, affected document list | document owner | `in-review` |
-| in review -> approved | resolved findings, exact approved version, approval date, effective date, next review date | named approver from document metadata | `approved` |
-| approved -> obsolete | superseding document/version, obsolete marker, retention path, access decision | original approver or delegated AIMS manager | `obsolete` |
-| emergency correction | containment rationale, affected audience, follow-up review due date, retroactive approver | accountable executive | `emergency-corrected` until reviewed |
+| in review -> approved | resolved findings, exact approved version, approval date, effective date, next review date | named approver from document metadata | `approved-effective` |
+| approved -> superseded/withdrawn | superseding document/version, superseded marker, retention path, access decision | original approver or delegated AIMS manager | `superseded` or `withdrawn` |
+| emergency correction | containment rationale, affected audience, follow-up review due date, retroactive approver | accountable executive | remains `in-review` with an `emergency-corrected` annotation until retroactively reviewed |
+
+Status values follow `docs/aims/02-policy/document-control.md`; this trace defines no states of its own.
 
 ## Demonstration Record
 
 | Trace field | Value |
 | --- | --- |
 | Candidate document | `docs/aims/05-support/document-and-communication-control.md` |
-| Draft evidence URI | this branch commit and issue-development PR for #1242 |
-| Review request URI | pending PR review request to `cancleeric`; legal/compliance/security reviewers pending |
+| Draft evidence URI | branch `docs/1242-aims-support-closeout` (draft base commit `f9c9efad698f1e4207a013dd485bf06ae838141f`) |
+| Review request URI | the #1242 closeout PR against `develop` (exact URL recorded in the issue closeout comment); reviewers: gray (product), Compliance Counsel, harper (security), and an adversarial reviewer — review findings and dispositions are recorded in that PR |
 | Approval evidence URI | pending; document remains draft until a named approver approves exact content |
-| Obsolete evidence URI | pending; no superseding approved version exists |
-| Current lifecycle status | `in-review` once PR is opened; not approved and not effective |
+| Superseded evidence URI | pending; no superseding approved version exists |
+| Current lifecycle status | `in-review` once the PR is opened; not approved and not effective |
 
-## Sample Future Obsolete Record
+Reviewer findings from the four #1242 review rounds were applied in the same
+branch before merge (external-claim closed list, incident clock anchoring,
+status-vocabulary alignment, role-status vocabulary, evidence-URI boundary,
+external-origin document control, deputy/conflict notification path); the PR
+review record is the replayable evidence for the draft -> in-review leg.
+
+## Sample Future Superseded Record
 
 | Field | Required future value |
 | --- | --- |

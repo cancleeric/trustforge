@@ -39,5 +39,6 @@ Training status is controlled separately from training material. A document, sli
 ## Review Notes
 
 - A role cannot move from `planned` to `active` until the owner, review date, and replayable evidence URI are filled.
+- Completion condition for approval: when this register is approved, every `pending approval` review date must be replaced with a real date in the same approval change — a register must not become effective while review dates are placeholders.
 - Completed training requires a participant record and completion timestamp; verified training additionally requires objective evidence such as quiz, observed tabletop, signed attestation, or reviewed work product.
-- Privacy-sensitive individual training records must be stored outside this public repository; this document should cite only non-sensitive evidence URIs or redacted references.
+- Privacy-sensitive individual training records must be stored outside this public repository, in a named access-controlled system designated by the AIMS manager (e.g., HR system or restricted drive); evidence URIs in this register must resolve only to such access-controlled locations or to redacted references — never to public or broadly shared links, and never to URLs carrying credentials or query tokens.
