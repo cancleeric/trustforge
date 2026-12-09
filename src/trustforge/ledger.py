@@ -261,6 +261,54 @@ class SQLiteLedger(Ledger):
         return records
 
 
+class PostgresLedger(Ledger):
+    """線上 append-only 成本帳本（Cloud SQL PostgreSQL）。
+
+    與 `SQLiteLedger` 同一契約，但跨 Cloud Run 實例共享。資料表
+    `trustforge.cost_ledger` 由受控 migration 建立——本 backend 不做 DDL。
+    連線採「密碼才進 secret」契約（見 `pg_connect`）。
+    """
+
+    def __init__(self, connect=None):
+        self._lock = threading.RLock()
+        if connect is None:
+            from .pg_connect import make_connect
+            connect = make_connect()
+        self._connect = connect
+
+    def append(self, record: dict[str, Any]) -> None:
+        payload = dict(record)
+        run_id = str(payload.get("run_id") or uuid.uuid4().hex)
+        payload["run_id"] = run_id
+        ts = str(payload.get("ts") or datetime.now(timezone.utc).isoformat())
+        payload["ts"] = ts
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with self._lock, self._connect() as conn:
+            # ON CONFLICT (run_id) DO NOTHING：append-only、冪等，防重複匯入。
+            conn.execute(
+                "INSERT INTO trustforge.cost_ledger (run_id, ts, payload_json) "
+                "VALUES (%s, %s, %s) ON CONFLICT (run_id) DO NOTHING",
+                (run_id, ts, encoded),
+            )
+
+    def read_all(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM trustforge.cost_ledger ORDER BY sequence ASC"
+            ).fetchall()
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            payload = row[0]
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except (TypeError, json.JSONDecodeError):
+                    continue
+            if isinstance(payload, dict):
+                records.append(payload)
+        return records
+
+
 class DynamoDBLedger(Ledger):
     """線上持久用 backend（DynamoDB 實作）。
 
@@ -494,6 +542,8 @@ def get_ledger() -> Ledger:
     backend = os.getenv("COST_LEDGER_BACKEND", "jsonl").strip().lower()
     if backend == "dynamodb":
         return DynamoDBLedger()
+    if backend == "postgres":
+        return PostgresLedger()
     if backend == "sqlite":
         return SQLiteLedger()
     return JsonlLedger()
