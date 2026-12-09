@@ -38,15 +38,21 @@ This is a readiness template, not an internal audit record. It becomes an audit 
 | Corrective action | Systemic action to prevent recurrence. |
 | Effectiveness review | Date, reviewer, method and evidence after action is used. |
 | CAPA link | Required for systemic or recurrence-prone findings. |
-| Status | open, contained, corrected, effectiveness-review, closed. |
+| Status | open, contained, corrected, effectiveness-review, closed, rejected-with-approval (rejection requires rationale and approver). |
+
+## Carried-Over Findings
+
+| Finding ID | Source | Evidence | Severity | Owner | Due date | Status | CAPA link |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| AIMS-FIND-0001 | AIMS readiness work packages (#1242-#1246, #1264) | `docs/aims/README.md` plus draft documents | P2 | AIMS manager (role) | pending CEO role-binding | open readiness exercise | `docs/aims/10-capa/capa-and-management-review.md` (AIMS-CAPA-0001) |
 
 ## Executed Readiness-Exercise Findings
 
 | Finding ID | Source | Evidence | Severity | Owner | Due date | Status | CAPA link |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| AUD-FIND-2026-001 | AUD-RE-001 | competency register review dates were placeholders (`pending approval`) | P2 | AIMS manager (role) | 2026-12-09 | closed — real scheduled dates recorded in PR #1539 | AIMS-CAPA-0001 |
-| AUD-FIND-2026-002 | AUD-RE-001 | lifecycle trace evidence was self-referential (branch name only, promissory PR URL) | P2 | AIMS manager (role) | 2026-12-09 | closed — real PR URL and two-PR approval path recorded (PR #1539/#1540) | AIMS-CAPA-0001 |
-| AUD-FIND-2026-003 | AUD-RE-001 | approved leg of the document lifecycle had never occurred for any AIMS document | P2 | accountable executive | 2026-12-09 | closed — `document-and-communication-control.md` v1.0 approved-effective via PR #1540 (executive merge as approval act) | AIMS-CAPA-0001 |
+| AUD-FIND-2026-001 | AUD-RE-001 | competency register review dates were placeholders (`pending approval`) | P2 | AIMS manager (role) | 2026-12-09 | closed — real scheduled dates recorded in PR #1539; disposition verified by the adversarial re-review round in the same PR | AIMS-CAPA-0001 |
+| AUD-FIND-2026-002 | AUD-RE-001 | lifecycle trace evidence was self-referential (branch name only, promissory PR URL) | P2 | AIMS manager (role) | 2026-12-09 | closed — real PR URL and two-PR approval path recorded (PR #1539/#1540); disposition verified by the adversarial re-review round | AIMS-CAPA-0001 |
+| AUD-FIND-2026-003 | AUD-RE-001 | approved leg of the document lifecycle had never occurred for any AIMS document | P2 | accountable executive | 2026-12-09 | closed — `document-and-communication-control.md` v1.0 approved-effective via PR #1540 (executive merge as approval act); merge record is the disposition evidence | AIMS-CAPA-0001 |
 
 ## Current Report Status
 
