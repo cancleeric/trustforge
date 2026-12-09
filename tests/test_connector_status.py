@@ -36,10 +36,71 @@ def test_missing_api_keys_surface_as_credential_gated_not_ready(clean_env) -> No
     rows = connector_credential_statuses(clean_env, enabled_fn=lambda name: True)
     assert len(rows) == len(CREDENTIALED_CONNECTORS)
     for row in rows:
+        spec = next(s for s in CREDENTIALED_CONNECTORS if s.name == row["name"])
+        if spec.credential_optional:
+            # Keyless-capable connectors must NOT claim credentials are needed.
+            assert row["source_state"] == "ready"
+            assert "keyless" in row["state_reason"]
+            continue
         assert row["source_state"] == "credential-gated"
         assert row["credential_present"] is False
         # Reason names the env var so operators can act, without any value.
         assert row["credential_env"] in row["state_reason"]
+
+
+def test_keyless_coingecko_is_ready_not_credential_gated(clean_env) -> None:
+    # Adversarial F1: CoinGecko fetches live data without a key (the key only
+    # raises rate limits), so a missing key must never surface credential-gated.
+    rows = _by_name(
+        connector_credential_statuses(clean_env, enabled_fn=lambda name: True)
+    )
+    assert rows["coingecko"]["source_state"] == "ready"
+    assert rows["coingecko"]["credential_present"] is False
+    assert "credential-gated" not in json.dumps(rows["coingecko"])
+
+
+def test_every_registered_source_name_is_a_real_source(monkeypatch) -> None:
+    # Registry reconciliation: a typo'd source name would silently default to
+    # enabled and could never report blocked (the original P1 failure mode).
+    # CryptoPanic registers conditionally on its token, so provide one here to
+    # enumerate the full registry.
+    monkeypatch.setenv("CRYPTOPANIC_TOKEN", "registry-reconciliation-probe")
+    from trustforge.ingestion.coingecko import build_coingecko_sources
+    from trustforge.ingestion.hoyabit import build_hoyabit_sources
+    from trustforge.ingestion.news import build_news_sources
+    from trustforge.ingestion.onchain import build_onchain_sources
+    from trustforge.ingestion.regulatory import build_regulatory_sources
+    from trustforge.ingestion.social import build_social_sources
+    from trustforge.ingestion.taiwan_regulatory import (
+        build_taiwan_regulatory_sources,
+    )
+    from trustforge.ingestion.whale_trades import build_whale_sources
+    from trustforge.ingestion.cmc import build_cmc_sources
+    from trustforge.ingestion.defillama import build_defillama_sources
+    from trustforge.ingestion.etherscan import build_etherscan_sources
+
+    real_names = {
+        source.name
+        for builder in (
+            build_news_sources,
+            build_onchain_sources,
+            build_social_sources,
+            build_regulatory_sources,
+            build_taiwan_regulatory_sources,
+            build_coingecko_sources,
+            build_hoyabit_sources,
+            build_whale_sources,
+            build_defillama_sources,
+            build_cmc_sources,
+            build_etherscan_sources,
+        )
+        for source in builder()
+    }
+    for spec in CREDENTIALED_CONNECTORS:
+        for source_name in spec.effective_source_names():
+            assert source_name in real_names, (
+                f"{spec.name}: {source_name} is not a registered source"
+            )
 
 
 def test_configured_credential_surfaces_ready(clean_env) -> None:
@@ -141,6 +202,27 @@ def test_unconfigured_endpoint_reports_endpoint_reason_not_operator(
     )
     assert rows["hoyabit-ticker"]["source_state"] == "blocked"
     assert "TRUSTFORGE_HOYABIT_TICKER_URL" in rows["hoyabit-ticker"]["state_reason"]
+
+
+def test_invalid_endpoint_reports_endpoint_reason_not_operator(clean_env) -> None:
+    # Adversarial F2: a set-but-invalid endpoint (non-https) must not be
+    # misreported as an operator disable.
+    clean_env["TRUSTFORGE_HOYABIT_TICKER_URL"] = "http://insecure.example.com"
+    rows = _by_name(
+        connector_credential_statuses(clean_env, enabled_fn=lambda name: False)
+    )
+    assert rows["hoyabit-ticker"]["source_state"] == "blocked"
+    reason = rows["hoyabit-ticker"]["state_reason"]
+    assert "TRUSTFORGE_HOYABIT_TICKER_URL" in reason
+    assert "operator" not in reason
+
+
+def test_cmc_and_etherscan_missing_keys_are_credential_gated(clean_env) -> None:
+    rows = _by_name(
+        connector_credential_statuses(clean_env, enabled_fn=lambda name: True)
+    )
+    assert rows["coinmarketcap-price"]["source_state"] == "credential-gated"
+    assert rows["etherscan-whale"]["source_state"] == "credential-gated"
 
 
 def test_disabled_wins_over_missing_credential(clean_env) -> None:

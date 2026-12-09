@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from .commercial_evidence import SOURCE_STATES
-from .ingestion.base import get_source_enabled
+from .ingestion.base import get_source_enabled, is_valid_hoyabit_endpoint
 
 __all__ = [
     "CREDENTIALED_CONNECTORS",
@@ -56,6 +56,15 @@ class ConnectorCredential:
     # endpoint is unconfigured (not by operator action) — the blocked reason
     # names this env var instead.
     endpoint_env: str | None = None
+    # Optional validity check for ``endpoint_env`` values (e.g. HTTPS-only);
+    # a set-but-invalid endpoint reports the endpoint reason, not "operator".
+    endpoint_validator: Callable[[str], bool] | None = None
+    # True when the connector serves live data without the credential (the
+    # key only raises limits). Missing optional credentials must NOT be
+    # reported as credential-gated — that causal claim would be false.
+    credential_optional: bool = False
+    # Honest reason shown with ``ready`` when running without an optional key.
+    optional_reason: str = ""
 
     def effective_source_names(self) -> tuple[str, ...]:
         return self.source_names or (self.name,)
@@ -81,6 +90,31 @@ CREDENTIALED_CONNECTORS: tuple[ConnectorCredential, ...] = (
         provider="CoinGecko",
         credential_env="COINGECKO_API_KEY",
         source_names=("coingecko-price", "coingecko-sentiment", "coingecko-dev"),
+        # coingecko.py: keyless by design — the demo key only raises rate
+        # limits; sources register and fetch live data without it.
+        credential_optional=True,
+        optional_reason=(
+            "running keyless; live CoinGecko data unaffected — "
+            "COINGECKO_API_KEY only raises rate limits"
+        ),
+    ),
+    ConnectorCredential(
+        name="coinmarketcap-price",
+        provider="CoinMarketCap",
+        credential_env="CMC_PRO_API_KEY",
+        auxiliary_env=(
+            "TRUSTFORGE_CMC_API_KEY_FILE",
+            "TRUSTFORGE_CMC_SSM_PARAMETER",
+        ),
+    ),
+    ConnectorCredential(
+        name="etherscan-whale",
+        provider="Etherscan",
+        credential_env="ETHERSCAN_API_KEY",
+        auxiliary_env=(
+            "TRUSTFORGE_ETHERSCAN_API_KEY_FILE",
+            "TRUSTFORGE_ETHERSCAN_SSM_PARAMETER",
+        ),
     ),
     ConnectorCredential(
         name="cryptopanic",
@@ -92,6 +126,7 @@ CREDENTIALED_CONNECTORS: tuple[ConnectorCredential, ...] = (
         provider="HOYA BIT",
         credential_env="TRUSTFORGE_HOYABIT_API_TOKEN",
         endpoint_env="TRUSTFORGE_HOYABIT_TICKER_URL",
+        endpoint_validator=is_valid_hoyabit_endpoint,
     ),
 )
 
@@ -119,8 +154,12 @@ def connector_credential_statuses(
        Reasons MUST be static non-secret strings: never interpolate env
        values, credential material, or request input into them.
     3. ``credential-gated`` — the credential env (and any auxiliary pointer)
-       is unset; the reason names the env var, never its value.
-    4. ``ready`` — enabled and credential configured.
+       is unset and the credential is *required*; the reason names the env
+       var, never its value. Connectors that serve live data keyless (e.g.
+       CoinGecko) skip this state: missing optional credentials report
+       ``ready`` with an honest keyless note instead of a false
+       "credential needed" claim.
+    4. ``ready`` — enabled and credential configured (or keyless-capable).
     """
     environ = os.environ if env is None else env
     is_enabled = get_source_enabled if enabled_fn is None else enabled_fn
@@ -137,15 +176,29 @@ def connector_credential_statuses(
         }
         if not any(is_enabled(source) for source in spec.effective_source_names()):
             row["source_state"] = "blocked"
-            if spec.endpoint_env and not environ.get(spec.endpoint_env, "").strip():
+            endpoint_value = (
+                environ.get(spec.endpoint_env, "") if spec.endpoint_env else ""
+            )
+            endpoint_bad = bool(spec.endpoint_env) and (
+                not endpoint_value.strip()
+                or (
+                    spec.endpoint_validator is not None
+                    and not spec.endpoint_validator(endpoint_value)
+                )
+            )
+            if endpoint_bad:
                 row["state_reason"] = (
-                    f"connector endpoint not configured: set {spec.endpoint_env}"
+                    "connector endpoint not configured or invalid: "
+                    f"set {spec.endpoint_env} (credential-free https required)"
                 )
             else:
                 row["state_reason"] = "connector disabled by operator configuration"
         elif spec.name in archive:
             row["source_state"] = "archive-required"
             row["state_reason"] = archive[spec.name]
+        elif not present and spec.credential_optional:
+            row["source_state"] = "ready"
+            row["state_reason"] = spec.optional_reason
         elif not present:
             row["source_state"] = "credential-gated"
             row["state_reason"] = (
