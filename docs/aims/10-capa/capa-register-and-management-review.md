@@ -11,6 +11,9 @@
 
 # CAPA Register And Management Review
 
+> **Status: superseded (2026-12-09, #1245).** Controlled copy: `docs/aims/10-capa/capa-and-management-review.md (AIMS-CAPA-001)`. This file is retained for history only; do not update or cite it as current.
+
+
 This document provides the structure required by issue #1245. It does not claim that a real CAPA or management review has occurred.
 
 ## CAPA Register

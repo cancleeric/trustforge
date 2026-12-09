@@ -706,6 +706,7 @@ export default function HermesDashboard() {
             focusPulse={focusPulse}
             onSelect={selectCoin}
             onHover={setHoveredId}
+            scoreInRail={!isRightRailCollapsed}
           />
         </div>
 

@@ -9,6 +9,13 @@ interface CurrencyGalaxyProps {
   focusPulse: boolean
   onSelect: (id: string) => void
   onHover: (id: string | null) => void
+  /**
+   * #1432 AC3：右軌可見時，信任分數以右軌 gauge 為唯一權威呈現位置，
+   * 星系圖內的兩處分數 readout（telemetry 列與底部 hover chip）必須隱藏，
+   * 避免同一分數同屏重複。右軌收合（窄視埠）時此值為 false，星系圖
+   * 成為唯一分數來源，維持行動版可讀。
+   */
+  scoreInRail?: boolean
 }
 
 const RING_SIZE: Record<Exclude<OrbitId, 'core'>, number> = { A: 270, B: 390 }
@@ -32,7 +39,7 @@ function shadowOf(tier: GalaxyCoin['tier'], c: string, active: boolean): string 
 }
 
 export default function CurrencyGalaxy({
-  model, selectedId, hoveredId, focusPulse, onSelect, onHover,
+  model, selectedId, hoveredId, focusPulse, onSelect, onHover, scoreInRail = false,
 }: CurrencyGalaxyProps) {
   const { t } = useHermesI18n()
   const c = (id: string) => model.byId[id]
@@ -192,7 +199,7 @@ export default function CurrencyGalaxy({
       {readoutC && (
         <div className="hermes-live-telemetry hermes-clip-sm" style={{ position: 'absolute', right: 22, top: 101, zIndex: 5, width: 174, padding: '10px 12px', background: 'rgba(5,12,20,.76)', border: `1px solid ${TIER_COLOR[readoutC.tier]}`, backdropFilter: 'blur(8px)', willChange: 'backdrop-filter', boxShadow: `inset 0 0 18px ${TIER_COLOR[readoutC.tier]}18` }}>
           <div style={{ fontSize: 8.5, letterSpacing: '1.2px', color: TIER_COLOR[readoutC.tier], marginBottom: 7 }}>{t('liveTelemetry')} · {readoutC.name}</div>
-          <div className="hermes-telemetry-row"><span>{t('trustScore')}</span><b>{readoutC.score}/100</b></div>
+          {!scoreInRail && <div className="hermes-telemetry-row"><span>{t('trustScore')}</span><b>{readoutC.score}/100</b></div>}
           <div className="hermes-telemetry-row"><span>{t('sourceCount')}</span><b>{Math.round(60 + readoutC.econ * .9)}</b></div>
           <div className="hermes-telemetry-row"><span>{t('economicWeight')}</span><b>{readoutC.econ}</b></div>
           <div className="hermes-telemetry-row"><span>{t('signalState')}</span><b style={{ color: TIER_COLOR[readoutC.tier] }}>{readoutC.tier === 'healthy' ? t('stable') : readoutC.tier === 'moderate' ? t('watch') : t('degradedState')}</b></div>
@@ -275,8 +282,8 @@ export default function CurrencyGalaxy({
           <div style={{ display: 'inline-flex', flexDirection: 'column', gap: 2, background: 'rgba(6,12,20,.85)', border: '1px solid rgba(255,255,255,.12)', borderRadius: 7, padding: '9px 18px', backdropFilter: 'blur(4px)', willChange: 'backdrop-filter' }}>
             <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'center', gap: 7 }}>
               <span style={{ fontSize: 10.5, letterSpacing: '.8px', color: TIER_COLOR[readoutC.tier], textTransform: 'uppercase' }}>{readoutC.full}</span>
-              <span style={{ fontSize: 16, fontWeight: 600, color: '#fff' }}>{readoutC.score}</span>
-              <span style={{ fontSize: 10.5, color: 'rgba(255,255,255,.45)' }}>/ 100 · {readoutC.tier === 'healthy' ? t('highTrust') : readoutC.tier === 'moderate' ? t('moderateTrust') : t('lowTrust')}</span>
+              {!scoreInRail && <span style={{ fontSize: 16, fontWeight: 600, color: '#fff' }}>{readoutC.score}</span>}
+              {!scoreInRail && <span style={{ fontSize: 10.5, color: 'rgba(255,255,255,.45)' }}>/ 100 · {readoutC.tier === 'healthy' ? t('highTrust') : readoutC.tier === 'moderate' ? t('moderateTrust') : t('lowTrust')}</span>}
             </div>
             <div style={{ fontSize: 11, color: 'rgba(255,255,255,.55)' }}>{t('economicWeight')} {readoutC.econ} · {t('refocus')}</div>
           </div>

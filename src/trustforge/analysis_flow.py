@@ -57,6 +57,7 @@ from .formal_run_idempotency import (
 from .ingestion.base import collect
 from .ingestion.cache import doc_from_dict, doc_to_dict
 from .ledger import append_run
+from .report_lineage import attach_report_lineage, extract_evidence_ids
 from .schema import COIN_POOL, QuestionType, iso_utc
 from .trust.scoring import build_stance_fn
 
@@ -632,6 +633,15 @@ class AnalysisFlow:
             try:
                 conn.execute(
                     f"PRAGMA busy_timeout={2000 if self.readonly else 10000}"
+                )
+                # 雙後端 SQL 以 postgres 拼法為準（#1517 將 MAX 改為 GREATEST）；
+                # sqlite 無內建 GREATEST，註冊等價純量函式（PG 語意：略過 NULL，
+                # 全 NULL 才回 NULL）讓同一條 SQL 在 sqlite 測試路徑也能執行。
+                conn.create_function(
+                    "GREATEST", -1,
+                    lambda *args: max(
+                        (a for a in args if a is not None), default=None
+                    ),
                 )
                 if not self.readonly:
                     # ThreadingHTTPServer may construct several flow instances
@@ -3656,6 +3666,15 @@ class AnalysisFlow:
                        ),
                    )}
         payload["report"]["memory_lineage"] = memory_counts
+        # #1426：持久化前蓋上血緣章——報告可回溯 run（job）、snapshot、
+        # scoring version 與 Evidence ids；商用發佈另以
+        # `report_lineage.require_report_lineage` 強制齊備。
+        attach_report_lineage(
+            payload["report"],
+            run_id=job["job_id"],
+            snapshot_id=job["snapshot_id"],
+            evidence_ids=extract_evidence_ids(evidence),
+        )
         now = time.time()
         self._conn().execute("BEGIN IMMEDIATE")
         try:
@@ -4016,7 +4035,9 @@ class AnalysisFlow:
             return {"agent": "hermes", "state": "continuous",
                     "stages": [{"id": stage, "queued": 0, "current": None, "next_retry_at": None} for stage in STAGES],
                     "queue": {"pending": 0, "capacity": QUEUE_CAPACITY, "backpressure": False},
-                    "dead_letter_count": 0, "updated_at": iso_utc(time.time())}
+                    "dead_letter_count": 0, "updated_at": iso_utc(time.time()),
+                    "retry_dlq": {"retry_queue": [], "dead_letters": [], "stage_durations": [],
+                                  "updated_at": iso_utc(time.time())}}
         stages = []
         for stage in STAGES:
             running = self._conn().execute("""SELECT j.coin,j.mode,j.question,j.snapshot_id,j.origin,j.priority,s.started_at,s.retry_count,s.error
@@ -4038,7 +4059,46 @@ class AnalysisFlow:
                 "queue": {"pending": pending, "capacity": QUEUE_CAPACITY,
                           "backpressure": pending >= QUEUE_CAPACITY,
                           "manual_pending": queued_manual},
-                "dead_letter_count": dead, "updated_at": iso_utc(time.time())}
+                "dead_letter_count": dead, "updated_at": iso_utc(time.time()),
+                "retry_dlq": self.retry_dlq_telemetry()}
+
+    def retry_dlq_telemetry(self, *, limit: int = 50) -> dict[str, Any]:
+        """Queue/retry/DLQ telemetry for commercial analysis packages (#1430).
+
+        Failed packages must stay observable instead of disappearing: this
+        exposes the durable retry queue and dead-letter store with
+        run/snapshot/mode/question dimensions, plus per-stage duration and
+        failure aggregates. Each section is bounded by ``limit``. Raw error
+        text is included here; the public API path redacts it through
+        ``_public_analysis_diagnostics``.
+        """
+        if self._readonly_store_missing():
+            return {"retry_queue": [], "dead_letters": [], "stage_durations": [],
+                    "updated_at": iso_utc(time.time())}
+        bound = max(1, min(limit, 200))
+        retry_rows = [dict(row) for row in self._conn().execute(
+            """SELECT r.job_id, r.stage, r.next_retry_at, r.attempt, r.error,
+                      j.coin, j.mode, j.question, j.snapshot_id, j.origin,
+                      j.state AS job_state
+               FROM analysis_retry_queue r JOIN analysis_jobs j USING(job_id)
+               ORDER BY r.next_retry_at LIMIT ?""", (bound,),
+        ).fetchall()]
+        dead_rows = [dict(row) for row in self._conn().execute(
+            """SELECT job_id, stage, coin, mode, question, snapshot_id,
+                      attempts, error, failed_at
+               FROM analysis_dead_letters
+               ORDER BY failed_at DESC LIMIT ?""", (bound,),
+        ).fetchall()]
+        durations = [dict(row) for row in self._conn().execute(
+            """SELECT stage, count(*) AS runs,
+                      avg(CASE WHEN duration_sec IS NOT NULL THEN duration_sec END) AS avg_duration_sec,
+                      max(CASE WHEN duration_sec IS NOT NULL THEN duration_sec END) AS max_duration_sec,
+                      sum(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failures,
+                      sum(retry_count) AS retries
+               FROM analysis_stage_runs GROUP BY stage ORDER BY stage""",
+        ).fetchall()]
+        return {"retry_queue": retry_rows, "dead_letters": dead_rows,
+                "stage_durations": durations, "updated_at": iso_utc(time.time())}
 
     def job_status(self, job_id: str) -> dict[str, Any] | None:
         """Return one durable job and its atomically published report, if ready."""

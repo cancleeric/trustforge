@@ -7630,6 +7630,7 @@ def _handle_api_status(client_ip: str = "") -> tuple[int, str]:
         return 429, _json_envelope_err("rate_limited", str(exc))
 
     from .ingestion.cache import get_freshness_snapshot
+    from .connector_status import connector_credential_statuses
 
     try:
         cache_backend = _status_cache_backend()
@@ -7678,6 +7679,12 @@ def _handle_api_status(client_ip: str = "") -> tuple[int, str]:
             # 讓監控端不需要 grep server log 也能看到「dedup 正在悄悄
             # 降級」——見 `_dedup_prep_failure_health`/`_record_dedup_prep_failure`。
             "dedup": _dedup_prep_failure_health(),
+            # #1429 credential boundary：缺 key／被停用的連接器以狀態呈現
+            # （credential-gated/blocked/archive-required），不再偽裝成
+            # ready 或空成功。純 env 存在性檢查（無網路、無 secret 值／
+            # 路徑——只曝露 env 變數「名稱」與布林），見
+            # connector_status.py 模組 docstring 的安全邊界說明。
+            "connectors": connector_credential_statuses(),
             # AI 友善第三輪：純附加指引欄位，指向本 API 的 OpenAPI spec 與
             # agent 一頁指南，不影響既有讀取端（多一個鍵，不改既有鍵）。
             "docs": {"openapi": "/api/openapi.yaml", "llms_txt": "/llms.txt"},
