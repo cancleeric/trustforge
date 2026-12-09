@@ -3,12 +3,12 @@
 | Field | Value |
 | --- | --- |
 | Document ID | AIMS-LIFE-001 |
-| Version / status | 0.2-draft / draft, unapproved, non-effective |
+| Version / status | 0.3-draft / draft, unapproved, non-effective |
 | Owner / approver | Engineering owner pending / CEO, CPO, CISO approval pending |
 | Approval record / effective date | pending / not applicable (draft) |
 | Review cadence / next review | per material AI-system change and annually / set on approval |
 | Classification | internal draft |
-| Change summary / supersedes | expands issue #1243 lifecycle owners, evidence URIs, status and gap review / v0.1 draft |
+| Change summary / supersedes | adds executed AIMS-TT-0001 record link and human oversight authority table for issue #1243 / v0.2 draft |
 | Repository path | `docs/aims/06-lifecycle/lifecycle-control-matrix.md` |
 
 This matrix describes lifecycle controls for TrustForge market-analysis AI behavior. It is a controlled draft and must not be used as a certification, conformity, or operational-effectiveness claim.
@@ -38,6 +38,21 @@ This matrix describes lifecycle controls for TrustForge market-analysis AI behav
 | Security-sensitive lifecycle change | CISO / security owner | threat review and resolved findings |
 | Cost-sensitive lifecycle change | Cost owner / Harper equivalent | budget admission evidence and cost limit review |
 
+## Human Oversight Authority
+
+Each row names when a human (or the accountable role deputy) may intervene,
+what authority they hold, where it escalates, what stops the activity, and
+when the intervention itself is reviewed. Mechanisms cited are implemented in
+this repository, not aspirational.
+
+| Decision point | Intervention trigger | Authority | Escalation | Stop condition | Review of the intervention |
+| --- | --- | --- | --- | --- | --- |
+| Formal report publication | source-kind distribution contradicts the report's claims, or lineage missing | Product owner (or reviewer at the release gate) may halt publication | Accountable executive | Report is not published; finding opened per CAPA rules | Next management review samples halted publications |
+| Live Bedrock narrative calls | cost/quota anomaly, unexpected spend, provider degradation | Engineering owner may force offline mode (emergency env kill switch overrides admin config; live gate refuses reservations at cap) | Cost owner, then accountable executive | `_bedrock_live_attempt` denies the reservation; pipeline continues offline and the fallback is recorded in ExecutionLog and the cost-ledger run record | Cost review per release; budget telemetry in `/api/costs` |
+| Connector operation | provider outage, credential compromise, terms change | Security owner or operator may disable the connector (admin `disabled_sources` override; per-process sync) | CISO | Connector reports `blocked`/`credential-gated` in `/api/status`; collection skips it | Weekly status review; connector boundary states regression tests |
+| External claims | any proposed certified/compliant/conformity wording | Compliance Counsel may veto publication (closed forbidden list, single source in `docs/aims/05-support/`) | Accountable executive | Publication blocked until counsel-approved exact text exists | Counsel disposition recorded per statement |
+| Analysis pipeline work | repeated stage failure, DLQ growth, retry storm | Engineering owner may stop the worker; dead letters stay durable and requeueable | Accountable executive | Worker stop leaves retry/DLQ state intact (`retry_dlq` telemetry, restart-safe) | Incident review if DLQ growth is material |
+
 ## Gap Review
 
 | Gap ID | Category | Gap | Disposition | Blocker |
@@ -51,4 +66,4 @@ This matrix describes lifecycle controls for TrustForge market-analysis AI behav
 
 | Tabletop ID | Scenario | Expected evidence | Status |
 | --- | --- | --- | --- |
-| AIMS-TT-0001 | Formal BTC analysis has a rich snapshot but final report shows only narrow price-source claims | source-kind distribution, excluded-claim reason, risk row, regression test, reviewer finding disposition | planned; implementation issue #1340 remains separate |
+| AIMS-TT-0001 | Formal BTC analysis has a rich snapshot but final report shows only narrow price-source claims | source-kind distribution, excluded-claim reason, risk row, regression test, reviewer finding disposition | **executed 2026-12-09** — record: `docs/aims/06-lifecycle/tabletop-aims-tt-0001.md` (no collapse observed; #1340 disclosure work remains separate) |
