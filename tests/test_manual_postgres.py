@@ -48,8 +48,66 @@ def test_runtime_rejects_wrong_or_privileged_identity(identity):
 
 
 def test_absent_configuration_does_not_fallback(monkeypatch):
-    monkeypatch.delenv("TRUSTFORGE_DATABASE_DSN_FILE", raising=False)
+    monkeypatch.delenv("TRUSTFORGE_DATABASE_PASSWORD_FILE", raising=False)
+    monkeypatch.delenv("TRUSTFORGE_DATABASE_HOST", raising=False)
     with pytest.raises(RuntimeError, match="configuration"):
+        PostgresRunRepository.from_env()
+
+
+def _write_password(tmp_path, content="s3cret"):
+    secret = tmp_path / "pw"
+    secret.write_text(content)
+    return str(secret)
+
+
+def test_from_env_reads_password_from_file_and_builds_connection(monkeypatch, tmp_path):
+    captured = {}
+
+    class FakePsycopg:
+        @staticmethod
+        def connect(**kwargs):
+            captured.update(kwargs)
+            return Mock()
+
+    monkeypatch.setitem(__import__("sys").modules, "psycopg", FakePsycopg)
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_PASSWORD_FILE", _write_password(tmp_path))
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_HOST", "/cloudsql/proj:region:inst")
+    monkeypatch.delenv("TRUSTFORGE_DATABASE_PORT", raising=False)
+    repo = PostgresRunRepository.from_env()
+    repo._connect()
+    assert captured["dbname"] == "trustforge_db"
+    assert captured["user"] == "trustforge_app"
+    assert captured["password"] == "s3cret"
+    assert captured["host"] == "/cloudsql/proj:region:inst"
+    assert captured["port"] == 5432
+
+
+@pytest.mark.parametrize("env", [
+    {"TRUSTFORGE_DATABASE_PASSWORD_FILE": "", "TRUSTFORGE_DATABASE_HOST": "/cloudsql/x"},
+    {"TRUSTFORGE_DATABASE_HOST": ""},  # password file set below, host missing
+])
+def test_from_env_requires_password_file_and_host(monkeypatch, tmp_path, env):
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_PASSWORD_FILE",
+                       env.get("TRUSTFORGE_DATABASE_PASSWORD_FILE", _write_password(tmp_path)))
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_HOST", env["TRUSTFORGE_DATABASE_HOST"])
+    with pytest.raises(RuntimeError, match="configuration"):
+        PostgresRunRepository.from_env()
+
+
+@pytest.mark.parametrize("content", ["", "with\nnewline", "with\rcr"])
+def test_from_env_rejects_bad_password_content(monkeypatch, tmp_path, content):
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_PASSWORD_FILE", _write_password(tmp_path, content))
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_HOST", "/cloudsql/x")
+    with pytest.raises(RuntimeError, match="unavailable or invalid"):
+        PostgresRunRepository.from_env()
+
+
+@pytest.mark.parametrize("port", ["0", "abc", "70000", "-1"])
+def test_from_env_rejects_bad_port(monkeypatch, tmp_path, port):
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_PASSWORD_FILE", _write_password(tmp_path))
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_HOST", "/cloudsql/x")
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_PORT", port)
+    with pytest.raises(RuntimeError, match="unavailable or invalid"):
         PostgresRunRepository.from_env()
 
 
