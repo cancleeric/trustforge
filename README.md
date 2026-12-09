@@ -1,5 +1,7 @@
 # TrustForge Hermes（信源熔爐）
 
+> 🚩 **部署／發版前必讀**：正式產品是下方的 **Hermes Dashboard 完整應用**，不是 repo 內並存的「manual 人工評分子集」（精簡 demo）。兩套實作的區別與正式服務拓樸見 [`docs/PRODUCTION-TARGET.md`](docs/PRODUCTION-TARGET.md)。照舊的 manual GCP 文件部署會上錯東西。
+
 ![TrustForge Hermes 多資產信任分析儀表板](docs/assets/readme/trustforge-hermes-dashboard.jpg)
 
 ## 目前專案快照

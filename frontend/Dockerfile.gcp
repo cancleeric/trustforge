@@ -1,3 +1,5 @@
+# ⛔ DEPRECATED DEMO — 這是 manual 子集前端 image（VITE_TRUSTFORGE_MODE=manual），非產品。
+# 生產用 frontend/Dockerfile.gcp.full（App.tsx Hermes Dashboard）。見 docs/DEPRECATED-manual-subset.md。
 # Build from repository root: docker build -f frontend/Dockerfile.gcp .
 FROM node:22-alpine3.24 AS build
 WORKDIR /build

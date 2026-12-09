@@ -770,6 +770,94 @@ class SQLiteCacheBackend(CacheBackend):
             pass
 
 
+class PostgresCacheBackend(CacheBackend):
+    """線上持久 cache backend（Cloud SQL PostgreSQL）。
+
+    與 `SQLiteCacheBackend` 同一 `(source_id, coin)` 契約，但跨 Cloud Run 實例
+    共享（web 讀、排程／worker 寫）。連線採「密碼才進 secret」契約（見
+    `pg_connect`）。資料表 `trustforge.connector_cache` 由受控 migration 建立
+    ——本 backend **不做 DDL**（app 角色無 CREATE 權限，見 _identity 契約）。
+    """
+
+    def __init__(self, connect=None):
+        self._lock = threading.RLock()
+        if connect is None:
+            from ..pg_connect import make_connect
+            connect = make_connect()
+        self._connect = connect
+
+    @staticmethod
+    def _split_key(key: str) -> tuple[str, str]:
+        source_id, separator, coin = key.partition(":")
+        if not separator or not source_id or not coin:
+            raise ValueError(f"invalid cache key: {key!r}")
+        return source_id, coin
+
+    def get(self, key: str, *, consistent_read: bool = False) -> dict[str, Any] | None:
+        del consistent_read  # 單筆 SELECT 在 postgres 為已提交讀一致性
+        source_id, coin = self._split_key(key)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT docs_json, fetched_at FROM trustforge.connector_cache "
+                "WHERE source_id = %s AND coin = %s",
+                (source_id, coin),
+            ).fetchone()
+        if row is None:
+            return None
+        docs = row[0]
+        if isinstance(docs, str):
+            try:
+                docs = json.loads(docs)
+            except (json.JSONDecodeError, TypeError):
+                return None
+        if not isinstance(docs, list):
+            return None
+        return {"docs": docs, "fetched_at": float(row[1])}
+
+    def set(
+        self, key: str, docs: list[dict[str, Any]], fetched_at: float,
+        ttl_seconds: float | None = None,
+    ) -> None:
+        source_id, coin = self._split_key(key)
+        expires_at = fetched_at + ttl_seconds if ttl_seconds is not None else None
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO trustforge.connector_cache
+                    (source_id, coin, docs_json, fetched_at, expires_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (source_id, coin) DO UPDATE SET
+                    docs_json = EXCLUDED.docs_json,
+                    fetched_at = EXCLUDED.fetched_at,
+                    expires_at = EXCLUDED.expires_at
+                """,
+                (source_id, coin, json.dumps(docs, ensure_ascii=False), fetched_at, expires_at),
+            )
+
+    def set_if_newer(
+        self, key: str, docs: list[dict[str, Any]], fetched_at: float,
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        source_id, coin = self._split_key(key)
+        expires_at = fetched_at + ttl_seconds if ttl_seconds is not None else None
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO trustforge.connector_cache
+                    (source_id, coin, docs_json, fetched_at, expires_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (source_id, coin) DO UPDATE SET
+                    docs_json = EXCLUDED.docs_json,
+                    fetched_at = EXCLUDED.fetched_at,
+                    expires_at = EXCLUDED.expires_at
+                WHERE EXCLUDED.fetched_at > trustforge.connector_cache.fetched_at
+                """,
+                (source_id, coin, json.dumps(docs, ensure_ascii=False), fetched_at, expires_at),
+            )
+            updated = cursor.rowcount > 0
+        return updated
+
+
 class DynamoDBCache(CacheBackend):
     """線上持久用 backend（DynamoDB 實作，完全比照 `ledger.py::DynamoDBLedger`
     的慣例）。
@@ -945,6 +1033,8 @@ def get_cache_backend() -> CacheBackend:
         return JsonCacheBackend()
     if backend == "sqlite":
         return SQLiteCacheBackend()
+    if backend == "postgres":
+        return PostgresCacheBackend()
     if backend == "dynamodb":
         return DynamoDBCache()
     raise ValueError(f"unsupported CACHE_BACKEND: {backend!r}")

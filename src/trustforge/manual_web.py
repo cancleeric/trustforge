@@ -1,4 +1,8 @@
-"""Bounded HTTP transport for manual rules scoring; never starts legacy workers."""
+"""Bounded HTTP transport for manual rules scoring; never starts legacy workers.
+
+⛔ DEPRECATED DEMO — manual 人工評分子集的後端，非 TrustForge 產品。正式產品是
+Hermes Dashboard（trustforge.web）。勿將本子集部署為生產。見 docs/DEPRECATED-manual-subset.md。
+"""
 from __future__ import annotations
 
 import json

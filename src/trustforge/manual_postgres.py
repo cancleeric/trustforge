@@ -25,22 +25,29 @@ class PostgresRunRepository:
 
     @classmethod
     def from_env(cls):
-        # The reference is supplied by the reviewed deployment, never the client.
-        filename = os.environ.get("TRUSTFORGE_DATABASE_DSN_FILE", "")
-        if not filename:
+        # Only the password is a secret (mounted file). Connection parameters
+        # (host/port) are non-secret deployment configuration supplied via env;
+        # dbname/user are fixed by the runtime identity contract (_identity).
+        password_file = os.environ.get("TRUSTFORGE_DATABASE_PASSWORD_FILE", "")
+        host = os.environ.get("TRUSTFORGE_DATABASE_HOST", "")
+        port = os.environ.get("TRUSTFORGE_DATABASE_PORT", "5432")
+        if not password_file or not host:
             raise RuntimeError("PostgreSQL configuration is required")
         try:
-            dsn = Path(filename).read_text(encoding="utf-8").strip()
-            if not dsn or len(dsn) > 8192:
+            password = Path(password_file).read_text(encoding="utf-8").strip()
+            if not password or len(password) > 8192 or "\n" in password or "\r" in password:
+                raise ValueError()
+            if not host.strip() or any(c in host for c in "\r\n\x00"):
+                raise ValueError()
+            if not port.isdigit() or not 1 <= int(port) <= 65535:
                 raise ValueError()
             import psycopg
-            from psycopg.conninfo import conninfo_to_dict
-            params = conninfo_to_dict(dsn)
-            if params.get("dbname") != "trustforge_db" or params.get("user") != "trustforge_app":
-                raise ValueError()
             # Connections are per request and always closed/committed by context.
             def connect():
-                return psycopg.connect(dsn, connect_timeout=5, options="-c statement_timeout=5000 -c lock_timeout=3000")
+                return psycopg.connect(
+                    dbname="trustforge_db", user="trustforge_app", password=password,
+                    host=host, port=int(port),
+                    connect_timeout=5, options="-c statement_timeout=5000 -c lock_timeout=3000")
             return cls(connect)
         except Exception:
             raise RuntimeError("PostgreSQL configuration is unavailable or invalid") from None
