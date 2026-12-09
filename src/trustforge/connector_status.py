@@ -102,6 +102,8 @@ def connector_credential_statuses(
        enable/disable mechanism); reason is non-secret.
     2. ``archive-required`` — licensing terms require an archived payload for
        the requested use (supplied via ``archive_overrides`` name→reason).
+       Reasons MUST be static non-secret strings: never interpolate env
+       values, credential material, or request input into them.
     3. ``credential-gated`` — the credential env (and any auxiliary pointer)
        is unset; the reason names the env var, never its value.
     4. ``ready`` — enabled and credential configured.
@@ -132,6 +134,7 @@ def connector_credential_statuses(
             )
         else:
             row["source_state"] = "ready"
-        assert row["source_state"] in SOURCE_STATES
+        if row["source_state"] not in SOURCE_STATES:
+            raise ValueError(f"unknown source_state: {row['source_state']}")
         rows.append(row)
     return rows
