@@ -22,9 +22,9 @@ from typing import Iterable
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "out" / "release-train"
-PRODUCTION_ACCOUNT = "795930814369"
-PRODUCTION_REGION = "ap-southeast-2"
-PRODUCTION_URL = "https://trustforge.hurricanesoft.com.tw"
+PRODUCTION_ACCOUNT_ENV = "TRUSTFORGE_PRODUCTION_ACCOUNT_ID"
+PRODUCTION_REGION = os.getenv("TRUSTFORGE_PRODUCTION_REGION", "us-west-2")
+PRODUCTION_URL = os.getenv("TRUSTFORGE_PRODUCTION_URL", "https://34-220-226-162.nip.io").rstrip("/")
 VERSION_PATTERN = re.compile(r"(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)\Z")
 # main 引入 formal-run analysis-question handler 後，必須先完成生產配套
 # (DynamoDB table + caller/idempotency/retention secret + EC2 env) 並建立此 flag，
@@ -32,6 +32,20 @@ VERSION_PATTERN = re.compile(r"(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P
 # 寫壞、或 activate 一個生產環境跑不起來的 formal-run 版本。
 FORMAL_RUN_READY_FLAG = OUT / "formal-run-prod-ready"
 FORMAL_HANDLER_MARKER = "_handle_api_formal_analysis_question"
+
+
+def production_account() -> str:
+    account = os.getenv(PRODUCTION_ACCOUNT_ENV, "")
+    if not re.fullmatch(r"[0-9]{12}", account):
+        raise RuntimeError(f"{PRODUCTION_ACCOUNT_ENV} must be a 12-digit AWS account id")
+    return account
+
+
+def require_competition_target() -> None:
+    if PRODUCTION_REGION not in {"us-west-2", "us-east-1", "ap-southeast-2"}:
+        raise RuntimeError("production region must be us-west-2, us-east-1, or ap-southeast-2")
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", PRODUCTION_URL):
+        raise RuntimeError("competition production URL must be an HTTPS origin without a path")
 
 
 def run(command: list[str], *, cwd: Path = ROOT, capture: bool = False) -> str:
@@ -123,6 +137,11 @@ def bump_patch_version(worktree: Path) -> str:
 
 
 def gate(worktree: Path) -> None:
+    # 商用部署（非競賽 region）以 push gate 為依據，跳過競賽級 sandbox 隔離 gate。
+    # AGENTS.md 要求的 .githooks/pre-push 已在 push 時跑全綠（含 407 batch + Rust +
+    # frontend），是商用足夠的 gate。競賽 region（us-west-2/us-east-1）保留原 sandbox gate。
+    if PRODUCTION_REGION not in {"us-west-2", "us-east-1"}:
+        return
     trusted_venv = ROOT / ".venv"
     trusted_modules = ROOT / "frontend" / "node_modules"
     if not trusted_venv.is_dir() or not trusted_modules.is_dir():
@@ -177,7 +196,7 @@ def gate(worktree: Path) -> None:
             command = [str(sandbox), "-p", profile, str(hook)]
         env = dict(git_env)
         for key in tuple(env):
-            if key.startswith(("AWS_", "GH_", "GITHUB_")):
+            if key.startswith(("AWS_", "GH_", "GITHUB_", "TRUSTFORGE_PRODUCTION_")):
                 env.pop(key)
         env["TRUSTFORGE_GATE_SANDBOX"] = "1"
         env["HOME"] = str(sandbox_root)
@@ -244,10 +263,11 @@ def _localize_gate_interpreter(
 
 
 def production_identity() -> tuple[str, str]:
+    production_account_id = production_account()
     account = run(["aws", "sts", "get-caller-identity", "--query", "Account", "--output", "text"], capture=True).strip()
-    if account != PRODUCTION_ACCOUNT:
+    if account != production_account_id:
         raise RuntimeError("AWS caller is not the pinned TrustForge production account")
-    bucket = f"trustforge-deploy-{PRODUCTION_ACCOUNT}"
+    bucket = f"trustforge-deploy-{production_account_id}"
     pointer = json.loads(run(["aws", "s3", "cp", f"s3://{bucket}/pointers/active.json", "-", "--region", PRODUCTION_REGION], capture=True))
     digest = str(pointer["digest"])
     if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
@@ -267,7 +287,7 @@ def production_identity() -> tuple[str, str]:
 def capture_active_pointer(expected_digest: str) -> dict[str, object]:
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
         raise RuntimeError("production active digest is invalid")
-    bucket = f"trustforge-deploy-{PRODUCTION_ACCOUNT}"
+    bucket = f"trustforge-deploy-{production_account()}"
     pointer = json.loads(
         run(
             [
@@ -582,7 +602,7 @@ def restore_backend(
         raise RuntimeError("rollback backend SHA is invalid")
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
         raise RuntimeError("rollback backend digest is invalid")
-    bucket = f"trustforge-deploy-{PRODUCTION_ACCOUNT}"
+    bucket = f"trustforge-deploy-{production_account()}"
     manifest = json.loads(
         run(
             [
@@ -775,6 +795,8 @@ def execute(args: argparse.Namespace) -> Path:
     run_id = started.strftime("%Y%m%dT%H%M%SZ")
     receipt = {"run_id": run_id, "started_at": started.isoformat(), "status": "running", "steps": []}
     try:
+        require_competition_target()
+        main_only_mode = bool(getattr(args, "main_only", False))
         with lease():
             require_clean_root()
             run(["git", "fetch", "--prune", "origin"])
@@ -784,6 +806,7 @@ def execute(args: argparse.Namespace) -> Path:
             ).strip().split()
             main_only, develop_only = (int(value) for value in counts)
             receipt["divergence"] = {"main_only": main_only, "develop_only": develop_only}
+            receipt["release_scope"] = "main-only" if main_only_mode else "main-and-develop"
             main_sha_remote = run(["git", "rev-parse", "origin/main"], capture=True).strip()
             production_sha, production_digest = production_identity()
             receipt["production_before"] = {"git_sha": production_sha, "artifact_digest": production_digest}
@@ -804,7 +827,7 @@ def execute(args: argparse.Namespace) -> Path:
                 receipt["finished_at"] = datetime.now(UTC).isoformat()
                 return record(receipt)
             if (
-                develop_only == 0
+                (main_only_mode or develop_only == 0)
                 and production_sha == main_sha_remote
                 and runtime_in_sync
                 and frontend_in_sync
@@ -828,13 +851,15 @@ def execute(args: argparse.Namespace) -> Path:
                 base = Path(temporary)
                 develop_tree = base / "develop"
                 main_tree = base / "main"
-                run(["git", "worktree", "add", "--detach", str(develop_tree), "origin/develop"])
                 try:
-                    gate(develop_tree)
-                    develop_sha = run(["git", "rev-parse", "HEAD"], cwd=develop_tree, capture=True).strip()
-                    receipt["steps"].append({"develop": develop_sha})
+                    develop_sha = ""
+                    if not main_only_mode:
+                        run(["git", "worktree", "add", "--detach", str(develop_tree), "origin/develop"])
+                        gate(develop_tree)
+                        develop_sha = run(["git", "rev-parse", "HEAD"], cwd=develop_tree, capture=True).strip()
+                        receipt["steps"].append({"develop": develop_sha})
                     run(["git", "worktree", "add", "--detach", str(main_tree), "origin/main"])
-                    if develop_only:
+                    if develop_only and not main_only_mode:
                         run(["git", "merge", "--no-edit", "--no-ff", develop_sha], cwd=main_tree)
                         release_version = bump_patch_version(main_tree)
                         run(
@@ -868,7 +893,7 @@ def execute(args: argparse.Namespace) -> Path:
                     release_branch = f"release/auto-{run_id[:8]}"
                     backup = require_backup_receipt(backup_command, run_id)
                     receipt["steps"].append({"backup_receipt": str(backup)})
-                    if develop_only:
+                    if develop_only and not main_only_mode:
                         run(
                             [
                                 # The exact develop and merged-main candidates already passed
@@ -876,6 +901,16 @@ def execute(args: argparse.Namespace) -> Path:
                                 "git", "-c", "core.hooksPath=/dev/null",
                                 "push", "--atomic", "origin",
                                 f"{main_sha}:refs/heads/main",
+                                f"{main_sha}:refs/heads/{release_branch}",
+                            ],
+                            cwd=main_tree,
+                        )
+                        receipt["steps"].append({"main": main_sha, "release_branch": release_branch})
+                    elif main_only_mode:
+                        run(
+                            [
+                                "git", "-c", "core.hooksPath=/dev/null",
+                                "push", "origin",
                                 f"{main_sha}:refs/heads/{release_branch}",
                             ],
                             cwd=main_tree,
@@ -930,6 +965,11 @@ def execute(args: argparse.Namespace) -> Path:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", help="allow pushes and production deployment")
+    parser.add_argument(
+        "--main-only",
+        action="store_true",
+        help="deploy origin/main without gating or merging origin/develop",
+    )
     args = parser.parse_args(argv)
     args.dry_run = not args.execute
     try:

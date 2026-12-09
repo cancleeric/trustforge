@@ -28,6 +28,7 @@ import type {
   ComparisonReportData,
   CostModelDetail,
   CostsData,
+  CarbonData,
   LedgerRunRecord,
   CrossSourceSignal,
   Evidence,
@@ -265,6 +266,7 @@ function isEvidence(value: unknown): value is Evidence {
     typeof value.related_claim === 'string' &&
     typeof value.source_url === 'string' &&
     typeof value.kind === 'string' &&
+    (value.direction === undefined || typeof value.direction === 'string') &&
     typeof value.trust === 'number' &&
     isPlainObject(value.trust_components) &&
     isStringArray(value.flags) &&
@@ -472,7 +474,7 @@ function isLedgerRunRecord(value: unknown): value is LedgerRunRecord {
     typeof value.ts === 'string' &&
     typeof value.total_cost_usd === 'number' &&
     Array.isArray(value.calls) &&
-    (value.coin === undefined || typeof value.coin === 'string') &&
+    (value.coin === undefined || value.coin === null || typeof value.coin === 'string') &&
     (value.question_type === undefined || typeof value.question_type === 'string') &&
     (value.offline === undefined || typeof value.offline === 'boolean')
   )
@@ -490,6 +492,20 @@ export function isCostsData(value: unknown): value is CostsData {
   if (!Object.values(value.by_model_detail).every(isCostModelDetail)) return false
   if (!Array.isArray(value.runs)) return false
   if (!value.runs.every(isLedgerRunRecord)) return false
+  return true
+}
+
+// ── /api/carbon ──────────────────────────────────────────────────────────
+
+export function isCarbonData(value: unknown): value is CarbonData {
+  if (!isPlainObject(value)) return false
+  if (typeof value.total_tokens !== 'number') return false
+  if (typeof value.total_estimated_kwh !== 'number') return false
+  if (typeof value.total_estimated_co2e_g !== 'number') return false
+  if (typeof value.total_estimated_co2e_kg !== 'number') return false
+  if (typeof value.call_count !== 'number') return false
+  if (typeof value.methodology !== 'string') return false
+  if (typeof value.is_estimate !== 'boolean') return false
   return true
 }
 

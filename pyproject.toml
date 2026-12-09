@@ -22,11 +22,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+manual = ["psycopg[binary]==3.2.13"]
 # #91 CI 品質閘：pytest-cov 讓 `[tool.pytest.ini_options].addopts` 的 --cov 生效。
 # CI（.github/workflows/ci.yml）以 `pip install -e ".[dev]"` 安裝後直接跑 `pytest`，
 # 若這裡沒帶 pytest-cov，addopts 的 --cov 會讓 pytest 報「unrecognized arguments」
 # → CI 直接變紅。故新增 pytest-cov 是覆蓋率閘的必要相依。
 dev = [
+    "psycopg[binary]==3.2.13",  # manual PostgreSQL repository contract tests
     "pytest>=8",
     "moto[dynamodb]>=5",
     "pytest-cov>=5",
@@ -34,6 +36,7 @@ dev = [
     "pytest-timeout>=2,<3",
     "jsonschema>=4,<5",
     "PyYAML>=6,<7",
+    "python-docx>=1.1,<2",  # competition proposal deliverable builder
 ]
 
 [project.scripts]
@@ -48,6 +51,22 @@ version = {attr = "trustforge._version.VERSION"}
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
 testpaths = ["tests"]
+# Agent worktrees may live below the checkout and contain a second copy of the
+# test suite.  Keep pytest's standard exclusions while naming both agent roots
+# explicitly so this safety boundary remains visible if pytest defaults change.
+norecursedirs = [
+    "*.egg",
+    ".*",
+    ".Codex",
+    ".codex",
+    "_darcs",
+    "build",
+    "CVS",
+    "dist",
+    "node_modules",
+    "venv",
+    "{arch}",
+]
 # #91 CI 品質閘：覆蓋率下限。目前全倉覆蓋率約 85%，設 75% 保留充足緩衝、
 # 不會讓現有 CI（跑全倉）變紅，同時擋住「新程式碼大幅拉低覆蓋率」的回歸。
 # ⛔ --cov-fail-under 由 .githooks/pre-push 顯式傳入，不放在 addopts 中——

@@ -13,8 +13,16 @@ DAILY_CAP="${TRUSTFORGE_BEDROCK_DAILY_USD_CAP-}"
 BUDGET_BACKEND="${TRUSTFORGE_BUDGET_GUARD_BACKEND:-dynamodb}"
 CW_METRICS="${TRUSTFORGE_CW_METRICS:-1}"
 COUNTER_TABLE="${TRUSTFORGE_BUDGET_COUNTER_TABLE:-trustforge-budget-guard}"
+BEDROCK_RPS_BACKEND="${TRUSTFORGE_BEDROCK_RPS_BACKEND:-dynamodb}"
+BEDROCK_RPS_REGION="${TRUSTFORGE_BEDROCK_RPS_REGION:-us-east-1}"
+BEDROCK_RPS_TABLE="${TRUSTFORGE_BEDROCK_RPS_TABLE:-competition-trustforge-team11-budget}"
 LEASE_BACKEND="${TRUSTFORGE_IDEMPOTENCY_LEASE_BACKEND:-dynamodb}"
 LEASE_TABLE="${TRUSTFORGE_LEASE_TABLE:-trustforge-analyze-leases}"
+ATOMIC_BATCH_TABLE="${TRUSTFORGE_ATOMIC_BATCH_TABLE:-trustforge-multi-angle-batches}"
+ATOMIC_BATCH_CONFIG_VERSION="${TRUSTFORGE_ATOMIC_BATCH_CONFIG_VERSION:-production-v1}"
+ATOMIC_BATCH_EXCLUSIVE="${TRUSTFORGE_ATOMIC_BATCH_EXCLUSIVE:-1}"
+SHARED_ANALYSIS_DB_PATH="${TRUSTFORGE_SHARED_ANALYSIS_DB_PATH:-/var/lib/trustforge/analysis.sqlite3}"
+MULTI_ANGLE_DAILY_BUDGET_USD="${TRUSTFORGE_MULTI_ANGLE_DAILY_BUDGET_USD:-1}"
 TRAINING_DATA_DIR="${TRUSTFORGE_TRAINING_DATA_DIR:-/opt/trustforge/data/training}"
 SKILL_CHANGE_LOG_PATH="${TRUSTFORGE_SKILL_CHANGE_LOG:-/var/lib/trustforge/skill_changes.jsonl}"
 PREVIEW_ADMISSION_ENABLED="${TRUSTFORGE_PREVIEW_ADMISSION_ENABLED:-0}"
@@ -53,12 +61,32 @@ if [ -n "$MODEL" ] && ! [[ "$MODEL" =~ ^[A-Za-z0-9._:-]+$ ]]; then
   echo "[ec2] ERROR: BEDROCK_MODEL_ID contains invalid characters" >&2
   exit 1
 fi
+if [ "$BEDROCK_RPS_BACKEND" != "dynamodb" ]; then
+  echo "[ec2] ERROR: production Bedrock RPS backend must be dynamodb" >&2
+  exit 1
+fi
+if ! [[ "$BEDROCK_RPS_REGION" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]+$ ]]; then
+  echo "[ec2] ERROR: invalid TRUSTFORGE_BEDROCK_RPS_REGION" >&2
+  exit 1
+fi
+if ! [[ "$BEDROCK_RPS_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]]; then
+  echo "[ec2] ERROR: invalid TRUSTFORGE_BEDROCK_RPS_TABLE" >&2
+  exit 1
+fi
 if ! [[ "$TRAINING_DATA_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
   echo "[ec2] ERROR: TRUSTFORGE_TRAINING_DATA_DIR must be an absolute safe path" >&2
   exit 1
 fi
 if ! [[ "$SKILL_CHANGE_LOG_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "$SKILL_CHANGE_LOG_PATH" == *"/../"* ]] || [[ "$SKILL_CHANGE_LOG_PATH" == */.. ]]; then
   echo "[ec2] ERROR: TRUSTFORGE_SKILL_CHANGE_LOG must be an absolute safe path" >&2
+  exit 1
+fi
+if ! [[ "$ATOMIC_BATCH_TABLE" =~ ^[A-Za-z0-9_.-]{3,255}$ ]] ||
+   ! [[ "$ATOMIC_BATCH_CONFIG_VERSION" =~ ^[A-Za-z0-9_.-]+$ ]] ||
+   [ "$ATOMIC_BATCH_EXCLUSIVE" != "1" ] ||
+   ! [[ "$SHARED_ANALYSIS_DB_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]] ||
+   ! [[ "$MULTI_ANGLE_DAILY_BUDGET_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  echo "[ec2] ERROR: invalid atomic multi-angle production configuration" >&2
   exit 1
 fi
 if [ "$PREVIEW_ADMISSION_ENABLED" != "0" ] && [ "$PREVIEW_ADMISSION_ENABLED" != "1" ]; then
@@ -83,19 +111,31 @@ for key in "${PREVIEW_ENV_KEYS[@]}"; do
 done
 
 EXTRA_UNIT_ENV=""
-EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=TRUSTFORGE_TRAINING_DATA_DIR=${TRAINING_DATA_DIR}\n"
-EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=TRUSTFORGE_WHALE_ALERT_SSM_PARAMETER=${WHALE_ALERT_SSM_PARAMETER}\n"
-[ -n "$DAILY_CAP" ] && EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=TRUSTFORGE_BEDROCK_DAILY_USD_CAP=${DAILY_CAP}\n"
-[ -n "$TOKEN_SSM_PREFIX" ] && EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=TRUSTFORGE_TOKEN_SSM_PREFIX=${TOKEN_SSM_PREFIX}\n"
-EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=TRUSTFORGE_BUDGET_GUARD_BACKEND=${BUDGET_BACKEND}\n"
-EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=TRUSTFORGE_BUDGET_COUNTER_TABLE=${COUNTER_TABLE}\n"
-EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=TRUSTFORGE_CW_METRICS=${CW_METRICS}\n"
-EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=TRUSTFORGE_IDEMPOTENCY_LEASE_BACKEND=${LEASE_BACKEND}\n"
-EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=TRUSTFORGE_LEASE_TABLE=${LEASE_TABLE}\n"
-EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=TRUSTFORGE_PREVIEW_ADMISSION_ENABLED=${PREVIEW_ADMISSION_ENABLED}\n"
+append_unit_env() {
+  printf -v EXTRA_UNIT_ENV '%s%s\n' "$EXTRA_UNIT_ENV" "$1"
+}
+
+append_unit_env "Environment=TRUSTFORGE_TRAINING_DATA_DIR=${TRAINING_DATA_DIR}"
+append_unit_env "Environment=TRUSTFORGE_WHALE_ALERT_SSM_PARAMETER=${WHALE_ALERT_SSM_PARAMETER}"
+[ -n "$DAILY_CAP" ] && append_unit_env "Environment=TRUSTFORGE_BEDROCK_DAILY_USD_CAP=${DAILY_CAP}"
+[ -n "$TOKEN_SSM_PREFIX" ] && append_unit_env "Environment=TRUSTFORGE_TOKEN_SSM_PREFIX=${TOKEN_SSM_PREFIX}"
+append_unit_env "Environment=TRUSTFORGE_BUDGET_GUARD_BACKEND=${BUDGET_BACKEND}"
+append_unit_env "Environment=TRUSTFORGE_BUDGET_COUNTER_TABLE=${COUNTER_TABLE}"
+append_unit_env "Environment=TRUSTFORGE_BEDROCK_RPS_BACKEND=${BEDROCK_RPS_BACKEND}"
+append_unit_env "Environment=TRUSTFORGE_BEDROCK_RPS_REGION=${BEDROCK_RPS_REGION}"
+append_unit_env "Environment=TRUSTFORGE_BEDROCK_RPS_TABLE=${BEDROCK_RPS_TABLE}"
+append_unit_env "Environment=TRUSTFORGE_CW_METRICS=${CW_METRICS}"
+append_unit_env "Environment=TRUSTFORGE_IDEMPOTENCY_LEASE_BACKEND=${LEASE_BACKEND}"
+append_unit_env "Environment=TRUSTFORGE_LEASE_TABLE=${LEASE_TABLE}"
+append_unit_env "Environment=TRUSTFORGE_ATOMIC_BATCH_TABLE=${ATOMIC_BATCH_TABLE}"
+append_unit_env "Environment=TRUSTFORGE_ATOMIC_BATCH_CONFIG_VERSION=${ATOMIC_BATCH_CONFIG_VERSION}"
+append_unit_env "Environment=TRUSTFORGE_ATOMIC_BATCH_EXCLUSIVE=${ATOMIC_BATCH_EXCLUSIVE}"
+append_unit_env "Environment=TRUSTFORGE_SHARED_ANALYSIS_DB_PATH=${SHARED_ANALYSIS_DB_PATH}"
+append_unit_env "Environment=TRUSTFORGE_MULTI_ANGLE_DAILY_BUDGET_USD=${MULTI_ANGLE_DAILY_BUDGET_USD}"
+append_unit_env "Environment=TRUSTFORGE_PREVIEW_ADMISSION_ENABLED=${PREVIEW_ADMISSION_ENABLED}"
 for key in "${PREVIEW_ENV_KEYS[@]}"; do
   value="${!key-}"
-  [ -n "$value" ] && EXTRA_UNIT_ENV="${EXTRA_UNIT_ENV}Environment=${key}=${value}\n"
+  [ -n "$value" ] && append_unit_env "Environment=${key}=${value}"
 done
 
 ssm_env_cmd() {
@@ -107,8 +147,9 @@ ssm_env_cmd() {
   fi
 }
 
-UNIT_ENV_RECONCILE_CMDS="$(ssm_env_cmd TRUSTFORGE_ADMIN_TOKEN "")$(ssm_env_cmd TRUSTFORGE_LIVE_TOKEN "")$(ssm_env_cmd TRUSTFORGE_BEDROCK_DAILY_USD_CAP "$DAILY_CAP")$(ssm_env_cmd TRUSTFORGE_TOKEN_SSM_PREFIX "$TOKEN_SSM_PREFIX")$(ssm_env_cmd TRUSTFORGE_BUDGET_GUARD_BACKEND "$BUDGET_BACKEND")$(ssm_env_cmd TRUSTFORGE_BUDGET_COUNTER_TABLE "$COUNTER_TABLE")$(ssm_env_cmd TRUSTFORGE_CW_METRICS "$CW_METRICS")$(ssm_env_cmd TRUSTFORGE_IDEMPOTENCY_LEASE_BACKEND "$LEASE_BACKEND")$(ssm_env_cmd TRUSTFORGE_LEASE_TABLE "$LEASE_TABLE")"
+UNIT_ENV_RECONCILE_CMDS="$(ssm_env_cmd TRUSTFORGE_ADMIN_TOKEN "")$(ssm_env_cmd TRUSTFORGE_LIVE_TOKEN "")$(ssm_env_cmd TRUSTFORGE_BEDROCK_DAILY_USD_CAP "$DAILY_CAP")$(ssm_env_cmd TRUSTFORGE_TOKEN_SSM_PREFIX "$TOKEN_SSM_PREFIX")$(ssm_env_cmd TRUSTFORGE_BUDGET_GUARD_BACKEND "$BUDGET_BACKEND")$(ssm_env_cmd TRUSTFORGE_BUDGET_COUNTER_TABLE "$COUNTER_TABLE")$(ssm_env_cmd TRUSTFORGE_BEDROCK_RPS_BACKEND "$BEDROCK_RPS_BACKEND")$(ssm_env_cmd TRUSTFORGE_BEDROCK_RPS_REGION "$BEDROCK_RPS_REGION")$(ssm_env_cmd TRUSTFORGE_BEDROCK_RPS_TABLE "$BEDROCK_RPS_TABLE")$(ssm_env_cmd TRUSTFORGE_CW_METRICS "$CW_METRICS")$(ssm_env_cmd TRUSTFORGE_IDEMPOTENCY_LEASE_BACKEND "$LEASE_BACKEND")$(ssm_env_cmd TRUSTFORGE_LEASE_TABLE "$LEASE_TABLE")"
 UNIT_ENV_RECONCILE_CMDS="${UNIT_ENV_RECONCILE_CMDS}$(ssm_env_cmd TRUSTFORGE_PREVIEW_ADMISSION_ENABLED "$PREVIEW_ADMISSION_ENABLED")"
+UNIT_ENV_RECONCILE_CMDS="${UNIT_ENV_RECONCILE_CMDS}$(ssm_env_cmd TRUSTFORGE_ATOMIC_BATCH_TABLE "$ATOMIC_BATCH_TABLE")$(ssm_env_cmd TRUSTFORGE_ATOMIC_BATCH_CONFIG_VERSION "$ATOMIC_BATCH_CONFIG_VERSION")$(ssm_env_cmd TRUSTFORGE_ATOMIC_BATCH_EXCLUSIVE "$ATOMIC_BATCH_EXCLUSIVE")$(ssm_env_cmd TRUSTFORGE_SHARED_ANALYSIS_DB_PATH "$SHARED_ANALYSIS_DB_PATH")$(ssm_env_cmd TRUSTFORGE_MULTI_ANGLE_DAILY_BUDGET_USD "$MULTI_ANGLE_DAILY_BUDGET_USD")"
 for key in "${PREVIEW_ENV_KEYS[@]}"; do
   UNIT_ENV_RECONCILE_CMDS="${UNIT_ENV_RECONCILE_CMDS}$(ssm_env_cmd "$key" "${!key-}")"
 done
@@ -255,7 +296,7 @@ REGION="$REGION" TRUSTFORGE_EC2_ROLE="$ROLE" \
   ./deploy/setup_whale_alert_ssm.sh
 
 aws iam put-role-policy --role-name "$ROLE" --policy-name trustforge-cloudwatch \
-  --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[\"Effect\":\"Allow\",\"Action\":\"cloudwatch:PutMetricData\",\"Resource\":\"*\"]}" >/dev/null
+  --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"cloudwatch:PutMetricData\",\"Resource\":\"*\"}]}" >/dev/null
 
 aws iam put-role-policy --role-name "$ROLE" --policy-name trustforge-dynamodb \
   --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[
@@ -274,8 +315,19 @@ if ! "$(dirname "$0")/setup_budget_guard_dynamodb.sh"; then
   echo "[ec2] ERROR: budget guard setup failed" >&2
   exit 1
 fi
+if ! TRUSTFORGE_BEDROCK_RPS_REGION="$BEDROCK_RPS_REGION" \
+  TRUSTFORGE_BEDROCK_RPS_TABLE="$BEDROCK_RPS_TABLE" \
+  bash "$(dirname "$0")/setup_bedrock_rps_iam.sh"; then
+  echo "[ec2] ERROR: canonical Bedrock RPS gate IAM/setup failed" >&2
+  exit 1
+fi
 if ! "$(dirname "$0")/setup_idempotency_lease_dynamodb.sh"; then
   echo "[ec2] ERROR: idempotency lease setup failed" >&2
+  exit 1
+fi
+if ! REGION="$REGION" TRUSTFORGE_ATOMIC_BATCH_TABLE="$ATOMIC_BATCH_TABLE" \
+  TRUSTFORGE_EC2_ROLE="$ROLE" "$(dirname "$0")/setup_atomic_batch_dynamodb.sh"; then
+  echo "[ec2] ERROR: atomic multi-angle authority setup failed" >&2
   exit 1
 fi
 if ! aws dynamodb describe-table --region "$REGION" --table-name "$LEASE_TABLE" >/dev/null 2>&1; then
@@ -491,6 +543,7 @@ UNIT3
 systemctl daemon-reload
 systemctl enable --now trustforge.service
 systemctl enable --now fetch-scheduler.timer
+TRUSTFORGE_BEDROCK_RPS_BACKEND=${BEDROCK_RPS_BACKEND} TRUSTFORGE_BEDROCK_RPS_REGION=${BEDROCK_RPS_REGION} TRUSTFORGE_BEDROCK_RPS_TABLE=${BEDROCK_RPS_TABLE} bash /opt/trustforge/deploy/install_hermes_scheduler.sh
 EOF
 
 IID=$(aws ec2 run-instances --region "$REGION" --instance-type "$INSTANCE_TYPE" \

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 
 import pytest
 
@@ -215,6 +216,7 @@ def test_run_default_no_new_env_behaves_byte_identical(monkeypatch):
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="off",
+        run_scope_id="test-budget-guard-run",
     )
     assert len(captured) == 1
     assert captured[0] == {"offline": True, "stance_offline": True}
@@ -242,6 +244,7 @@ def test_run_daily_cap_hit_forces_bedrock_mode_to_full_offline_abstain(monkeypat
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="bedrock",
+        run_scope_id="test-budget-guard-bedrock",
     )
     assert captured[0] == {"offline": True, "stance_offline": True}
     assert any("今日 Bedrock 預算已達上限" in s for s in report.limits)
@@ -267,6 +270,7 @@ def test_run_daily_cap_hit_forces_online_stance_abstain_in_real_off_mode(monkeyp
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="off",
+        run_scope_id="test-budget-guard-run",
     )
     assert captured[0] == {"offline": True, "stance_offline": True}
     assert any("今日 Bedrock 預算已達上限" in s for s in report.limits)
@@ -292,9 +296,62 @@ def test_run_daily_cap_not_hit_but_switch_off_stays_fully_offline_no_note(monkey
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="off",
+        run_scope_id="test-budget-guard-run",
     )
     assert captured[0] == {"offline": True, "stance_offline": True}
     assert not any("線上深度分析" in s for s in report.limits)
+
+
+def test_run_retains_shared_reservation_when_durable_ledger_commit_fails(monkeypatch):
+    monkeypatch.setenv("TRUSTFORGE_BUDGET_GUARD_BACKEND", "dynamodb")
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "anthropic.claude-haiku-4-5-20251001-v1:0")
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+    monkeypatch.setattr(pl, "narrative_model_priced", lambda: True)
+    monkeypatch.setattr(pl, "collect", _fake_collect)
+    monkeypatch.setattr(pl, "try_reserve_request_budget", lambda: 0.05)
+    retained = []
+    released = []
+    monkeypatch.setattr(pl, "mark_reservation_accounting_uncertain", retained.append)
+    monkeypatch.setattr(pl, "release_request_budget", released.append)
+
+    def fake_pipeline(*args, ledger_persistence_observer=None, **kwargs):
+        ledger_persistence_observer(False, 0.01)
+        return object(), []
+
+    monkeypatch.setattr(pl, "run_agent_pipeline", fake_pipeline)
+    monkeypatch.setattr(pl, "_apply_report_policy", lambda *args, **kwargs: None)
+
+    pl.run(
+        "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,
+        data_mode="live", llm_mode="bedrock",
+    )
+
+    assert retained == [0.05]
+    assert released == []
+
+
+def test_run_retains_reservation_when_pipeline_raises_before_ledger_receipt(monkeypatch):
+    monkeypatch.setenv("TRUSTFORGE_BUDGET_GUARD_BACKEND", "dynamodb")
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+    monkeypatch.setattr(pl, "narrative_model_priced", lambda: True)
+    monkeypatch.setattr(pl, "collect", _fake_collect)
+    monkeypatch.setattr(pl, "try_reserve_request_budget", lambda: 0.05)
+    retained = []
+    released = []
+    monkeypatch.setattr(pl, "mark_reservation_accounting_uncertain", retained.append)
+    monkeypatch.setattr(pl, "release_request_budget", released.append)
+    monkeypatch.setattr(
+        pl, "run_agent_pipeline", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("after spend"))
+    )
+
+    with pytest.raises(RuntimeError, match="after spend"):
+        pl.run(
+            "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,
+            data_mode="live", llm_mode="bedrock",
+        )
+
+    assert retained == [0.05]
+    assert released == []
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +377,7 @@ def test_run_online_stance_activates_when_switch_on_and_cap_not_exceeded(monkeyp
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="off",
+        run_scope_id="test-budget-guard-run",
     )
     # 敘事仍離線（$0），但 stance 判斷改成非離線（可能打真 Bedrock）——
     # 本測試資料無候選配對，不會真的觸發呼叫，只驗證「旗標決策」正確。
@@ -347,7 +405,7 @@ def test_run_force_stance_offline_degrades_even_when_switch_on_and_cap_not_excee
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="off",
-        force_stance_offline=True,
+        force_stance_offline=True, run_scope_id="test-budget-guard-force-offline",
     )
     assert captured[0] == {"offline": True, "stance_offline": True}
     assert any("本 IP 線上分析請求過於頻繁" in s for s in report.limits)
@@ -375,7 +433,7 @@ def test_run_comparison_propagates_force_stance_offline_to_both_coins(monkeypatc
 
     pl.run_comparison(
         "BTC", "ETH", "比較 BTC 與 ETH", data_mode="live", llm_mode="off",
-        force_stance_offline=True,
+        force_stance_offline=True, run_scope_id="test-budget-guard-cmp",
     )
     assert len(captured) == 2
     assert all(c == {"offline": True, "stance_offline": True} for c in captured)
@@ -550,3 +608,29 @@ def test_budget_reservation_backend_public_semantics(monkeypatch, raw, expected)
     else:
         monkeypatch.setenv("TRUSTFORGE_BUDGET_GUARD_BACKEND", raw)
     assert bg.budget_reservation_backend() == expected
+
+
+def test_unified_reservation_settlement_is_atomic_and_exact():
+    calls: list[tuple[object, Decimal]] = []
+
+    class Authority:
+        def settle(self, token, actual_cost):
+            calls.append((token, actual_cost))
+            return True
+
+    token = object()
+    lease = bg._UnifiedBudgetLease(0.05, token, Authority())
+
+    assert bg.settle_request_budget(lease, 0.0002, backend="dynamodb") is True
+    assert calls == [(token, Decimal("0.0002"))]
+
+
+@pytest.mark.parametrize("actual_cost", [-0.1, 0.051, math.inf, math.nan])
+def test_unified_reservation_rejects_invalid_settlement(actual_cost):
+    class Authority:
+        def settle(self, *_args):
+            raise AssertionError("invalid settlement must not reach authority")
+
+    lease = bg._UnifiedBudgetLease(0.05, object(), Authority())
+
+    assert bg.settle_request_budget(lease, actual_cost) is False

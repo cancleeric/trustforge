@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from urllib.error import HTTPError
 
 import pytest
 
@@ -151,6 +152,22 @@ def test_whale_connector_uses_controlled_secret_resolver(monkeypatch):
     assert "api_key=controlled-whale-key-123456" in observed["url"]
 
 
+def test_whale_http_error_is_sanitized_without_key_or_exception_chain(monkeypatch):
+    secret = "controlled-whale-key-123456"
+    monkeypatch.setattr(whale_trades, "resolve_api_key", lambda: (secret, "environment"))
+
+    def fail(url, extra_headers=None):
+        raise HTTPError(url, 429, "Too Many Requests", {}, None)
+
+    monkeypatch.setattr(whale_trades, "_fetch_url", fail)
+    with pytest.raises(RuntimeError, match=r"^Whale Alert request failed: HTTP 429") as caught:
+        whale_trades.WhaleAlertSource().fetch("", coin="BTC")
+
+    assert secret not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ is True
+
+
 def test_ssm_parameter_not_found_falls_back_to_env(monkeypatch):
     """P1#2：SSM 參數已設（非空）但尚未建立（ParameterNotFound）= 遷移中，
     应回落 env（保既有安裝升級後不靜默斷料），而非 unavailable。"""
@@ -184,6 +201,29 @@ def test_ssm_non_parameter_not_found_error_fails_closed(monkeypatch):
     whale_alert_secret.invalidate_cache()
 
     assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+
+
+def test_cached_ssm_key_is_rechecked_within_revocation_window(monkeypatch):
+    """A separate ingestion process cannot retain a cleared key for five minutes."""
+    fake = FakeSSM()
+    fake.value = "cached-whale-key-1234567890"
+    now = [100.0]
+    monkeypatch.setattr(whale_alert_secret, "_ssm_client", lambda: fake)
+    monkeypatch.setattr(whale_alert_secret.time, "monotonic", lambda: now[0])
+    monkeypatch.setenv(
+        "TRUSTFORGE_WHALE_ALERT_SSM_PARAMETER", "/trustforge/test/whale-alert-api-key"
+    )
+    monkeypatch.delenv("TRUSTFORGE_WHALE_ALERT_API_KEY_FILE", raising=False)
+    monkeypatch.delenv("WHALE_ALERT_API_KEY", raising=False)
+    whale_alert_secret.invalidate_cache()
+
+    assert whale_alert_secret.resolve_api_key() == (fake.value, "ssm")
+    fake.value = None  # another process/admin deleted the parameter
+    now[0] += whale_alert_secret._CACHE_TTL_SECONDS - 0.01
+    assert whale_alert_secret.resolve_api_key()[0] is not None
+    now[0] += 0.02
+    assert whale_alert_secret.resolve_api_key() == (None, "unconfigured")
+    assert whale_alert_secret._CACHE_TTL_SECONDS <= 15.0
 
 
 def test_put_api_key_raises_when_round_trip_drifts(monkeypatch):

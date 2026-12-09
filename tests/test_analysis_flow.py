@@ -26,6 +26,20 @@ ROOT = Path(__file__).resolve().parents[1]
 _PRICED_MODEL_ID = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 
 
+def test_default_flow_path_uses_shared_production_projection(tmp_path, monkeypatch):
+    shared = tmp_path / "analysis.sqlite3"
+    monkeypatch.setenv("TRUSTFORGE_SHARED_ANALYSIS_DB_PATH", str(shared))
+    assert analysis_flow_module._db_path() == shared
+    with AnalysisFlow() as flow:
+        assert flow.path == shared
+
+
+def test_default_flow_path_rejects_relative_shared_projection(monkeypatch):
+    monkeypatch.setenv("TRUSTFORGE_SHARED_ANALYSIS_DB_PATH", "relative.sqlite3")
+    with pytest.raises(ValueError, match="must be absolute"):
+        analysis_flow_module._db_path()
+
+
 def _docs() -> list[Document]:
     now = time.time()
     return [
@@ -1013,6 +1027,7 @@ def _claim_extraction_package() -> dict:
         "docs": _docs(),
         "log": ExecutionLog(run_id="test-run"),
         "job": {
+            "job_id": "test-job-id",
             "mode": "risk",
             "question": "BTC 近期風險？",
             "coin": "BTC",
@@ -1160,7 +1175,7 @@ def test_evidence_assembly_rechecks_gate_and_can_flip_to_offline_when_cap_hits_b
 
     def _fake_build_report(question, coin, qtype, brief, *, client, log, stance_fn, scored,
                            kernel_judgment,
-                           locale="zh-Hant"):
+                           locale="zh-Hant", run_scope_id=""):
         captured["offline_at_call"] = client.offline
         return {"report": "stub"}, {"evidence": "stub"}
 

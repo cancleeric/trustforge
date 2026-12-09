@@ -14,7 +14,8 @@ def _run(coin="BTC", query="分析 BTC 過去兩週市場狀況", qtype=Question
     brief = aggregate(score(extract_claims(docs), now=now), query)
     log = ExecutionLog(now_fn=lambda: 1000.0)
     return build_report(query, coin, qtype, brief,
-                        client=BedrockClient(offline=True), log=log, now_fn=lambda: 1000.0)
+                        client=BedrockClient(offline=True), log=log, now_fn=lambda: 1000.0,
+                        run_scope_id="test-report")
 
 
 def test_report_has_required_sections():
@@ -36,6 +37,13 @@ def test_evidence_has_official_fields():
         for fld in ("source", "fetched_at", "content_reference", "related_claim"):
             assert fld in d, f"Evidence 缺官方欄位 {fld}"
         assert d["content_reference"], "content_reference 不可空"
+
+
+def test_evidence_carries_claim_direction_for_dashboard():
+    """Phase 0 dashboard trust averages use the scored claim direction verbatim."""
+    _, evidence = _run()
+    assert evidence
+    assert all(e.direction in {"bullish", "bearish", "neutral"} for e in evidence)
 
 
 def test_price_evidence_is_traceable():

@@ -1,0 +1,13 @@
+**
+!src/
+!src/trustforge_core/
+!src/trustforge_core/**
+!src/trustforge/
+!src/trustforge/__init__.py
+!src/trustforge/_version.py
+!src/trustforge/manual_web.py
+!src/trustforge/manual_client.py
+!src/trustforge/manual_service.py
+!src/trustforge/manual_postgres.py
+**/__pycache__/
+**/*.pyc
