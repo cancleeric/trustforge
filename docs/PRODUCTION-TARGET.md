@@ -33,6 +33,7 @@ repo 同時有兩套可部署實作，**只有 B 是產品**：
 
 ## 正式產品（B）的 GCP 服務拓樸
 
+> 完整系統架構圖與資料流見 [`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
 > ⚠️ 三服務的**正式定義與名稱以 Eric 拍板為準**；下表為依 repo 架構推定，待確認後補上精確 image／env／IAM。
 
 完整產品在 Cloud Run 為三服務：
