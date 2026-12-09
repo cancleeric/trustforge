@@ -22,7 +22,7 @@
 
 Backend候選：`deploy/Dockerfile.gcp`，由repo根目錄作build context，只包含kernel與manual模組，使用非root帳號。依賴固定為官方PyPI已有的 `psycopg[binary]==3.2.13`；不安裝完整舊應用與AWS SDK。Frontend以獨立映像提供同源proxy。
 
-Backend 的 `PORT` 預設 8080。`TRUSTFORGE_PUBLIC_ORIGIN` 必須設定為前端的精確 HTTPS origin，缺少或與瀏覽器序列化格式不一致時 API 拒絕啟動。代理保留 Origin 與 Sec-Fetch-Site。CLI 保留無 Origin 的呼叫路徑。由部署將 SecretRef 掛載成 DSN 檔案，並把檔案路徑設定為 `TRUSTFORGE_DATABASE_DSN_FILE`。Secret 明文只由 API 容器讀取。
+Backend 的 `PORT` 預設 8080。`TRUSTFORGE_PUBLIC_ORIGIN` 必須設定為前端的精確 HTTPS origin，缺少或與瀏覽器序列化格式不一致時 API 拒絕啟動。代理保留 Origin 與 Sec-Fetch-Site。CLI 保留無 Origin 的呼叫路徑。資料庫連線採「密碼才進 Secret」原則：由部署將只含密碼的 SecretRef 掛載成檔案，路徑設為 `TRUSTFORGE_DATABASE_PASSWORD_FILE`；非機密的連線參數以環境變數提供——`TRUSTFORGE_DATABASE_HOST`（Cloud SQL 為 `/cloudsql/<connection-name>` socket 目錄）、`TRUSTFORGE_DATABASE_PORT`（選填，預設 5432）；dbname 與 user 由 runtime 身分契約固定為 `trustforge_db`／`trustforge_app`，不接受環境覆寫。密碼明文只由 API 容器讀取。
 
 Web 容器的 `BACKEND_URL` 使用私有 API 的 Cloud Run 服務 HTTPS origin（無尾端斜線或路徑）。部署使用專用 Web service account，僅對該 API 服務授予 Cloud Run Invoker。Web 以該帳號向 Cloud Run metadata 取得短效 ID token，audience 為 API origin。公開的 Web 只代理上述四個 API 操作，CLI 也以 Web HTTPS origin 呼叫。部署後從 Web 和 CLI 驗證手動流程，並確認未授權的直接 API 請求被拒絕。[Cloud Run 服務間認證](https://docs.cloud.google.com/run/docs/authenticating/service-to-service)
 
