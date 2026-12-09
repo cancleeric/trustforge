@@ -1,5 +1,7 @@
 # GCP 手動驗證切片
 
+> ⚠️ **範圍澄清（2026-12-09）**：本文描述的是「manual 人工評分子集」的階段性發布，**不是 TrustForge 正式產品**。正式產品是 Hermes Dashboard 完整應用（見 [`docs/PRODUCTION-TARGET.md`](PRODUCTION-TARGET.md)）。照本文部署＝部署 manual demo，非產品上線。
+
 此入口重用 TrustForge 的 deterministic Trust Kernel，僅評分**人工提供且未獨立驗證**的證據。分數不是價格預測準確率、投資建議或事實查核結論。LLM、抓取、排程、背景分析、升級與既有 Hermes 工作流程均不啟動；本切片不代表 AWS 存量已搬遷。
 
 ## 三個入口

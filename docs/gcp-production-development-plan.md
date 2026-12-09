@@ -1,5 +1,7 @@
 # TrustForge GCP 生產部署開發計畫
 
+> ⚠️ **範圍澄清（2026-12-09）**：本文描述的是「manual 人工評分子集」的階段性發布，**不是 TrustForge 正式產品**。正式產品是 Hermes Dashboard 完整應用（見 [`docs/PRODUCTION-TARGET.md`](PRODUCTION-TARGET.md)）。照本文部署＝部署 manual demo，非產品上線。
+
 2026-12-04。依據 [生產部署缺件分析](gcp-production-gap-analysis.md)，以 GitHub [#1475](https://github.com/cancleeric/trustforge/issues/1475) 作為母工單。產品來源候選為 v0.27.52。hAuth 的原始開發及部署紀錄繼續由內部 hAuth #1109 與草稿 PR #1111 管理。
 
 ## 交付範圍與順序
