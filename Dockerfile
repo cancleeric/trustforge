@@ -6,6 +6,8 @@ COPY pyproject.toml ./
 COPY src ./src
 COPY data ./data
 COPY demo ./demo
+# baseline policy artifacts（skills/hermes/<family>/*.json）——analyze 需 baseline，缺則 fail-closed
+COPY skills ./skills
 # 第三輪 AI 友善：`GET /api/openapi.yaml`／`GET /llms.txt` 是純讀檔回傳（見
 # `src/trustforge/web.py::_handle_openapi_spec`/`_handle_llms_txt`），容器內
 # 必須帶這兩份檔案，否則兩端點在部署環境會 404。只帶 `docs/api`（實際被
