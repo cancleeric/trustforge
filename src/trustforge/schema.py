@@ -192,6 +192,15 @@ class Report:
     # representative_idx, member_indices, trend, value_range, latest_value。
     # None 代表未計算聚合（舊呼叫端/既有測試不受影響），向後相容。
     evidence_groups: list[dict] | None = None
+    # #1426 血緣 dark fields：商用報告可回溯到 run（job）、snapshot、scoring
+    # version 與 Evidence ids。預設空值，純 additive——舊 `Report(...)` 建構
+    # 與舊 payload 反序列化不受影響；由 `analysis_flow._stage_report_delivery`
+    # 在持久化時經 `report_lineage.attach_report_lineage` 蓋章，商用報告另以
+    # `report_lineage.require_report_lineage` 強制四項齊備才可發佈。
+    run_id: str = ""
+    snapshot_id: str = ""
+    scoring_version: str = ""
+    evidence_ids: list[str] = field(default_factory=list)
 
     def confidence_label(self) -> str:
         """三態優先於純數字分桶：abstain/低信心用結構化狀態直接標示，避免

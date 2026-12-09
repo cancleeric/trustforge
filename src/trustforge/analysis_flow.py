@@ -57,6 +57,7 @@ from .formal_run_idempotency import (
 from .ingestion.base import collect
 from .ingestion.cache import doc_from_dict, doc_to_dict
 from .ledger import append_run
+from .report_lineage import attach_report_lineage, extract_evidence_ids
 from .schema import COIN_POOL, QuestionType, iso_utc
 from .trust.scoring import build_stance_fn
 
@@ -632,6 +633,15 @@ class AnalysisFlow:
             try:
                 conn.execute(
                     f"PRAGMA busy_timeout={2000 if self.readonly else 10000}"
+                )
+                # 雙後端 SQL 以 postgres 拼法為準（#1517 將 MAX 改為 GREATEST）；
+                # sqlite 無內建 GREATEST，註冊等價純量函式（PG 語意：略過 NULL，
+                # 全 NULL 才回 NULL）讓同一條 SQL 在 sqlite 測試路徑也能執行。
+                conn.create_function(
+                    "GREATEST", -1,
+                    lambda *args: max(
+                        (a for a in args if a is not None), default=None
+                    ),
                 )
                 if not self.readonly:
                     # ThreadingHTTPServer may construct several flow instances
@@ -3656,6 +3666,15 @@ class AnalysisFlow:
                        ),
                    )}
         payload["report"]["memory_lineage"] = memory_counts
+        # #1426：持久化前蓋上血緣章——報告可回溯 run（job）、snapshot、
+        # scoring version 與 Evidence ids；商用發佈另以
+        # `report_lineage.require_report_lineage` 強制齊備。
+        attach_report_lineage(
+            payload["report"],
+            run_id=job["job_id"],
+            snapshot_id=job["snapshot_id"],
+            evidence_ids=extract_evidence_ids(evidence),
+        )
         now = time.time()
         self._conn().execute("BEGIN IMMEDIATE")
         try:
