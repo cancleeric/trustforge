@@ -2,11 +2,14 @@
 -- 前置：gcp-1475 已建 trustforge schema + 三層角色（owner/app/readonly）。
 -- 單一交易，失敗全回滾，可同材料安全重跑（pre-check 會擋半成品）。
 -- 以 DBA（postgres）經 cloud-sql-proxy 執行；additive-only。
--- app 身分（trustforge_app）連線用；owner 持有物件；readonly 唯讀。
 
 BEGIN;
 
--- ══ 1/3：connector_cache（cache backend；web 讀、排程/worker 寫，跨實例共享）══
+-- ══ 0/4：執行身分（postgres，Cloud SQL 非真正 superuser）需為 schema owner 角色
+--         成員，才能在 trustforge schema 建表 + ALTER OWNER；臨時會籍，data-check 收回。
+GRANT trustforge_owner_role TO postgres;
+
+-- ══ 1/4：connector_cache（cache backend；web 讀、排程/worker 寫，跨實例共享）══
 CREATE TABLE trustforge.connector_cache (
     source_id  TEXT             NOT NULL,
     coin       TEXT             NOT NULL,
@@ -17,7 +20,7 @@ CREATE TABLE trustforge.connector_cache (
 );
 CREATE INDEX idx_connector_cache_fetched_at ON trustforge.connector_cache (fetched_at);
 
--- ══ 2/3：cost_ledger（成本帳本；append-only，sequence 排序、run_id 冪等）══
+-- ══ 2/4：cost_ledger（成本帳本；append-only，sequence 排序、run_id 冪等）══
 CREATE TABLE trustforge.cost_ledger (
     sequence     BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     run_id       TEXT   NOT NULL UNIQUE,
@@ -25,10 +28,11 @@ CREATE TABLE trustforge.cost_ledger (
     payload_json JSONB  NOT NULL
 );
 
--- ══ 3/3：三層授權（沿用 gcp-1475 角色）══
+-- ══ 3/4：擁有權收攏到 owner_role ══
 ALTER TABLE trustforge.connector_cache OWNER TO trustforge_owner_role;
 ALTER TABLE trustforge.cost_ledger     OWNER TO trustforge_owner_role;
 
+-- ══ 4/4：三層授權 ══
 -- app：cache 需 SELECT/INSERT/UPDATE（upsert）；ledger 需 SELECT/INSERT（append）
 GRANT SELECT, INSERT, UPDATE ON trustforge.connector_cache TO trustforge_app_role;
 GRANT SELECT, INSERT          ON trustforge.cost_ledger     TO trustforge_app_role;
@@ -36,7 +40,6 @@ GRANT SELECT, INSERT          ON trustforge.cost_ledger     TO trustforge_app_ro
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA trustforge TO trustforge_app_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA trustforge
     GRANT USAGE ON SEQUENCES TO trustforge_app_role;
-
 -- readonly：唯讀
 GRANT SELECT ON trustforge.connector_cache TO trustforge_readonly_role;
 GRANT SELECT ON trustforge.cost_ledger     TO trustforge_readonly_role;
