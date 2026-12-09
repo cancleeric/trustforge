@@ -151,6 +151,12 @@ export function createFullWebServer({ backend, root, fetchRequest = fetch }) {
     response.setHeader('X-Content-Type-Options', 'nosniff')
     response.setHeader('Referrer-Policy', 'no-referrer')
     response.setHeader('X-Frame-Options', 'DENY')
+    response.setHeader('Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+      + "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; "
+      + "frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+    response.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), payment=(), usb=()')
+    response.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
     const url = request.url
     const path = url.split('?', 1)[0]
     try {
