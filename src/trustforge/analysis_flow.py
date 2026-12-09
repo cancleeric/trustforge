@@ -577,9 +577,11 @@ def _emit_three_track_learning_on_failure(
 class AnalysisFlow:
     def __init__(self, path: str | Path | None = None, *, workers_per_stage: int = 1,
                  readonly: bool = False, atomic_batch_store=None):
+        self.backend = os.getenv("ANALYSIS_BACKEND", "sqlite").strip().lower()
+        self._pg = self.backend == "postgres"
         self.path = _db_path(path)
         self.readonly = readonly
-        if not readonly:
+        if not readonly and not self._pg:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.workers_per_stage = max(1, workers_per_stage)
         self._local = threading.local()
@@ -597,19 +599,26 @@ class AnalysisFlow:
         self._timers: list[threading.Timer] = []
         self._adopted: set[str] = set()
         self._atomic_batch_store = atomic_batch_store
-        if not readonly:
+        if not readonly and not self._pg:
             # The additive migrations below use inspect-then-ALTER. Serialize
             # construction within this process so concurrent HTTP requests
             # cannot both act on the same stale table_info result.
+            # postgres：schema 由受控 migration 預建，跳過 runtime init。
             with _SCHEMA_INIT_LOCK:
                 self._init_schema()
 
     def _readonly_store_missing(self) -> bool:
         return self.readonly and not self.path.exists()
 
-    def _conn(self) -> sqlite3.Connection:
+    def _conn(self):
         conn = getattr(self._local, "conn", None)
         if conn is None:
+            if self._pg:
+                from .pg_shim import connect_analysis_flow
+                conn = connect_analysis_flow()
+                self._local.conn = conn
+                with self._connections_lock: self._connections.append(conn)
+                return conn
             target: str | Path = self.path
             kwargs: dict[str, Any] = {}
             if self.readonly:
@@ -1752,8 +1761,12 @@ class AnalysisFlow:
         ).fetchone()
         snapshot_json = json.dumps(dict(snapshot_row), sort_keys=True)
         self._conn().execute(
-            """INSERT OR REPLACE INTO analysis_atomic_projection_queue
-               VALUES(?,?,?,?,?,?,?)""",
+            """INSERT INTO analysis_atomic_projection_queue
+               VALUES(?,?,?,?,?,?,?)
+               ON CONFLICT (batch_id) DO UPDATE SET
+                 request_json=EXCLUDED.request_json, snapshot_json=EXCLUDED.snapshot_json,
+                 locale=EXCLUDED.locale, state=EXCLUDED.state,
+                 result_json=EXCLUDED.result_json, updated_at=EXCLUDED.updated_at""",
             (
                 batch_id, request_json, snapshot_json, locale,
                 "pending_authority", None, time.time(),
@@ -2882,8 +2895,10 @@ class AnalysisFlow:
             owner_token=owner_token, state=state,
         )
         self._conn().execute(
-            """INSERT OR REPLACE INTO analysis_atomic_terminal_failures
-               VALUES(?,?,?)""",
+            """INSERT INTO analysis_atomic_terminal_failures
+               VALUES(?,?,?)
+               ON CONFLICT (job_id) DO UPDATE SET
+                 terminal_state=EXCLUDED.terminal_state, finalized_at=EXCLUDED.finalized_at""",
             (job_id, state, time.time()),
         )
         authority.settle_batch(batch_id=row["batch_id"])
@@ -3055,14 +3070,14 @@ class AnalysisFlow:
             if retry < 3:
                 self._conn().execute("UPDATE analysis_jobs SET retry_count=? WHERE job_id=?", (retry, job_id))
                 self._conn().execute(
-                    "INSERT OR REPLACE INTO analysis_retry_queue VALUES(?,?,?,?,?)",
+                    "INSERT INTO analysis_retry_queue VALUES(?,?,?,?,?) ON CONFLICT (job_id, stage) DO UPDATE SET next_retry_at=EXCLUDED.next_retry_at, attempt=EXCLUDED.attempt, error=EXCLUDED.error",
                     (job_id, stage, time.time(), retry, error),
                 )
                 self._checkpoint(job_id, stage, "queued", error=error, retry=retry)
             else:
                 job = self._job(job_id)
                 self._conn().execute(
-                    "INSERT OR REPLACE INTO analysis_dead_letters VALUES(?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO analysis_dead_letters VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT (job_id) DO UPDATE SET stage=EXCLUDED.stage, coin=EXCLUDED.coin, mode=EXCLUDED.mode, question=EXCLUDED.question, snapshot_id=EXCLUDED.snapshot_id, attempts=EXCLUDED.attempts, error=EXCLUDED.error, failed_at=EXCLUDED.failed_at",
                     (job_id, stage, job["coin"], job["mode"], job["question"], job["snapshot_id"],
                      retry, error, time.time()),
                 )
@@ -3177,7 +3192,7 @@ class AnalysisFlow:
                     delay = min(30.0, float(2 ** (retry - 1)))
                     next_retry_at = time.time() + delay
                     self._conn().execute(
-                        "INSERT OR REPLACE INTO analysis_retry_queue VALUES(?,?,?,?,?)",
+                        "INSERT INTO analysis_retry_queue VALUES(?,?,?,?,?) ON CONFLICT (job_id, stage) DO UPDATE SET next_retry_at=EXCLUDED.next_retry_at, attempt=EXCLUDED.attempt, error=EXCLUDED.error",
                         (job_id, stage, next_retry_at, retry, str(exc)[:1000]),
                     )
                     # In-process retries retain intermediate objects. After a daemon
@@ -3206,7 +3221,7 @@ class AnalysisFlow:
                                      error=str(exc)[:1000], retry=retry)
                     job = self._job(job_id)
                     self._conn().execute(
-                        "INSERT OR REPLACE INTO analysis_dead_letters VALUES(?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO analysis_dead_letters VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT (job_id) DO UPDATE SET stage=EXCLUDED.stage, coin=EXCLUDED.coin, mode=EXCLUDED.mode, question=EXCLUDED.question, snapshot_id=EXCLUDED.snapshot_id, attempts=EXCLUDED.attempts, error=EXCLUDED.error, failed_at=EXCLUDED.failed_at",
                         (job_id, stage, job["coin"], job["mode"], job["question"], job["snapshot_id"],
                          retry, str(exc)[:1000], time.time()),
                     )
@@ -3644,7 +3659,7 @@ class AnalysisFlow:
         now = time.time()
         self._conn().execute("BEGIN IMMEDIATE")
         try:
-            self._conn().execute("INSERT OR REPLACE INTO analysis_results VALUES(?,?,?,?,?,?,?,?)",
+            self._conn().execute("INSERT INTO analysis_results VALUES(?,?,?,?,?,?,?,?) ON CONFLICT (result_id) DO UPDATE SET job_id=EXCLUDED.job_id, snapshot_id=EXCLUDED.snapshot_id, coin=EXCLUDED.coin, mode=EXCLUDED.mode, question=EXCLUDED.question, payload_json=EXCLUDED.payload_json, published_at=EXCLUDED.published_at",
                                  (f"result-{job['job_id']}", job["job_id"], job["snapshot_id"], job["coin"], job["mode"], job["question"], json.dumps(payload, ensure_ascii=False), now))
             self._append_lineage(
                 "result_published", entity_type="analysis_result",
@@ -3669,7 +3684,7 @@ class AnalysisFlow:
             )
             answer = payload["report"].get("market_judgment") or "分析完成"
             self._conn().execute(
-                "INSERT OR REPLACE INTO analysis_conversation VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO analysis_conversation VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT (message_id) DO UPDATE SET coin=EXCLUDED.coin, mode=EXCLUDED.mode, role=EXCLUDED.role, content=EXCLUDED.content, question_id=EXCLUDED.question_id, job_id=EXCLUDED.job_id, snapshot_id=EXCLUDED.snapshot_id, created_at=EXCLUDED.created_at",
                 (f"message-{job['job_id']}", job["coin"], job["mode"], "hermes", answer,
                  None, job["job_id"], job["snapshot_id"], now),
             )

@@ -18,12 +18,15 @@ from typing import Any, Iterable
 _INSERT_OR_IGNORE = re.compile(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", re.IGNORECASE)
 _INSERT_OR_REPLACE = re.compile(r"\bINSERT\s+OR\s+REPLACE\s+INTO\b", re.IGNORECASE)
 _PRAGMA = re.compile(r"^\s*PRAGMA\b", re.IGNORECASE)
+_BEGIN = re.compile(r"^\s*BEGIN(\s+(IMMEDIATE|DEFERRED|EXCLUSIVE))?\s*;?\s*$", re.IGNORECASE)
 
 
 def translate_sql(sql: str) -> str:
     """Translate a sqlite-flavoured statement to postgres. Raises on OR REPLACE."""
     if _PRAGMA.match(sql):
         return ""  # no-op marker
+    if _BEGIN.match(sql):
+        return "BEGIN"  # postgres has no IMMEDIATE/DEFERRED/EXCLUSIVE
     if _INSERT_OR_REPLACE.search(sql):
         raise NotImplementedError(
             "INSERT OR REPLACE must be rewritten to explicit ON CONFLICT (pk) DO UPDATE for postgres"
@@ -32,6 +35,22 @@ def translate_sql(sql: str) -> str:
         sql = _INSERT_OR_IGNORE.sub("INSERT INTO", sql).rstrip().rstrip(";")
         sql = sql + " ON CONFLICT DO NOTHING"
     return sql.replace("?", "%s")
+
+
+def connect_analysis_flow():
+    """建立 analysis_flow 用的 PgConnection（autocommit psycopg + shim）。
+
+    連線參數走「密碼才進 secret」契約（pg_connect），dbname/user 固定
+    trustforge_db/trustforge_app。analysis_flow 用未限定表名（sqlite 無 schema），
+    故設 search_path=trustforge。schema 由受控 migration 預建。
+    """
+    from .pg_connect import connection_params_from_env
+    import psycopg
+    params = connection_params_from_env()
+    base_opts = params.get("options", "")
+    params["options"] = (base_opts + " -c search_path=trustforge").strip()
+    raw = psycopg.connect(**params, autocommit=True)
+    return PgConnection(raw)
 
 
 class PgRow:
@@ -116,10 +135,25 @@ class PgCursor:
 
 
 class PgConnection:
+    """包 psycopg 連線（需 autocommit=True）：模擬 sqlite3 isolation_level=None
+    的逐句 autocommit，並支援明確 `BEGIN`/`commit()`/`rollback()` 交易。
+    """
+
     def __init__(self, raw_conn):
         self._raw = raw_conn
+        self._in_txn = False
+
+    def _run(self, sql: str):
+        cur = self._raw.cursor()
+        cur.execute(sql)
+        return cur
 
     def execute(self, sql: str, params: Iterable = ()) -> PgCursor:
+        if _BEGIN.match(sql):
+            if not self._in_txn:
+                self._run("BEGIN")
+                self._in_txn = True
+            return PgCursor(None, noop=True)
         translated = translate_sql(sql)
         if translated == "":  # PRAGMA no-op
             return PgCursor(None, noop=True)
@@ -136,17 +170,26 @@ class PgConnection:
         return PgCursor(cur)
 
     def executescript(self, script: str) -> PgCursor:
-        # schema 由受控 migration 預建；postgres 路徑不應呼叫 executescript。
         raise NotImplementedError("executescript is sqlite-only; postgres schema is pre-created via migration")
 
     def commit(self):
-        self._raw.commit()
+        if self._in_txn:
+            self._run("COMMIT")
+            self._in_txn = False
 
     def rollback(self):
-        self._raw.rollback()
+        if self._in_txn:
+            try:
+                self._run("ROLLBACK")
+            finally:
+                self._in_txn = False
 
     def close(self):
-        self._raw.close()
+        try:
+            if self._in_txn:
+                self.rollback()
+        finally:
+            self._raw.close()
 
     def __enter__(self):
         return self
