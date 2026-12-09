@@ -16,6 +16,11 @@ Checks, against the working tree:
 Exit code: 1 when broken references or missing metadata are found
 (deterministic failures); claim candidates only warn.
 
+Known boundaries (reviewed at #1246): http(s) evidence URIs are not fetched
+(offline check); documents containing the superseded marker are excluded from
+all checks (the marker text is itself the audit trail); this script is
+manual-only today — wiring it into a push gate is a follow-up decision.
+
 Usage: python scripts/aims_consistency_check.py [--verbose]
 """
 from __future__ import annotations
@@ -30,7 +35,10 @@ AIMS = ROOT / "docs" / "aims"
 SUPERSEDED_MARK = "Status: superseded"
 
 PATH_RE = re.compile(r"`((?:docs|src|tests|scripts|qa)/[^`\s#]+)`")
-CLAIM_RE = re.compile(r"\b(certified|compliant|conforms|conformant|CE-ready)\b")
+CLAIM_RE = re.compile(
+    r"\b(certified|compliant|conforms|conformant|CE-ready)\b"
+    r"|已認證|已取得認證|已通過[^\n|]{0,12}認證|符合\s*ISO/IEC\s*42001|CE\s*標[章誌]"
+)
 GUARD_RE = re.compile(
     r"prohibit|forbidden|never|must not|not be|not-a|do not|no row|unsupported|"
     r"until|unless|without|misrepresent|disclaim|guard|trigger|any proposed|"
@@ -41,7 +49,7 @@ HEADER_FIELDS = ("Document ID", "Version / status", "Owner / approver")
 ALT_HEADER_FIELDS = (
     ("文件 ID", "Document ID:"),
     ("版本／狀態", "Version:"),
-    ("Owner／核准者", "Policy owner／核准者", "Owner:", "Owner / approver:"),
+    ("Owner／核准者", "Policy owner／核准者", "Owner:", "Owner / approver:", "| Owner |"),
 )
 
 
