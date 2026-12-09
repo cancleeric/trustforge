@@ -12,7 +12,7 @@ COPY demo ./demo
 # serve 的部分），不帶整棵 `docs/`（archive/plans/qa 等內部規劃文件不對外）。
 COPY docs/api ./docs/api
 COPY llms.txt ./llms.txt
-RUN pip install --no-cache-dir -e .
+RUN pip install --no-cache-dir -e . "psycopg[binary]==3.2.13"
 RUN useradd --system --create-home --home-dir /home/trustforge --shell /usr/sbin/nologin trustforge \
     && chown -R trustforge:trustforge /app
 
