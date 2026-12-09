@@ -3,15 +3,15 @@
 | Field | Value |
 | --- | --- |
 | Document ID | AIMS-SUPPORT-DOC-COMM-001 |
-| Version / status | 0.2-draft / draft, unapproved, non-effective |
-| Owner / approver | AIMS manager pending / approval requires Product, Security, and Compliance review plus accountable-executive sign-off (per README approval rule) |
-| Approval record / effective date | pending / not applicable (draft) |
-| Review cadence / next review | annual and on material AIMS change / set on approval |
-| Classification | internal draft |
-| Change summary / supersedes | expands issue #1242 communication matrix and document lifecycle controls / v0.1 draft |
+| Version / status | 1.0 / approved-effective |
+| Owner / approver | AIMS manager pending (operational duty remains unassigned) / approved by the accountable executive via the merge of the approval-record PR, after completed Product (gray), Security (harper), and Compliance review rounds recorded in PR #1539 |
+| Approval record / effective date | PR #1539 (review rounds + findings disposition) and its approval-record follow-up PR (executive merge = approval act) / 2026-12-09 |
+| Review cadence / next review | annual and on material AIMS change / 2027-12-09 |
+| Classification | internal |
+| Change summary / supersedes | approved after #1242 four-round review closed all P1/P2 findings / supersedes 0.2-draft |
 | Repository path | `docs/aims/05-support/document-and-communication-control.md` |
 
-This draft controls AIMS communications and documents. It prohibits unsupported public conformity claims until the relevant standard text, role classification, review findings, and authorized approvals exist.
+This document controls AIMS communications and documents. It prohibits unsupported public conformity claims until the relevant standard text, role classification, review findings, and authorized approvals exist. Approval covers this control text only — it does not certify competence, training completion, or ISO/IEC 42001 conformance, and the AIMS manager role remains unassigned.
 
 ## Communication Matrix
 

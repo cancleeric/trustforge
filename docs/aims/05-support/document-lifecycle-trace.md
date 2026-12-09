@@ -31,9 +31,9 @@ Status values follow `docs/aims/02-policy/document-control.md`; this trace defin
 | Candidate document | `docs/aims/05-support/document-and-communication-control.md` |
 | Draft evidence URI | branch `docs/1242-aims-support-closeout` (draft base commit `f9c9efad698f1e4207a013dd485bf06ae838141f`) |
 | Review request URI | https://github.com/cancleeric/trustforge/pull/1539 — reviewers: gray (product), Compliance Counsel, harper (security), and an adversarial reviewer; review findings and their dispositions are recorded in that PR body and comments |
-| Approval evidence URI | planned as a dedicated approval-record PR that flips `document-and-communication-control.md` to `approved-effective`, citing PR #1539's completed Product/Security/Compliance reviews; the executive merge of that PR is the approval act. Until it merges, the document remains `in-review` |
+| Approval evidence URI | the approval-record PR flipping `document-and-communication-control.md` to `approved-effective` (branch `docs/1242-approval-record`; exact PR URL recorded in the #1242 closeout comment), citing PR #1539's completed Product/Security/Compliance review record; the accountable executive's merge of that PR is the approval act |
 | Superseded evidence URI | pending; no superseding approved version exists |
-| Current lifecycle status | `in-review` (PR #1539 opened 2026-12-09); not approved and not effective |
+| Current lifecycle status | `approved-effective` for `document-and-communication-control.md` v1.0 as of the approval-record PR merge (2026-12-09); this trace file itself remains draft |
 
 Reviewer findings from the four #1242 review rounds were applied in the same
 branch before merge (external-claim closed list, incident clock anchoring,
