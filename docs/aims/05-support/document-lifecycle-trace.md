@@ -4,7 +4,7 @@
 | --- | --- |
 | Document ID | AIMS-SUPPORT-LIFE-TRACE-001 |
 | Version / status | 0.2-draft / draft, unapproved, non-effective |
-| Owner / approver | AIMS manager pending / CEO approval pending |
+| Owner / approver | AIMS manager pending / approval requires Product, Security, and Compliance review plus accountable-executive sign-off (per README approval rule) |
 | Approval record / effective date | pending / not applicable (draft) |
 | Review cadence / next review | annual and on supersession / set on approval |
 | Classification | internal draft |
@@ -20,7 +20,7 @@ This trace demonstrates the evidence that must exist for a real AIMS document tr
 | draft -> in review | draft version, change rationale, reviewer list, review request URI, affected document list | document owner | `in-review` |
 | in review -> approved | resolved findings, exact approved version, approval date, effective date, next review date | named approver from document metadata | `approved-effective` |
 | approved -> superseded/withdrawn | superseding document/version, superseded marker, retention path, access decision | original approver or delegated AIMS manager | `superseded` or `withdrawn` |
-| emergency correction | containment rationale, affected audience, follow-up review due date, retroactive approver | accountable executive | remains `in-review` with an `emergency-corrected` annotation until retroactively reviewed |
+| emergency correction | containment rationale, affected audience, follow-up review due date, retroactive approver | accountable executive | remains `in-review` (with a prose note that an emergency correction is pending retroactive review) |
 
 Status values follow `docs/aims/02-policy/document-control.md`; this trace defines no states of its own.
 
@@ -30,10 +30,10 @@ Status values follow `docs/aims/02-policy/document-control.md`; this trace defin
 | --- | --- |
 | Candidate document | `docs/aims/05-support/document-and-communication-control.md` |
 | Draft evidence URI | branch `docs/1242-aims-support-closeout` (draft base commit `f9c9efad698f1e4207a013dd485bf06ae838141f`) |
-| Review request URI | the #1242 closeout PR against `develop` (exact URL recorded in the issue closeout comment); reviewers: gray (product), Compliance Counsel, harper (security), and an adversarial reviewer — review findings and dispositions are recorded in that PR |
-| Approval evidence URI | pending; document remains draft until a named approver approves exact content |
+| Review request URI | https://github.com/cancleeric/trustforge/pull/1539 — reviewers: gray (product), Compliance Counsel, harper (security), and an adversarial reviewer; review findings and their dispositions are recorded in that PR body and comments |
+| Approval evidence URI | planned as a dedicated approval-record PR that flips `document-and-communication-control.md` to `approved-effective`, citing PR #1539's completed Product/Security/Compliance reviews; the executive merge of that PR is the approval act. Until it merges, the document remains `in-review` |
 | Superseded evidence URI | pending; no superseding approved version exists |
-| Current lifecycle status | `in-review` once the PR is opened; not approved and not effective |
+| Current lifecycle status | `in-review` (PR #1539 opened 2026-12-09); not approved and not effective |
 
 Reviewer findings from the four #1242 review rounds were applied in the same
 branch before merge (external-claim closed list, incident clock anchoring,
