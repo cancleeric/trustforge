@@ -1,6 +1,12 @@
 # EU AI Act／EN 18286 Overlay
 
+> Document ID: AIMS-EU-README-001
+>
+> Version: 0.1-draft
+>
 > Status: Draft — unapproved — non-effective
+>
+> Owner: Compliance Counsel (role; named assignment pending CEO)
 >
 > Parent tracking issue: #1264
 >

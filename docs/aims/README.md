@@ -1,5 +1,12 @@
 # TrustForge AIMS 治理文件
 
+| Field | Value |
+| --- | --- |
+| Document ID | AIMS-README-001 |
+| Version / status | 0.2-draft / draft, unapproved, non-effective |
+| Owner / approver | AIMS manager pending / accountable executive approval pending |
+
+
 | 欄位 | 值 |
 |---|---|
 | 文件 ID | AIMS-INDEX-001 |
