@@ -43,6 +43,7 @@ from types import MappingProxyType
 from typing import Any, ClassVar, Mapping, Sequence, TextIO
 
 from trustforge.investigation_cli import (
+    EXIT_EXECUTION_ERROR,
     EXIT_INPUT_ERROR,
     EXIT_OK,
     EXIT_UNRESOLVED,
@@ -1141,12 +1142,12 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, std
     try:
         manifest = load_golden_manifest(args.golden_set)
         report = run_golden_qa(manifest)
-    except (
-        InvestigationGoldenQAError, InvestigationInputError, InvestigationContractError,
-        KeyError, TypeError, ValueError,
-    ) as exc:
+    except (InvestigationGoldenQAError, InvestigationInputError, InvestigationContractError, KeyError, TypeError, ValueError) as exc:
         print(f"error: {redact_diagnostic(exc)}", file=err)
         return EXIT_INPUT_ERROR
+    except OSError as exc:
+        print(f"error: {redact_diagnostic(exc)}", file=err)
+        return EXIT_EXECUTION_ERROR
 
     if args.print_digests:
         for case in report.cases:
@@ -1165,11 +1166,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, std
             f"unsupported_affirmatives={report.unsupported_affirmative_conclusions}",
             file=out,
         )
-        print(
-            f"  latency_ms mean={report.latency_ms['mean']:.2f} "
-            f"p95={report.latency_ms['p95']:.2f} max={report.latency_ms['max']:.2f}",
-            file=out,
-        )
+        print(f"  latency_ms mean={report.latency_ms['mean']:.2f} p95={report.latency_ms['p95']:.2f} max={report.latency_ms['max']:.2f}", file=out)
     if not args.print_digests:
         try:
             json_path, md_path = write_qa_evidence(report, Path(args.out))

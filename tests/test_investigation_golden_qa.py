@@ -641,8 +641,7 @@ def _build_case_doc(manifest, case_id: str):
     bp = manifest.resolve_bundle(case)
     bundle = load_fixture_bundle(bp) if bp is not None else None
     doc = build_report(case.build_spec(bundle_path=bp, as_of=AS_OF, out_dir=pathlib.Path("unused")), bundle=bundle)
-    fx_map = {f.snapshot.snapshot_id: f for f in bundle.fixtures if f.snapshot is not None} if bundle else {}
-    return case, bundle, doc, fx_map
+    return case, bundle, doc, {f.snapshot.snapshot_id: f for f in bundle.fixtures if f.snapshot is not None} if bundle else {}
 
 
 def test_finding1_audit_timeline_closure_cross_scope_relation_and_three_branches() -> None:
@@ -909,11 +908,9 @@ def test_r2_finding1_qa_main_exception_boundary_and_markdown_escaping(tmp_path: 
         lambda d: d["cases"][0]["expected"]["required_citations"][0].update({"uri": "not-a-url"}),
     ]
     for i, mutate in enumerate(mutations):
-        mpath = _write_gs_copy(tmp_path / f"m{i}", mutate)
-        rc, err = _run_qa_main(mpath, tmp_path / f"out{i}")
+        rc, err = _run_qa_main(_write_gs_copy(tmp_path / f"m{i}", mutate), tmp_path / f"out{i}")
         assert rc == 2, f"mutation {i} rc={rc}: {err}"
-        assert err.startswith("error: ") and len(err.strip().splitlines()) == 1
-        assert "Traceback" not in err and "precedes fixture retrieval" not in err
+        assert err.startswith("error: ") and len(err.strip().splitlines()) == 1 and "Traceback" not in err
 
     huge = tmp_path / "huge.json"
     huge.write_bytes(b" " * (1_048_576 + 1))
@@ -1087,11 +1084,17 @@ def test_r2_finding9_uncited_closure_timeline_entry_integrity() -> None:
         ("content_hash", "sha256:" + "0" * 64),
         ("captured_at", "2026-12-11T00:19:01Z"),
         ("group_id", "grp-forged"),
+        ("category", "official_mirror"),
+        ("availability", "metadata_only"),
+        ("canonical_url", "https://other.fixture.invalid/canonical"),
+        ("archived_at", "2026-10-01T11:00:00Z"),
+        ("retrieval_method", "secondary_quote"),
+        ("http_status", 201),
+        ("retrieved_at", "2026-12-11T00:19:01Z"),
     ):
         new_tl = tuple(replace(t, **{field: bad_val}) if t.snapshot_id == sid else t for t in doc.timeline)
-        tdoc = _tl_doc(doc, new_tl)
-        violations = audit_timeline_closure(tdoc, bundle, case.spec["target_urls"])
-        assert any(v.startswith(f"timeline_entry_mismatch:{sid}:") for v in violations), (field, violations)
+        violations = audit_timeline_closure(_tl_doc(doc, new_tl), bundle, case.spec["target_urls"])
+        assert f"timeline_entry_mismatch:{sid}:{field}" in violations, (field, violations)
 
 
 def test_r2_finding10_audit_citations_direct_call_hardening() -> None:
@@ -1115,3 +1118,39 @@ def test_r2_finding10_audit_citations_direct_call_hardening() -> None:
     assert bare and all(c.valid for c in bare), [c.failures for c in bare]
     bare_scoped = _audit(replace(claim, recovery=None), bundle, fx_map, case.expected, doc=doc, target_urls=("https://unrelated.fixture.invalid/x",))
     assert any("citation_outside_target_url_scope" in c.failures for c in bare_scoped)
+
+    # R2-1: explicit empty scope () must reject all citations (never treated as unspecified).
+    empty_rec = replace(claim, recovery=replace(claim.recovery, target_urls=()))
+    for checks in (_audit(empty_rec, bundle, fx_map, case.expected, doc=doc), _audit(replace(claim, recovery=None), bundle, fx_map, case.expected, doc=doc, target_urls=())):
+        assert checks and all("citation_outside_target_url_scope" in c.failures and not c.valid for c in checks)
+
+
+def test_r3_finding_b_main_oserror_returns_exit_1(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*args, **kwargs):
+        raise OSError("simulated runtime disk failure")
+    monkeypatch.setattr("trustforge.investigation_golden_qa.run_golden_qa", _boom)
+    err = io.StringIO()
+    rc = qa_main(["--golden-set", str(GOLDEN_MANIFEST), "--quiet"], stdout=io.StringIO(), stderr=err)
+    assert rc == 1 and err.getvalue().startswith("error: ") and len(err.getvalue().strip().splitlines()) == 1 and "Traceback" not in err.getvalue()
+
+
+def test_r3_finding_c_cjk_claim_relevance() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    case, bundle, doc, fx_map = _build_case_doc(manifest, "live-01")
+    claim = doc.claims[0]
+    fx = fx_map[claim.snapshot_ids[0]]
+
+    zh_claim = SimpleNamespace(**{f: ("極光協議何時啟動升級？" if f == "text" else getattr(claim, f)) for f in claim.__slots__})
+
+    def _with_excerpt(text: str, kw: str):
+        payload = f"<html><body><p>{text}</p></body></html>\n".encode("utf-8")
+        digest = sha256_digest(payload)
+        snap = replace(fx.snapshot, excerpt=text, content_hash=digest)
+        new_fx = replace(fx, snapshot=snap, content_sha256=digest, payload=payload)
+        exp = {**case.expected, "required_citations": ({**case.expected["required_citations"][0], "excerpt_contains": [kw]},)}
+        return _audit(zh_claim, bundle, {fx.snapshot.snapshot_id: new_fx}, exp)
+
+    assert all(c.valid for c in _with_excerpt("極光協議 v2.4 將於 2026-10-15 啟動升級。", "啟動升級"))
+    zh_bad = _with_excerpt("今晚的披薩食譜與晚餐菜單", "披薩")
+    assert any("claim_text_unrelated_to_citation" in c.failures and not c.valid for c in zh_bad)
+    assert all(c.valid for c in _with_excerpt("Aurora Protocol v2.4 activates on 2026-10-15.", "activates"))

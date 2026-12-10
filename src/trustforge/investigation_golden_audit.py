@@ -21,6 +21,7 @@ from trustforge.investigation_report_models import ClaimReport
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z", re.ASCII)
 _AFFIRMATIVE_HEADLINE = re.compile(r"(?i)^\s*(verified|corroborated)\b")
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
+_CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003134f]+")
 _STOPWORDS = frozenset({"the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "has", "have"})
 _CATEGORY_RANK = {
     "live_original": 0, "official_mirror": 1, "index_metadata": 2,
@@ -73,10 +74,20 @@ def normalize_scope_url(url: str) -> str:
         return url.partition("#")[0]
 
 
+def _has_cjk(text: Any) -> bool:
+    return isinstance(text, str) and bool(_CJK_RUN_RE.search(text))
+
+
 def _content_tokens(text: Any) -> set[str]:
     if not isinstance(text, str):
         return set()
-    return {t for t in _TOKEN_RE.findall(text.lower()) if len(t) >= 3 and t not in _STOPWORDS}
+    tokens = {t for t in _TOKEN_RE.findall(text.lower()) if len(t) >= 3 and t not in _STOPWORDS}
+    for run in _CJK_RUN_RE.findall(text):
+        if len(run) > 1:
+            tokens.update(run[i : i + 2] for i in range(len(run) - 1))
+        else:
+            tokens.add(run)
+    return tokens
 
 
 def normalized_url_components(fixtures: Sequence[SourceFixture]) -> dict[str, frozenset[str]]:
@@ -259,6 +270,9 @@ def audit_timeline_closure(
             violations.append(f"timeline_entry_mismatch:{sid}:excerpt")
         if not (entry.source_id == snap.source_id and entry.kind == snap.kind):
             violations.append(f"timeline_entry_mismatch:{sid}:source_or_kind")
+        for field in ("category", "availability", "canonical_url", "archived_at", "retrieval_method", "http_status", "retrieved_at"):
+            if getattr(entry, field) != getattr(fx, field):
+                violations.append(f"timeline_entry_mismatch:{sid}:{field}")
     return tuple(dict.fromkeys(violations))
 
 
@@ -281,16 +295,19 @@ def audit_citations(
     """
     as_of = validate_as_of(as_of)
     required_by_sid = {c["snapshot_id"]: c for c in expected["required_citations"]}
+    # Distinguish explicit empty scope () from unspecified scope None (bare I5 report).
     if claim.recovery is not None:
-        urls = claim.recovery.target_urls
+        scope_urls: Sequence[str] | None = claim.recovery.target_urls
     elif target_urls is not None:
-        urls = tuple(target_urls)
+        scope_urls = tuple(target_urls)
     elif bundle is not None:
-        urls = _infer_bundle_targets(bundle.fixtures)
+        scope_urls = _infer_bundle_targets(bundle.fixtures)
     else:
-        urls = ()
-    scoped_sids = scoped_snapshot_ids(bundle, urls) if bundle is not None and urls else None
-    claim_tokens = _content_tokens(getattr(claim, "text", ""))
+        scope_urls = None
+    scoped_sids = scoped_snapshot_ids(bundle, scope_urls) if bundle is not None and scope_urls is not None else None
+    claim_text = getattr(claim, "text", "")
+    claim_tokens = _content_tokens(claim_text)
+    claim_cjk = _has_cjk(claim_text)
     linked_ids = set(claim.linked_evidence_ids)
     checks: list[CitationCheck] = []
     seen_sids: set[str] = set()
@@ -323,10 +340,7 @@ def audit_citations(
             req = required_by_sid.get(sid)
             uri_ok = False
             ts_ok = False
-            relevant = (
-                ev.is_linked and ev.evidence_id in linked_ids and ev.claim_id == claim.claim_id
-                and bool(claim_tokens)
-            )
+            relevant = ev.is_linked and ev.evidence_id in linked_ids and ev.claim_id == claim.claim_id and bool(claim_tokens)
             if not claim_tokens:
                 failures.append("empty_or_uninformative_claim_text")
             if snap is not None and fx is not None:
@@ -345,7 +359,9 @@ def audit_citations(
                 if entry is not None and (entry.content_hash != snap.content_hash or entry.group_id not in ev.group_ids):
                     hash_ok = False
                     failures.append("timeline_hash_or_group_mismatch")
-                if claim_tokens and not (claim_tokens & _content_tokens(snap.excerpt)):
+                # Pure-CJK claims citing non-CJK excerpts rely on explicit keywords;
+                # same-script claims must share at least one ASCII/CJK-bigram token.
+                if claim_tokens and claim_cjk == _has_cjk(snap.excerpt) and not (claim_tokens & _content_tokens(snap.excerpt)):
                     relevant = False
                     failures.append("claim_text_unrelated_to_citation")
                 if req is None:
@@ -353,9 +369,7 @@ def audit_citations(
                     failures.append("unlisted_citation_not_in_required_citations")
                 else:
                     raw_kws = req["excerpt_contains"]
-                    kws_ok = isinstance(raw_kws, list) and bool(raw_kws) and all(
-                        isinstance(kw, str) and bool(kw.strip()) for kw in raw_kws
-                    )
+                    kws_ok = isinstance(raw_kws, list) and bool(raw_kws) and all(isinstance(kw, str) and bool(kw.strip()) for kw in raw_kws)
                     if not kws_ok:
                         relevant = False
                         failures.append("required_citation_missing_excerpt_keywords")
@@ -428,11 +442,7 @@ def audit_citations(
         matching = [c for c in checks if c.snapshot_id == sid]
         actual_orig = any(c.is_original_source for c in matching)
         if matching and actual_orig != expected_orig:
-            checks = [
-                replace(c, failures=(*c.failures, "citation_original_source_mismatch"))
-                if c.snapshot_id == sid and c.valid else c
-                for c in checks
-            ]
+            checks = [replace(c, failures=(*c.failures, "citation_original_source_mismatch")) if c.snapshot_id == sid and c.valid else c for c in checks]
     checks.sort(key=lambda c: (c.claim_id, c.evidence_id, c.snapshot_id))
     return tuple(checks)
 
