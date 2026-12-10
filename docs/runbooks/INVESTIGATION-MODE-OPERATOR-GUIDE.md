@@ -283,7 +283,7 @@ I5 報告對未 settled 或存在不確定性的 claim 輸出結構化 `UnknownI
    逐字引用掃描設有 `MAX_QUOTE_SCAN_PAIRS=50,000` 與 `MAX_QUOTE_COMPARISONS=1,000,000`
    上限，超過即 fail closed 拋錯。
 5. **其他邊界**：`refuted` 狀態在 I1 合約中保留，但 I3 自動 ladder 目前不會主動
-   判定点 `refuted`（矛盾一律輸出 `unresolved`）；省略 `--as-of` 會引入本機時鐘，
+   判定 `refuted`（矛盾一律輸出 `unresolved`）；省略 `--as-of` 會引入本機時鐘，
    做跨機器重現比對時務必顯式固定 `--as-of`。
 
 ## 7. Golden-set QA 重跑與證據判讀
@@ -311,7 +311,7 @@ PYTHONPATH=src:. .venv/bin/python scripts/run_investigation_golden_qa.py \
 亦可直接執行模組：`PYTHONPATH=src:. .venv/bin/python -m trustforge.investigation_golden_qa`。
 Exit code：`0` = 所有 gate 通過；`1` = 案例斷言、引用有效性、誤標、無證據肯定結論或
 digest 不符（或 QA 證據寫入失敗）；`2` = manifest 路徑/格式錯誤，或 fixture 合約／
-payload 雜湊／時序錯誤。`default_as_of` 必須不早於所有 bundle 快照的擷取時間。
+payload 雜湊／時序錯誤。`default_as_of` 與每案 `spec.as_of` 都必須不早於該案 bundle 快照的擷取時間。
 
 產出證據（以 `safe_fs.write_atomic` 原子覆寫並預檢 symlink，屬可重跑產物，不進版控）：
 
@@ -343,9 +343,11 @@ PYTHONPATH=src:. .venv/bin/python -m pytest -o addopts="" --no-cov -q \
   tests/test_package_test_selection.py
 ```
 
-四次 `--print-digests` 輸出必須逐位元相同；比對時請忽略 `latency_ms`，
-以 `report_digest` 與 `golden_set_digest` 為準。維護案例時使用 `--print-digests`
-取得新 digest，**禁止**在未人工核對語意預期值前直接覆寫 `manifest.json`。
+四次 `--print-digests` 輸出（僅含 digest，不含 `latency_ms`）必須逐位元相同。
+`latency_ms` 僅出現在 `golden_qa_report.json` / `.md` 與 stdout 摘要中，屬執行期遙測；
+跨機比對請以 `report_digest`、`golden_set_digest` 或 `GoldenQAReport.to_canonical_bytes()`
+（已排除 `latency_ms`）為準。維護案例時使用 `--print-digests` 取得新 digest，
+**禁止**在未人工核對語意預期值前直接覆寫 `manifest.json`。
 
 ## 8. Release checklist
 

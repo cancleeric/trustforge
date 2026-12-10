@@ -32,6 +32,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -48,10 +49,12 @@ from trustforge.investigation_cli import (
     JSON_FILENAME,
     MARKDOWN_FILENAME,
     ClaimTarget,
+    InvestigationInputError,
     InvestigationSpec,
     build_request_and_claims,
     export_report,
     load_bundle,
+    redact_diagnostic,
     run_investigation,
     validate_as_of,
     validate_url,
@@ -97,7 +100,7 @@ from trustforge.investigation_report_models import (
     UNKNOWN_REASONS,
     ClaimReport,
 )
-from trustforge.safe_fs import write_atomic
+from trustforge.safe_fs import read_regular_file, write_atomic
 
 GOLDEN_SET_SCHEMA = "trustforge.investigation.golden_set/v1"
 GOLDEN_QA_REPORT_SCHEMA = "trustforge.investigation.golden_qa/v1"
@@ -180,7 +183,59 @@ def _check_digest(name: str, value: Any) -> str:
 
 def _check_str(name: str, value: Any, *, allow_empty: bool = False) -> str:
     _require(isinstance(value, str) and (allow_empty or bool(value.strip())), f"{name} must be a non-empty string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise InvestigationGoldenQAError(f"{name} contains unpaired Unicode surrogates") from exc
     return value
+
+
+def _resolve_parent(path: Path) -> Path:
+    """Resolve platform parent aliases (e.g. macOS /var, /tmp), keeping leaf name."""
+    return path.parent.resolve() / path.name
+
+
+def _resolve_system_alias(path: Path) -> Path:
+    """Absolutize without following user symlinks; allow only macOS /var,/tmp,/etc aliases."""
+    absolute = Path(os.path.abspath(path))
+    parts = absolute.parts
+    if len(parts) > 1 and parts[1] in {"var", "tmp", "etc"}:
+        link = Path("/") / parts[1]
+        if link.is_symlink() and Path(os.path.realpath(link)) == Path("/private") / parts[1]:
+            return (Path("/private") / parts[1]).joinpath(*parts[2:])
+    return absolute
+
+
+def _flatten_text(value: Any) -> str:
+    text = "".join(ch if ord(ch) >= 0x20 and not 0x7F <= ord(ch) < 0xA0 else " " for ch in str(value))
+    return " ".join(text.split())
+
+
+def _md_code(value: Any) -> str:
+    """Sanitize text placed inside backtick code spans (no backslash noise)."""
+    return _flatten_text(value).replace("`", "'").replace("|", "\\|")
+
+
+def _md_inline(value: Any) -> str:
+    """Flatten whitespace/control chars and escape Markdown metacharacters in prose."""
+    text = _flatten_text(value)
+    for ch in ("\\", "`", "|", "*", "_", "[", "]", "#"):
+        text = text.replace(ch, "\\" + ch)
+    return text
+
+
+def _check_json_utf8(value: Any, label: str, *, depth: int = 0) -> None:
+    """Reject lone surrogates and excessive nesting anywhere in manifest JSON."""
+    _require(depth <= 24, f"{label} exceeds maximum nesting depth")
+    if isinstance(value, str):
+        _check_str(label, value, allow_empty=True)
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            _check_str(f"{label} key", key, allow_empty=True)
+            _check_json_utf8(item, f"{label}.{key}", depth=depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _check_json_utf8(item, f"{label}[{index}]", depth=depth + 1)
 
 
 def _check_count(name: str, value: Any) -> int:
@@ -251,49 +306,28 @@ class GoldenCase:
         data = _strict_fields(f"{self.case_id}.spec", self.spec, _SPEC_FIELDS)
         raw_request = data.get("request")
         try:
-            request = (
-                InvestigationRequest.from_dict(raw_request)
-                if raw_request is not None
-                else None
-            )
+            request = InvestigationRequest.from_dict(raw_request) if raw_request is not None else None
             raw_cases = data.get("cases")
             claims = tuple(data.get("claims", ()))
             urls = tuple(data.get("target_urls", ()))
             if raw_cases is not None:
-                _require(
-                    isinstance(raw_cases, list) and not claims and not urls,
-                    f"{self.case_id}.spec cases must be a list and cannot combine with claims/target_urls",
-                )
+                _require(isinstance(raw_cases, list) and not claims and not urls, f"{self.case_id}.spec cases must be a list and cannot combine with claims/target_urls")
                 cases = tuple(
-                    ClaimTarget(
-                        text=_strict_fields(f"{self.case_id}.spec.cases", c, _CLAIM_CASE_FIELDS)["text"],
-                        target_urls=tuple(c.get("target_urls", ())),
-                    )
+                    ClaimTarget(text=_strict_fields(f"{self.case_id}.spec.cases", c, _CLAIM_CASE_FIELDS)["text"], target_urls=tuple(c.get("target_urls", ())))
                     for c in raw_cases
                 )
             elif claims:
                 # Explicit ClaimTarget binding: URLs bind only to their own claim,
                 # and a claim without URLs receives an empty scope (never bundle-wide).
                 if len(claims) > 1 and urls:
-                    raise InvestigationGoldenQAError(
-                        f"{self.case_id}.spec multiple claims require explicit per-claim cases"
-                    )
-                cases = tuple(
-                    ClaimTarget(text=text, target_urls=urls if index == 0 else ())
-                    for index, text in enumerate(claims)
-                )
+                    raise InvestigationGoldenQAError(f"{self.case_id}.spec multiple claims require explicit per-claim cases")
+                cases = tuple(ClaimTarget(text=text, target_urls=urls if index == 0 else ()) for index, text in enumerate(claims))
             else:
                 cases = ()
             return InvestigationSpec(
-                cases=cases,
-                target_urls=urls if not cases else (),
-                subject=data.get("subject", ""),
-                request=request,
-                fixtures_path=bundle_path,
-                as_of=data.get("as_of", as_of),
-                export_format="both",
-                out_dir=out_dir,
-                fail_on_unresolved=bool(data.get("fail_on_unresolved", False)),
+                cases=cases, target_urls=urls if not cases else (), subject=data.get("subject", ""),
+                request=request, fixtures_path=bundle_path, as_of=data.get("as_of", as_of),
+                export_format="both", out_dir=out_dir, fail_on_unresolved=bool(data.get("fail_on_unresolved", False)),
             )
         except (InvestigationContractError, KeyError, TypeError, ValueError) as exc:
             raise InvestigationGoldenQAError(f"{self.case_id} invalid spec: {exc}") from exc
@@ -307,9 +341,7 @@ class GoldenCase:
             _require(index in by_index, f"{self.case_id} inference claim_index {index} out of range")
             cid = by_index[index]
             _require(cid not in result, f"{self.case_id} duplicate inference for claim_index {index}")
-            result[cid] = InferenceInput(
-                rationale=item["rationale"], method=item.get("method", "inference")
-            )
+            result[cid] = InferenceInput(rationale=item["rationale"], method=item.get("method", "inference"))
         return result
 
     def reproduction_inputs(self, claims: Sequence[Any]) -> dict[str, tuple[ReproductionInput, ...]]:
@@ -320,13 +352,9 @@ class GoldenCase:
             index = _check_count("reproduction.claim_index", item.get("claim_index"))
             _require(index in by_index, f"{self.case_id} reproduction claim_index {index} out of range")
             cid = by_index[index]
-            grouped.setdefault(cid, []).append(
-                ReproductionInput(
-                    reproduced_from=item["reproduced_from"],
-                    snapshot_ids=tuple(item["snapshot_ids"]),
-                    note=item["note"],
-                )
-            )
+            grouped.setdefault(cid, []).append(ReproductionInput(
+                reproduced_from=item["reproduced_from"], snapshot_ids=tuple(item["snapshot_ids"]), note=item["note"],
+            ))
         return {cid: tuple(items) for cid, items in grouped.items()}
 
 
@@ -351,12 +379,13 @@ class GoldenSetManifest:
         root_dir: Path,
         manifest_digest: str,
     ) -> "GoldenSetManifest":
+        _check_json_utf8(data, "manifest")
         obj = _strict_fields("golden manifest", data, _MANIFEST_FIELDS)
         schema = obj.get("schema")
         _require(schema == GOLDEN_SET_SCHEMA, f"schema must be {GOLDEN_SET_SCHEMA!r}, got {schema!r}")
         golden_set_id = _check_id("golden_set_id", obj.get("golden_set_id"))
         description = _check_str("description", obj.get("description"))
-        default_as_of = validate_as_of(obj.get("default_as_of"))
+        default_as_of = _checked_iso("default_as_of", obj.get("default_as_of"))
         raw_targets = _strict_fields("category_targets", obj.get("category_targets"), frozenset(CATEGORY_TARGETS))
         targets = {cat: _check_count(f"category_targets.{cat}", raw_targets[cat]) for cat in CATEGORY_TARGETS}
         _require(targets == dict(CATEGORY_TARGETS), f"category_targets must equal {dict(CATEGORY_TARGETS)}")
@@ -368,43 +397,50 @@ class GoldenSetManifest:
         seen_bundles: set[str] = set()
         actual_counts = {cat: 0 for cat in CATEGORY_TARGETS}
         for idx, raw_case in enumerate(raw_cases):
-            item = _strict_fields(f"cases[{idx}]", raw_case, _CASE_FIELDS)
-            case_id = _check_id("case_id", item.get("case_id"))
-            _require(case_id not in seen_ids, f"duplicate case_id {case_id!r}")
-            seen_ids.add(case_id)
-            category = item.get("category")
-            _require(category in CATEGORY_TARGETS, f"{case_id} unknown category {category!r}")
-            actual_counts[category] += 1
-            title = _check_str(f"{case_id}.title", item.get("title"))
-            desc = _check_str(f"{case_id}.description", item.get("description"))
-            bundle = item.get("bundle")
-            if bundle is not None:
-                bundle = _check_str(f"{case_id}.bundle", bundle)
-                _require(bundle not in seen_bundles, f"duplicate bundle path {bundle!r} (each case owns an isolated bundle)")
-                seen_bundles.add(bundle)
-                bundle_rel = Path(bundle)
-                _require(
-                    not bundle_rel.is_absolute() and ".." not in bundle_rel.parts,
-                    f"{case_id}.bundle must stay inside the golden-set directory",
-                )
-            elif category != "unresolved":
-                raise InvestigationGoldenQAError(f"{case_id} must declare a fixture bundle")
+            try:
+                item = _strict_fields(f"cases[{idx}]", raw_case, _CASE_FIELDS)
+                case_id = _check_id("case_id", item.get("case_id"))
+                _require(case_id not in seen_ids, f"duplicate case_id {case_id!r}")
+                seen_ids.add(case_id)
+                category = item.get("category")
+                _require(category in CATEGORY_TARGETS, f"{case_id} unknown category {category!r}")
+                actual_counts[category] += 1
+                title = _check_str(f"{case_id}.title", item.get("title"))
+                desc = _check_str(f"{case_id}.description", item.get("description"))
+                bundle = item.get("bundle")
+                if bundle is not None:
+                    bundle = _check_str(f"{case_id}.bundle", bundle)
+                    _require(bundle not in seen_bundles, f"duplicate bundle path {bundle!r} (each case owns an isolated bundle)")
+                    seen_bundles.add(bundle)
+                    bundle_rel = Path(bundle)
+                    _require(
+                        not bundle_rel.is_absolute() and ".." not in bundle_rel.parts,
+                        f"{case_id}.bundle must stay inside the golden-set directory",
+                    )
+                elif category != "unresolved":
+                    raise InvestigationGoldenQAError(f"{case_id} must declare a fixture bundle")
 
-            spec = _strict_fields(f"{case_id}.spec", item.get("spec"), _SPEC_FIELDS)
-            _require(
-                bool({"claims", "target_urls", "cases"} & set(spec)),
-                f"{case_id}.spec requires claims, target_urls, or cases",
-            )
-            inferences = tuple(item.get("inferences", ()))
-            reproductions = tuple(item.get("reproductions", ()))
-            expected = _validate_expected(case_id, _strict_fields(f"{case_id}.expected", item.get("expected"), _EXPECTED_FIELDS))
-            cases.append(
-                GoldenCase(
-                    case_id=case_id, category=category, title=title, description=desc,
-                    bundle=bundle, spec=dict(spec), inferences=inferences,
-                    reproductions=reproductions, expected=expected,
+                spec = _strict_fields(f"{case_id}.spec", item.get("spec"), _SPEC_FIELDS)
+                _require(
+                    bool({"claims", "target_urls", "cases"} & set(spec)),
+                    f"{case_id}.spec requires claims, target_urls, or cases",
                 )
-            )
+                _validate_api_inputs(case_id, "inferences", item.get("inferences", []), _INFERENCE_FIELDS, ("claim_index", "rationale"))
+                _validate_api_inputs(case_id, "reproductions", item.get("reproductions", []), _REPRODUCTION_FIELDS, ("claim_index", "reproduced_from", "snapshot_ids", "note"))
+                inferences = tuple(item.get("inferences", []))
+                reproductions = tuple(item.get("reproductions", []))
+                expected = _validate_expected(case_id, _strict_fields(f"{case_id}.expected", item.get("expected"), _EXPECTED_FIELDS))
+                cases.append(
+                    GoldenCase(
+                        case_id=case_id, category=category, title=title, description=desc,
+                        bundle=bundle, spec=dict(spec), inferences=inferences,
+                        reproductions=reproductions, expected=expected,
+                    )
+                )
+            except InvestigationGoldenQAError:
+                raise
+            except (KeyError, TypeError, ValueError) as exc:
+                raise InvestigationGoldenQAError(f"cases[{idx}] invalid: {exc}") from exc
         _require(actual_counts == dict(CATEGORY_TARGETS), f"case category distribution {actual_counts} != {dict(CATEGORY_TARGETS)}")
         golden_digest = _check_digest("golden_set_digest", obj.get("golden_set_digest"))
         pinned = {c.case_id: c.expected["report_digest"] for c in cases}
@@ -422,8 +458,39 @@ class GoldenSetManifest:
         if case.bundle is None:
             return None
         candidate = self.root_dir / case.bundle
+        resolved_root = self.root_dir.resolve()
+        resolved = candidate.resolve()
+        _require(resolved.is_relative_to(resolved_root) and resolved != resolved_root, f"{case.case_id} bundle escapes golden-set directory: {candidate}")
         _require(candidate.is_file() and not candidate.is_symlink(), f"{case.case_id} bundle is not a regular file: {candidate}")
         return candidate
+
+
+def _checked_iso(label: str, value: Any) -> str:
+    try:
+        return validate_as_of(value)
+    except (InvestigationContractError, ValueError) as exc:
+        raise InvestigationGoldenQAError(f"{label} must be a valid ISO-8601 UTC timestamp") from exc
+
+
+def _validate_api_inputs(
+    case_id: str, field_name: str, raw: Any, allowed: frozenset[str], required: tuple[str, ...]
+) -> None:
+    _require(isinstance(raw, list), f"{case_id}.{field_name} must be a list")
+    for entry in raw:
+        item = _strict_fields(f"{case_id}.{field_name}", entry, allowed)
+        _require(all(k in item for k in required), f"{case_id}.{field_name} missing required keys {required}")
+        _check_count(f"{field_name}.claim_index", item["claim_index"])
+        for key, value in item.items():
+            if key == "claim_index":
+                continue
+            if key in {"snapshot_ids", "excerpt_contains"}:
+                _require(isinstance(value, list) and bool(value), f"{field_name}.{key} must be a non-empty list")
+                for sid in value:
+                    _check_id(f"{field_name}.{key} entry", sid)
+            elif key == "reproduced_from":
+                _check_digest(f"{field_name}.{key}", value)
+            else:
+                _check_str(f"{field_name}.{key}", value)
 
 
 def _validate_expected(case_id: str, raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -432,10 +499,7 @@ def _validate_expected(case_id: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     _require(not missing, f"{case_id}.expected missing fields {sorted(missing)}")
     _require(expected["status"] in CLAIM_STATUSES, f"{case_id} invalid expected status {expected['status']!r}")
     _require(expected["evidence_level"] in ("", *EVIDENCE_LEVELS), f"{case_id} invalid expected evidence_level")
-    _require(
-        expected["settled_rung"] in (*RECOVERY_RUNGS, REPRODUCTION_RUNG),
-        f"{case_id} invalid expected settled_rung {expected['settled_rung']!r}",
-    )
+    _require(expected["settled_rung"] in (*RECOVERY_RUNGS, REPRODUCTION_RUNG), f"{case_id} invalid expected settled_rung {expected['settled_rung']!r}")
     _check_bool(f"{case_id}.is_original_source", expected["is_original_source"])
     _check_bool(f"{case_id}.conclusion_affirmative", expected["conclusion_affirmative"])
     _check_bool(f"{case_id}.conclusion_settled", expected["conclusion_settled"])
@@ -464,8 +528,11 @@ def _validate_expected(case_id: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         sid = _check_id("citation.snapshot_id", c.get("snapshot_id"))
         _require(sid not in seen_sids, f"{case_id} duplicate required citation {sid!r}")
         seen_sids.add(sid)
-        validate_url(c.get("uri"), field_name=f"{case_id}.citation.uri")
-        validate_as_of(c.get("captured_at"))
+        try:
+            validate_url(c.get("uri"), field_name=f"{case_id}.citation.uri")
+        except (InvestigationContractError, ValueError) as exc:
+            raise InvestigationGoldenQAError(f"{case_id} invalid citation uri") from exc
+        _checked_iso(f"{case_id}.citation.captured_at", c.get("captured_at"))
         _require(c.get("stance") in STANCES, f"{case_id} invalid citation stance {c.get('stance')!r}")
         _check_bool("citation.is_original_source", c.get("is_original_source"))
         kws = c.get("excerpt_contains")
@@ -490,11 +557,15 @@ def _validate_expected(case_id: str, raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def load_golden_manifest(path: str | Path) -> GoldenSetManifest:
-    """Load and strictly validate a golden-set manifest from disk (offline)."""
+    """Load and strictly validate a golden-set manifest via pinned bounded read."""
     manifest_path = Path(path)
-    _require(manifest_path.is_file() and not manifest_path.is_symlink(), f"golden manifest is not a regular file: {manifest_path}")
-    raw = manifest_path.read_bytes()
-    _require(len(raw) <= MAX_GOLDEN_MANIFEST_BYTES, f"golden manifest exceeds {MAX_GOLDEN_MANIFEST_BYTES} bytes")
+    _require(not manifest_path.is_symlink(), f"golden manifest must not be a symlink: {manifest_path}")
+    try:
+        raw, _ = read_regular_file(_resolve_parent(manifest_path), maximum_bytes=MAX_GOLDEN_MANIFEST_BYTES)
+    except FileNotFoundError as exc:
+        raise InvestigationGoldenQAError(f"golden manifest not found: {manifest_path}") from exc
+    except OSError as exc:
+        raise InvestigationGoldenQAError(f"cannot read golden manifest: {exc}") from exc
     try:
         data = json.loads(
             raw.decode("utf-8"),
@@ -506,17 +577,18 @@ def load_golden_manifest(path: str | Path) -> GoldenSetManifest:
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise InvestigationGoldenQAError(f"invalid golden manifest JSON: {exc}") from exc
     manifest = GoldenSetManifest.from_dict(
-        data, root_dir=manifest_path.resolve().parent, manifest_digest=sha256_digest(raw)
+        data, root_dir=Path(os.path.abspath(manifest_path)).parent, manifest_digest=sha256_digest(raw)
     )
     for case in manifest.cases:
         bundle_path = manifest.resolve_bundle(case)
         if bundle_path is None:
             continue
+        effective_as_of = _checked_iso(f"{case.case_id}.spec.as_of", case.spec.get("as_of", manifest.default_as_of))
         bundle = load_bundle(bundle_path)
         latest = max((f.retrieved_at for f in bundle.fixtures), default="")
         _require(
-            not latest or latest <= manifest.default_as_of,
-            f"{case.case_id} default_as_of {manifest.default_as_of} precedes fixture retrieval {latest}",
+            not latest or latest <= effective_as_of,
+            f"{case.case_id} effective as_of {effective_as_of} precedes fixture retrieval {latest}",
         )
     return manifest
 
@@ -560,18 +632,14 @@ class CaseQAResult:
             "passed": self.passed, "failures": list(self.failures),
             "status": self.status, "evidence_level": self.evidence_level,
             "settled_rung": self.settled_rung, "is_original_source": self.is_original_source,
-            "conclusion_affirmative": self.conclusion_affirmative,
-            "group_summary": dict(self.group_summary),
-            "unknown_reasons": list(self.unknown_reasons),
-            "citations": [c.to_dict() for c in self.citations],
+            "conclusion_affirmative": self.conclusion_affirmative, "group_summary": dict(self.group_summary),
+            "unknown_reasons": list(self.unknown_reasons), "citations": [c.to_dict() for c in self.citations],
             "citations_valid": self.citations_valid, "citations_total": self.citations_total,
             "original_source_mislabels": self.original_source_mislabels,
             "unsupported_affirmative_conclusions": self.unsupported_affirmative_conclusions,
             "exit_code": self.exit_code, "expected_exit_code": self.expected_exit_code,
-            "latency_ms": round(self.latency_ms, 3),
-            "report_digest": self.report_digest,
-            "expected_report_digest": self.expected_report_digest,
-            "execution_path": self.execution_path,
+            "latency_ms": round(self.latency_ms, 3), "report_digest": self.report_digest,
+            "expected_report_digest": self.expected_report_digest, "execution_path": self.execution_path,
         }
 
 
@@ -624,31 +692,24 @@ class GoldenQAReport:
     passed: bool
     cases: tuple[CaseQAResult, ...]
 
-    FIELDS: ClassVar[frozenset[str]] = frozenset(
-        {
-            "schema", "golden_set_id", "manifest_digest", "golden_set_digest",
-            "total_cases", "passed_cases", "failed_cases", "citations_valid",
-            "citations_total", "citation_validity", "original_source_mislabels",
-            "unsupported_affirmative_conclusions", "category_summaries",
-            "latency_ms", "gates", "passed", "cases",
-        }
-    )
+    FIELDS: ClassVar[frozenset[str]] = frozenset({
+        "schema", "golden_set_id", "manifest_digest", "golden_set_digest", "total_cases",
+        "passed_cases", "failed_cases", "citations_valid", "citations_total", "citation_validity",
+        "original_source_mislabels", "unsupported_affirmative_conclusions", "category_summaries",
+        "latency_ms", "gates", "passed", "cases",
+    })
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema": GOLDEN_QA_REPORT_SCHEMA,
-            "golden_set_id": self.golden_set_id,
-            "manifest_digest": self.manifest_digest,
-            "golden_set_digest": self.golden_set_digest,
-            "total_cases": self.total_cases, "passed_cases": self.passed_cases,
-            "failed_cases": self.failed_cases,
+            "schema": GOLDEN_QA_REPORT_SCHEMA, "golden_set_id": self.golden_set_id,
+            "manifest_digest": self.manifest_digest, "golden_set_digest": self.golden_set_digest,
+            "total_cases": self.total_cases, "passed_cases": self.passed_cases, "failed_cases": self.failed_cases,
             "citations_valid": self.citations_valid, "citations_total": self.citations_total,
             "citation_validity": round(self.citation_validity, 6),
             "original_source_mislabels": self.original_source_mislabels,
             "unsupported_affirmative_conclusions": self.unsupported_affirmative_conclusions,
             "category_summaries": [s.to_dict() for s in self.category_summaries],
-            "latency_ms": {k: round(v, 3) for k, v in self.latency_ms.items()},
-            "gates": dict(self.gates), "passed": self.passed,
+            "latency_ms": {k: round(v, 3) for k, v in self.latency_ms.items()}, "gates": dict(self.gates), "passed": self.passed,
             "cases": [c.to_dict() for c in self.cases],
         }
 
@@ -728,9 +789,7 @@ def _execute_case(
 ) -> tuple[InvestigationReportDocument, int, FixtureBundle | None, str, tuple[str, ...]]:
     bundle_path = manifest.resolve_bundle(case)
     bundle = load_bundle(bundle_path)
-    spec = case.build_spec(
-        bundle_path=bundle_path, as_of=manifest.default_as_of, out_dir=work_root / case.case_id
-    )
+    spec = case.build_spec(bundle_path=bundle_path, as_of=manifest.default_as_of, out_dir=work_root / case.case_id)
     parity_errors: list[str] = []
     if not case.uses_python_api_inputs:
         run = run_investigation(spec)
@@ -768,11 +827,11 @@ def _execute_case(
         )
         results.append(single.results[0])
     cited_sids = {snap.snapshot_id for result in results for snap in result.snapshots}
-    captured = tuple(f for f in enrichment_fixtures.values() if f.snapshot is not None)
-    kept_sids = same_origin_closure_sids(captured, cited_sids, tuple(scoped_relations.values()))
+    all_scoped = tuple(enrichment_fixtures.values())
+    kept_sids = same_origin_closure_sids(all_scoped, cited_sids, tuple(scoped_relations.values()))
     batch = RecoveryBatchResult(
         request=request, results=tuple(results),
-        snapshots=tuple(f.snapshot for f in captured if f.snapshot is not None and f.snapshot.snapshot_id in kept_sids),
+        snapshots=tuple(f.snapshot for f in all_scoped if f.snapshot is not None and f.snapshot.snapshot_id in kept_sids),
         relations=tuple(r for r in scoped_relations.values() if r.from_snapshot in kept_sids and r.to_snapshot in kept_sids),
     )
     doc = build_report_from_recovery(
@@ -781,14 +840,10 @@ def _execute_case(
     )
     written = export_report(doc, export_format="both", out_dir=spec.out_dir)
     payloads = {p.name: p.read_bytes() for p in written}
-    if (
-        payloads.get(JSON_FILENAME) != doc.to_canonical_bytes()
-        or payloads.get(MARKDOWN_FILENAME) != doc.to_markdown().encode("utf-8")
-    ):
+    if (payloads.get(JSON_FILENAME) != doc.to_canonical_bytes()
+            or payloads.get(MARKDOWN_FILENAME) != doc.to_markdown().encode("utf-8")):
         parity_errors.append("exported_artifacts_differ_from_document")
-    exit_code = (
-        EXIT_UNRESOLVED if spec.fail_on_unresolved and doc.summary.unresolved > 0 else EXIT_OK
-    )
+    exit_code = EXIT_UNRESOLVED if spec.fail_on_unresolved and doc.summary.unresolved > 0 else EXIT_OK
     return doc, exit_code, bundle, "python_api", tuple(parity_errors)
 
 
@@ -869,12 +924,9 @@ def evaluate_case(
     )
     mislabels, _ = audit_original_source_mislabels(doc, fixture_by_sid)
     unsupported, _ = audit_unsupported_affirmatives(doc, fixture_by_sid)
-    failures = list(
-        _check_expectations(
-            case, doc, claim, exit_code=exit_code, digest=digest,
-            parity_errors=parity_errors, citations=citations,
-        )
-    )
+    failures = list(_check_expectations(
+        case, doc, claim, exit_code=exit_code, digest=digest, parity_errors=parity_errors, citations=citations,
+    ))
     if mislabels:
         failures.append(f"original_source_mislabels:{mislabels}")
     if unsupported:
@@ -888,14 +940,12 @@ def evaluate_case(
         status=claim.status, evidence_level=claim.evidence_level,
         settled_rung=claim.recovery.settled_rung if claim.recovery else "",
         is_original_source=claim.recovery.is_original_source if claim.recovery else False,
-        conclusion_affirmative=claim.conclusion.is_affirmative,
-        group_summary=dict(claim.group_summary),
+        conclusion_affirmative=claim.conclusion.is_affirmative, group_summary=dict(claim.group_summary),
         unknown_reasons=tuple(sorted({u.reason for u in claim.unknowns})),
         citations=citations, citations_valid=valid_count, citations_total=len(citations),
         original_source_mislabels=mislabels, unsupported_affirmative_conclusions=unsupported,
         exit_code=exit_code, expected_exit_code=case.expected["exit_code"],
-        latency_ms=latency_ms, report_digest=digest,
-        expected_report_digest=case.expected["report_digest"], execution_path=exec_path,
+        latency_ms=latency_ms, report_digest=digest, expected_report_digest=case.expected["report_digest"], execution_path=exec_path,
     )
 
 
@@ -929,30 +979,21 @@ def _assemble_report(
         cat_results = [r for r in results if r.category == category]
         cat_valid = sum(r.citations_valid for r in cat_results)
         cat_total = sum(r.citations_total for r in cat_results)
-        status_counts = {
-            status: sum(1 for r in cat_results if r.status == status)
-            for status in CLAIM_STATUSES
-            if any(r.status == status for r in cat_results)
-        }
-        summaries.append(
-            CategoryQASummary(
-                category=category, total=len(cat_results),
-                passed=sum(1 for r in cat_results if r.passed),
-                failed=sum(1 for r in cat_results if not r.passed),
-                status_counts=status_counts,
-                citations_valid=cat_valid, citations_total=cat_total,
-                citation_validity=(cat_valid / cat_total) if cat_total else 1.0,
-                original_source_mislabels=sum(r.original_source_mislabels for r in cat_results),
-                unsupported_affirmative_conclusions=sum(r.unsupported_affirmative_conclusions for r in cat_results),
-                latency_ms=_latency_stats([r.latency_ms for r in cat_results]),
-            )
-        )
+        status_counts = {s: sum(1 for r in cat_results if r.status == s) for s in CLAIM_STATUSES if any(r.status == s for r in cat_results)}
+        summaries.append(CategoryQASummary(
+            category=category, total=len(cat_results), passed=sum(1 for r in cat_results if r.passed),
+            failed=sum(1 for r in cat_results if not r.passed), status_counts=status_counts,
+            citations_valid=cat_valid, citations_total=cat_total,
+            citation_validity=(cat_valid / cat_total) if cat_total else 1.0,
+            original_source_mislabels=sum(r.original_source_mislabels for r in cat_results),
+            unsupported_affirmative_conclusions=sum(r.unsupported_affirmative_conclusions for r in cat_results),
+            latency_ms=_latency_stats([r.latency_ms for r in cat_results]),
+        ))
 
     actual_digests = {r.case_id: r.report_digest for r in results}
     actual_golden_digest = compute_golden_set_digest(actual_digests)
-    category_exact = (
-        len(results) == sum(CATEGORY_TARGETS.values())
-        and all(s.total == CATEGORY_TARGETS[s.category] for s in summaries)
+    category_exact = len(results) == sum(CATEGORY_TARGETS.values()) and all(
+        s.total == CATEGORY_TARGETS[s.category] for s in summaries
     )
     gates = {
         "all_cases_passed": total_cases > 0 and passed_cases == total_cases,
@@ -968,8 +1009,7 @@ def _assemble_report(
         passed_cases=passed_cases, failed_cases=total_cases - passed_cases,
         citations_valid=citations_valid, citations_total=citations_total,
         citation_validity=citation_validity, original_source_mislabels=mislabels,
-        unsupported_affirmative_conclusions=unsupported,
-        category_summaries=tuple(summaries),
+        unsupported_affirmative_conclusions=unsupported, category_summaries=tuple(summaries),
         latency_ms=_latency_stats([r.latency_ms for r in results]),
         gates=gates, passed=all(gates.values()), cases=results,
     )
@@ -981,21 +1021,20 @@ def _assemble_report(
 
 
 def render_qa_markdown(report: GoldenQAReport) -> str:
-    """Render deterministic-layout Markdown QA evidence (latency + citations)."""
+    """Render deterministic-layout Markdown QA evidence (all manifest text escaped)."""
     verdict = "PASS" if report.passed else "FAIL"
     lines = [
-        f"# Investigation Mode Golden-Set QA Evidence — {report.golden_set_id}",
+        f"# Investigation Mode Golden-Set QA Evidence — {_md_inline(report.golden_set_id)}",
         "",
         f"- **Overall**: {verdict} ({report.passed_cases}/{report.total_cases} cases passed)",
         f"- **Citation validity**: {report.citation_validity:.2%} "
         f"({report.citations_valid}/{report.citations_total}; gate >= {MIN_CITATION_VALIDITY:.0%}, target 100%)",
         f"- **Original-source mislabels**: {report.original_source_mislabels} (gate: 0)",
         f"- **Unsupported affirmative conclusions**: {report.unsupported_affirmative_conclusions} (gate: 0)",
-        f"- **Latency (ms)**: min={report.latency_ms['min']:.2f}, "
-        f"mean={report.latency_ms['mean']:.2f}, p95={report.latency_ms['p95']:.2f}, "
-        f"max={report.latency_ms['max']:.2f}, total={report.latency_ms['total']:.2f}",
-        f"- **Manifest digest**: `{report.manifest_digest}`",
-        f"- **Golden-set digest**: `{report.golden_set_digest}`",
+        f"- **Latency (ms)**: min={report.latency_ms['min']:.2f}, mean={report.latency_ms['mean']:.2f}, "
+        f"p95={report.latency_ms['p95']:.2f}, max={report.latency_ms['max']:.2f}, total={report.latency_ms['total']:.2f}",
+        f"- **Manifest digest**: `{_md_code(report.manifest_digest)}`",
+        f"- **Golden-set digest**: `{_md_code(report.golden_set_digest)}`",
         "",
         "## Release Gates",
         "",
@@ -1003,64 +1042,56 @@ def render_qa_markdown(report: GoldenQAReport) -> str:
         "| --- | --- |",
     ]
     for name, ok in report.gates.items():
-        lines.append(f"| `{name}` | {'PASS' if ok else 'FAIL'} |")
+        lines.append(f"| `{_md_code(name)}` | {'PASS' if ok else 'FAIL'} |")
 
-    lines.extend(
-        [
-            "",
-            "## Category Summary",
-            "",
-            "| Category | Passed / Total | Statuses | Citation validity | Original mislabels | Unsupported affirmative | Latency mean / max (ms) |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
-        ]
-    )
+    lines.extend([
+        "", "## Category Summary", "",
+        "| Category | Passed / Total | Statuses | Citation validity | Original mislabels | Unsupported affirmative | Latency mean / max (ms) |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ])
     for s in report.category_summaries:
-        statuses = ", ".join(f"{k}={v}" for k, v in s.status_counts.items())
+        statuses = ", ".join(f"{_md_inline(k)}={v}" for k, v in s.status_counts.items())
         lines.append(
-            f"| `{s.category}` | {s.passed}/{s.total} | {statuses} | "
+            f"| `{_md_code(s.category)}` | {s.passed}/{s.total} | {statuses} | "
             f"{s.citation_validity:.2%} ({s.citations_valid}/{s.citations_total}) | "
             f"{s.original_source_mislabels} | {s.unsupported_affirmative_conclusions} | "
             f"{s.latency_ms['mean']:.2f} / {s.latency_ms['max']:.2f} |"
         )
 
-    lines.extend(
-        [
-            "",
-            "## Per-Case Results",
-            "",
-            "| Case | Category | Result | Status | Level | Settled rung | Independent / Contradicting / Same-origin copies | Unknown reasons | Citations | Latency (ms) |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
-        ]
-    )
+    lines.extend([
+        "", "## Per-Case Results", "",
+        "| Case | Category | Result | Status | Level | Settled rung | Independent / Contradicting / Same-origin copies | Unknown reasons | Citations | Latency (ms) |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ])
     for c in report.cases:
         gs = c.group_summary
-        unknowns = ", ".join(c.unknown_reasons) or "none"
+        unknowns = ", ".join(_md_inline(r) for r in c.unknown_reasons) or "none"
         lines.append(
-            f"| `{c.case_id}` | `{c.category}` | {'PASS' if c.passed else 'FAIL'} | "
-            f"`{c.status}` | `{c.evidence_level or 'none'}` | `{c.settled_rung}` | "
+            f"| `{_md_code(c.case_id)}` | `{_md_code(c.category)}` | {'PASS' if c.passed else 'FAIL'} | "
+            f"`{_md_code(c.status)}` | `{_md_code(c.evidence_level or 'none')}` | `{_md_code(c.settled_rung)}` | "
             f"{gs['independent_group_count']} / {gs['contradicting_group_count']} / {gs['same_origin_copy_count']} | "
             f"{unknowns} | {c.citations_valid}/{c.citations_total} | {c.latency_ms:.2f} |"
         )
 
     lines.extend(["", "## Case Detail: Citations, Attempts, and Failures", ""])
     for c in report.cases:
-        lines.append(f"### {c.case_id} — {c.title}")
+        lines.append(f"### {_md_code(c.case_id)} — {_md_inline(c.title)}")
         lines.append("")
         lines.append(
-            f"- Path: `{c.execution_path}` | Exit code: `{c.exit_code}` (expected `{c.expected_exit_code}`) | "
+            f"- Path: `{_md_code(c.execution_path)}` | Exit code: `{c.exit_code}` (expected `{c.expected_exit_code}`) | "
             f"Original source: `{c.is_original_source}` | Affirmative: `{c.conclusion_affirmative}`"
         )
-        lines.append(f"- Report digest: `{c.report_digest}`")
+        lines.append(f"- Report digest: `{_md_code(c.report_digest)}`")
         if c.failures:
             lines.append("- **Failures**:")
             for failure in c.failures:
-                lines.append(f"  - `{failure}`")
+                lines.append(f"  - `{_md_code(failure)}`")
         if c.citations:
             lines.append("- Citations:")
             for cit in c.citations:
-                state = "valid" if cit.valid else "INVALID: " + ", ".join(cit.failures)
+                state = "valid" if cit.valid else "INVALID: " + ", ".join(_md_inline(f) for f in cit.failures)
                 lines.append(
-                    f"  - `{cit.snapshot_id}` [{cit.evidence_level} / {cit.stance}] "
+                    f"  - `{_md_code(cit.snapshot_id)}` [{_md_code(cit.evidence_level)} / {_md_code(cit.stance)}] "
                     f"original={cit.is_original_source} -> {state}"
                 )
         else:
@@ -1070,23 +1101,25 @@ def render_qa_markdown(report: GoldenQAReport) -> str:
 
 
 def write_qa_evidence(report: GoldenQAReport, out_dir: Path) -> tuple[Path, Path]:
-    """Atomically write QA JSON + Markdown after preflighting both targets."""
+    """Atomically write QA JSON + Markdown; reject symlinks in any --out component."""
     if not isinstance(report, GoldenQAReport):
         raise InvestigationGoldenQAError("report must be a GoldenQAReport")
-    if out_dir.is_symlink() or (out_dir.exists() and not out_dir.is_dir()):
+    safe_out = _resolve_system_alias(out_dir)
+    if safe_out.is_symlink() or (safe_out.exists() and not safe_out.is_dir()):
         raise OSError(f"QA output directory is not a regular directory: {out_dir}")
-    json_path = out_dir / QA_JSON_FILENAME
-    md_path = out_dir / QA_MARKDOWN_FILENAME
+    json_path = safe_out / QA_JSON_FILENAME
+    md_path = safe_out / QA_MARKDOWN_FILENAME
     payloads = (
         (json_path, (json.dumps(report.to_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")),
         (md_path, render_qa_markdown(report).encode("utf-8")),
     )
     for path, _ in payloads:
-        resolved = path.parent.resolve() / path.name
-        if path.is_symlink() or (resolved.exists() and not resolved.is_file()):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
             raise OSError(f"refusing to write QA evidence to non-regular path: {path}")
+    # write_atomic -> safe_fs.pinned_directory opens every component with O_NOFOLLOW,
+    # rejecting user symlinks in any --out ancestor without following them via resolve().
     for path, payload in payloads:
-        write_atomic(path.parent.resolve() / path.name, payload, immutable=False)
+        write_atomic(path, payload, immutable=False)
     return json_path, md_path
 
 
@@ -1108,8 +1141,11 @@ def main(argv: Sequence[str] | None = None, *, stdout: TextIO | None = None, std
     try:
         manifest = load_golden_manifest(args.golden_set)
         report = run_golden_qa(manifest)
-    except (InvestigationGoldenQAError, InvestigationContractError, OSError) as exc:
-        print(f"error: {exc}", file=err)
+    except (
+        InvestigationGoldenQAError, InvestigationInputError, InvestigationContractError,
+        KeyError, TypeError, ValueError,
+    ) as exc:
+        print(f"error: {redact_diagnostic(exc)}", file=err)
         return EXIT_INPUT_ERROR
 
     if args.print_digests:

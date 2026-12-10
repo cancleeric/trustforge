@@ -20,6 +20,12 @@ from trustforge.investigation_report_models import ClaimReport
 
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z", re.ASCII)
 _AFFIRMATIVE_HEADLINE = re.compile(r"(?i)^\s*(verified|corroborated)\b")
+_TOKEN_RE = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
+_STOPWORDS = frozenset({"the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "has", "have"})
+_CATEGORY_RANK = {
+    "live_original": 0, "official_mirror": 1, "index_metadata": 2,
+    "archive_snapshot": 3, "secondary_quotation": 4, "unresolved_source": 5,
+}
 _BLOCKING_AFFIRMATIVE_UNKNOWNS = frozenset(
     {"no_evidence", "no_captured_source", "insufficient_evidence", "unresolved_contradiction"}
 )
@@ -52,10 +58,8 @@ class CitationCheck:
             "claim_id": self.claim_id, "evidence_id": self.evidence_id,
             "snapshot_id": self.snapshot_id, "evidence_level": self.evidence_level,
             "stance": self.stance, "is_original_source": self.is_original_source,
-            "exists_in_bundle": self.exists_in_bundle,
-            "exists_in_timeline": self.exists_in_timeline,
-            "hash_verified": self.hash_verified,
-            "uri_traceable": self.uri_traceable, "timestamp_valid": self.timestamp_valid,
+            "exists_in_bundle": self.exists_in_bundle, "exists_in_timeline": self.exists_in_timeline,
+            "hash_verified": self.hash_verified, "uri_traceable": self.uri_traceable, "timestamp_valid": self.timestamp_valid,
             "claim_relevant": self.claim_relevant, "valid": self.valid,
             "failures": list(self.failures),
         }
@@ -67,6 +71,12 @@ def normalize_scope_url(url: str) -> str:
         return validate_url(url, field_name="scope_url")
     except (InvestigationContractError, ValueError):
         return url.partition("#")[0]
+
+
+def _content_tokens(text: Any) -> set[str]:
+    if not isinstance(text, str):
+        return set()
+    return {t for t in _TOKEN_RE.findall(text.lower()) if len(t) >= 3 and t not in _STOPWORDS}
 
 
 def normalized_url_components(fixtures: Sequence[SourceFixture]) -> dict[str, frozenset[str]]:
@@ -110,32 +120,38 @@ def scoped_snapshot_ids(
     )
 
 
-def same_origin_closure_sids(
-    fixtures: Sequence[SourceFixture],
+def _infer_bundle_targets(fixtures: Sequence[SourceFixture]) -> tuple[str, ...]:
+    """Mirror I3 ``_infer_targets`` when auditing a bare I5 report (no recovery)."""
+    captured = [f for f in fixtures if f.snapshot is not None]
+    pool = captured or list(fixtures)
+    ordered = sorted(pool, key=lambda f: (_CATEGORY_RANK[f.category], f.retrieved_at, f.fixture_id))
+    seen: set[str] = set()
+    urls: list[str] = []
+    for fx in ordered:
+        url = fx.requested_url if fx.category in {"live_original", "unresolved_source"} else fx.canonical_url
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return tuple(urls)
+
+
+def _closure_over_records(
+    records: Sequence[tuple[str, str, str, frozenset[str]]],
     cited_sids: set[str],
     relations: Sequence[SourceRelation],
 ) -> frozenset[str]:
-    """Cited snapshots plus same-origin closure (URL, hash, source_id, lineage).
-
-    Relations referencing snapshots outside ``fixtures`` are ignored rather than
-    raising ``KeyError`` so cross-scope bundle relations never crash the audit.
-    """
+    """Shared same-origin closure over ``(sid, source_id, content_hash, url_keys)``."""
     if not cited_sids:
         return frozenset()
-    components = normalized_url_components(fixtures)
-    snap_ids = {f.snapshot.snapshot_id for f in fixtures if f.snapshot is not None}
+    snap_ids = {sid for sid, _, _, _ in records}
     uf = UnionFind(snap_ids)
     by_source: dict[str, str] = {}
     by_hash: dict[str, str] = {}
     by_url: dict[str, str] = {}
-    for fx in fixtures:
-        snap = fx.snapshot
-        if snap is None:
-            continue
-        sid = snap.snapshot_id
-        uf.union(sid, by_source.setdefault(snap.source_id, sid))
-        uf.union(sid, by_hash.setdefault(snap.content_hash, sid))
-        for key in components[fx.fixture_id]:
+    for sid, source_id, content_hash, url_keys in records:
+        uf.union(sid, by_source.setdefault(source_id, sid))
+        uf.union(sid, by_hash.setdefault(content_hash, sid))
+        for key in url_keys:
             uf.union(sid, by_url.setdefault(key, sid))
     for rel in relations:
         if (
@@ -146,29 +162,104 @@ def same_origin_closure_sids(
     return frozenset(sid for sid in snap_ids if uf.find(sid) in roots)
 
 
+def same_origin_closure_sids(
+    fixtures: Sequence[SourceFixture],
+    cited_sids: set[str],
+    relations: Sequence[SourceRelation],
+) -> frozenset[str]:
+    """Cited snapshots plus same-origin closure over full scoped fixtures.
+
+    ``unresolved_source`` fixtures (``snapshot=None``) still contribute their
+    normalized URL bridge, matching I6 ``build_report``.  Out-of-scope relation
+    endpoints are ignored rather than raising ``KeyError``.
+    """
+    if not cited_sids:
+        return frozenset()
+    components = normalized_url_components(fixtures)
+    records = [
+        (fx.snapshot.snapshot_id, fx.snapshot.source_id, fx.snapshot.content_hash, components[fx.fixture_id])
+        for fx in fixtures if fx.snapshot is not None
+    ]
+    return _closure_over_records(records, cited_sids, relations)
+
+
+def _timeline_closure_sids(
+    timeline: Sequence[Any], cited_sids: set[str], relations: Sequence[SourceRelation]
+) -> frozenset[str]:
+    records = [
+        (
+            t.snapshot_id, t.source_id, t.content_hash,
+            frozenset(u for u in (normalize_scope_url(t.uri), normalize_scope_url(t.canonical_url) if t.canonical_url else "") if u),
+        )
+        for t in timeline
+    ]
+    return _closure_over_records(records, cited_sids, relations)
+
+
 def audit_timeline_closure(
     doc: InvestigationReportDocument,
     bundle: FixtureBundle | None,
     target_urls: Sequence[str],
 ) -> tuple[str, ...]:
-    """Verify report timeline holds exactly cited snapshots + their same-origin closure."""
+    """Verify timeline closure, temporal bound, and every entry's bundle integrity."""
     cited = {sid for claim in doc.claims for sid in claim.snapshot_ids}
     actual = {t.snapshot_id for t in doc.timeline}
-    scoped = scope_fixtures(bundle.fixtures, target_urls) if bundle is not None else ()
-    scoped_sids = {f.snapshot.snapshot_id for f in scoped if f.snapshot is not None}
-    raw_relations = bundle.effective_relations() if bundle is not None else doc.effective_relations
-    relations = tuple(
-        r for r in raw_relations if r.from_snapshot in scoped_sids and r.to_snapshot in scoped_sids
-    )
-    expected = same_origin_closure_sids(scoped, cited, relations)
     violations: list[str] = []
+    try:
+        as_of = validate_as_of(getattr(doc, "as_of", None))
+    except (InvestigationContractError, ValueError):
+        as_of = ""
+        violations.append("timeline_invalid_as_of")
+
+    if bundle is not None:
+        scoped = scope_fixtures(bundle.fixtures, target_urls) if target_urls else ()
+        scoped_sids = {f.snapshot.snapshot_id for f in scoped if f.snapshot is not None}
+        relations = tuple(r for r in bundle.effective_relations() if r.from_snapshot in scoped_sids and r.to_snapshot in scoped_sids)
+        expected = same_origin_closure_sids(scoped, cited, relations)
+        fx_by_sid = {f.snapshot.snapshot_id: f for f in scoped if f.snapshot is not None}
+    else:
+        relations = tuple(r for r in doc.effective_relations if r.from_snapshot in actual and r.to_snapshot in actual)
+        expected = _timeline_closure_sids(doc.timeline, cited, relations)
+        fx_by_sid = {}
+
     if not cited <= actual:
         violations.append(f"timeline_missing_cited:{sorted(cited - actual)}")
     if actual - expected:
         violations.append(f"timeline_unrelated_snapshots:{sorted(actual - expected)}")
     if expected - actual:
         violations.append(f"timeline_missing_same_origin_closure:{sorted(expected - actual)}")
-    return tuple(violations)
+
+    groups = getattr(doc, "groups", ())
+    doc_group_of = {sid: g.group_id for g in groups for sid in g.snapshot_ids}
+    doc_group_sids = {g.group_id: set(g.snapshot_ids) for g in groups}
+    for entry in doc.timeline:
+        sid = entry.snapshot_id
+        try:
+            if not as_of or validate_as_of(entry.captured_at) > as_of:
+                violations.append(f"timeline_captured_after_as_of:{sid}")
+        except (InvestigationContractError, ValueError):
+            violations.append(f"timeline_invalid_captured_at:{sid}")
+        if doc_group_of.get(sid) != entry.group_id or sid not in doc_group_sids.get(entry.group_id, set()):
+            violations.append(f"timeline_entry_mismatch:{sid}:group_id")
+        if bundle is None:
+            continue
+        fx = fx_by_sid.get(sid)
+        if fx is None or fx.snapshot is None:
+            violations.append(f"timeline_entry_not_in_bundle_scope:{sid}")
+            continue
+        snap = fx.snapshot
+        payload_ok = fx.has_verified_payload and snap.excerpt.encode("utf-8") in fx.payload
+        if not (entry.uri == fx.requested_url == snap.uri):
+            violations.append(f"timeline_entry_mismatch:{sid}:uri")
+        if not (entry.captured_at == fx.retrieved_at == snap.captured_at):
+            violations.append(f"timeline_entry_mismatch:{sid}:captured_at")
+        if not (payload_ok and entry.content_hash == fx.content_sha256 == snap.content_hash == sha256_digest(fx.payload)):
+            violations.append(f"timeline_entry_mismatch:{sid}:content_hash")
+        if not (payload_ok and bool(snap.excerpt) and entry.excerpt == snap.excerpt):
+            violations.append(f"timeline_entry_mismatch:{sid}:excerpt")
+        if not (entry.source_id == snap.source_id and entry.kind == snap.kind):
+            violations.append(f"timeline_entry_mismatch:{sid}:source_or_kind")
+    return tuple(dict.fromkeys(violations))
 
 
 def audit_citations(
@@ -177,17 +268,29 @@ def audit_citations(
     bundle: FixtureBundle | None,
     fixture_by_sid: Mapping[str, Any],
     expected: Mapping[str, Any],
+    as_of: str,
+    target_urls: Sequence[str] | None = None,
     timeline_by_sid: Mapping[str, Any] | None = None,
-    as_of: str | None = None,
 ) -> tuple[CitationCheck, ...]:
     """Audit every cited snapshot for existence, hash, URI/time, and relevance.
 
-    Every cited snapshot must be explicitly listed in ``required_citations`` with
-    non-empty ``excerpt_contains`` keywords, matching ``uri``/``captured_at``,
-    matching stance, and claim keywords present in the verified excerpt.
+    ``as_of`` is required so temporal checks can never be silently skipped.
+    Every cited snapshot must be listed in ``required_citations`` with non-blank
+    ``excerpt_contains`` keywords, matching ``uri``/``captured_at``/``stance``,
+    bidirectional ``is_original_source``, and lexical relevance to ``claim.text``.
     """
+    as_of = validate_as_of(as_of)
     required_by_sid = {c["snapshot_id"]: c for c in expected["required_citations"]}
-    scoped_sids = scoped_snapshot_ids(bundle, claim.recovery.target_urls if claim.recovery else ())
+    if claim.recovery is not None:
+        urls = claim.recovery.target_urls
+    elif target_urls is not None:
+        urls = tuple(target_urls)
+    elif bundle is not None:
+        urls = _infer_bundle_targets(bundle.fixtures)
+    else:
+        urls = ()
+    scoped_sids = scoped_snapshot_ids(bundle, urls) if bundle is not None and urls else None
+    claim_tokens = _content_tokens(getattr(claim, "text", ""))
     linked_ids = set(claim.linked_evidence_ids)
     checks: list[CitationCheck] = []
     seen_sids: set[str] = set()
@@ -211,8 +314,7 @@ def audit_citations(
             if snap is not None and fx is not None:
                 actual_hash = sha256_digest(fx.payload) if fx.has_verified_payload else ""
                 hash_ok = (
-                    exists and fx.has_verified_payload
-                    and fx.content_sha256 == snap.content_hash == actual_hash
+                    exists and fx.has_verified_payload and fx.content_sha256 == snap.content_hash == actual_hash
                     and bool(snap.excerpt) and snap.excerpt.encode("utf-8") in fx.payload
                 )
             if not hash_ok:
@@ -221,13 +323,16 @@ def audit_citations(
             req = required_by_sid.get(sid)
             uri_ok = False
             ts_ok = False
-            relevant = ev.is_linked and ev.evidence_id in linked_ids and ev.claim_id == claim.claim_id
+            relevant = (
+                ev.is_linked and ev.evidence_id in linked_ids and ev.claim_id == claim.claim_id
+                and bool(claim_tokens)
+            )
+            if not claim_tokens:
+                failures.append("empty_or_uninformative_claim_text")
             if snap is not None and fx is not None:
                 try:
                     validate_url(snap.uri, field_name="citation.uri")
-                    uri_ok = exists and fx.requested_url == snap.uri and (
-                        entry is None or entry.uri == snap.uri
-                    )
+                    uri_ok = exists and fx.requested_url == snap.uri and (entry is None or entry.uri == snap.uri)
                 except (InvestigationContractError, ValueError):
                     uri_ok = False
                 try:
@@ -237,17 +342,21 @@ def audit_citations(
                     ) and (entry is None or entry.captured_at == snap.captured_at)
                 except (InvestigationContractError, ValueError):
                     ts_ok = False
-                if entry is not None and (
-                    entry.content_hash != snap.content_hash or entry.group_id not in ev.group_ids
-                ):
+                if entry is not None and (entry.content_hash != snap.content_hash or entry.group_id not in ev.group_ids):
                     hash_ok = False
                     failures.append("timeline_hash_or_group_mismatch")
+                if claim_tokens and not (claim_tokens & _content_tokens(snap.excerpt)):
+                    relevant = False
+                    failures.append("claim_text_unrelated_to_citation")
                 if req is None:
                     relevant = False
                     failures.append("unlisted_citation_not_in_required_citations")
                 else:
-                    kws = req["excerpt_contains"]
-                    if not kws:
+                    raw_kws = req["excerpt_contains"]
+                    kws_ok = isinstance(raw_kws, list) and bool(raw_kws) and all(
+                        isinstance(kw, str) and bool(kw.strip()) for kw in raw_kws
+                    )
+                    if not kws_ok:
                         relevant = False
                         failures.append("required_citation_missing_excerpt_keywords")
                     if normalize_scope_url(req["uri"]) != normalize_scope_url(snap.uri):
@@ -258,10 +367,11 @@ def audit_citations(
                         ts_ok = False
                         relevant = False
                         failures.append("citation_captured_at_mismatch")
-                    if ev.stance != req["stance"] or any(kw not in snap.excerpt for kw in kws):
+                    if not kws_ok or ev.stance != req["stance"] or any(kw not in snap.excerpt for kw in raw_kws):
                         relevant = False
-                        failures.append("citation_excerpt_or_stance_mismatch")
-                if as_of is not None and snap.captured_at > as_of:
+                        if kws_ok:
+                            failures.append("citation_excerpt_or_stance_mismatch")
+                if snap.captured_at > as_of:
                     ts_ok = False
                     relevant = False
                     failures.append("citation_captured_after_as_of")
@@ -270,7 +380,7 @@ def audit_citations(
                 failures.append("uri_not_traceable")
             if not ts_ok:
                 failures.append("timestamp_not_traceable")
-            if sid not in scoped_sids:
+            if scoped_sids is not None and sid not in scoped_sids:
                 relevant = False
                 failures.append("citation_outside_target_url_scope")
             if claim.status in {"verified", "corroborated"} and ev.stance == "contradicting":
@@ -311,14 +421,15 @@ def audit_citations(
                 claim_relevant=False, failures=("required_citation_not_cited_by_claim",),
             )
         )
+    # Bidirectional is_original_source check (snapshot-level across citing evidences).
     for req in expected["required_citations"]:
-        if not req["is_original_source"]:
-            continue
         sid = req["snapshot_id"]
+        expected_orig = req["is_original_source"]
         matching = [c for c in checks if c.snapshot_id == sid]
-        if matching and not any(c.is_original_source for c in matching):
+        actual_orig = any(c.is_original_source for c in matching)
+        if matching and actual_orig != expected_orig:
             checks = [
-                replace(c, failures=(*c.failures, "expected_live_original_flag_missing"))
+                replace(c, failures=(*c.failures, "citation_original_source_mismatch"))
                 if c.snapshot_id == sid and c.valid else c
                 for c in checks
             ]
@@ -360,10 +471,9 @@ def audit_original_source_mislabels(
                     continue
                 fx = fixture_by_sid.get(att.snapshot_id)
                 if not (
-                    ev.evidence_id in valid_eids and att.rung == "live"
-                    and att.outcome == "selected" and att.evidence_level == "E3"
-                    and att.evidence_id == ev.evidence_id and att.snapshot_id in ev.snapshot_ids
-                    and fx is not None and fx.category == "live_original"
+                    ev.evidence_id in valid_eids and att.rung == "live" and att.outcome == "selected"
+                    and att.evidence_level == "E3" and att.evidence_id == ev.evidence_id
+                    and att.snapshot_id in ev.snapshot_ids and fx is not None and fx.category == "live_original"
                 ):
                     violations.append(f"{claim.claim_id}:evidence_attempt:{ev.evidence_id}:{att.rung}")
         if claim.recovery is not None:
@@ -381,9 +491,8 @@ def audit_original_source_mislabels(
                 fx = fixture_by_sid.get(att.snapshot_id)
                 owner = next((ev for ev in claim.evidences if ev.evidence_id == att.evidence_id), None)
                 if not (
-                    att.rung == "live" and att.outcome == "selected"
-                    and att.evidence_level == "E3" and att.evidence_id in valid_eids
-                    and fx is not None and fx.category == "live_original"
+                    att.rung == "live" and att.outcome == "selected" and att.evidence_level == "E3"
+                    and att.evidence_id in valid_eids and fx is not None and fx.category == "live_original"
                     and owner is not None and att.snapshot_id in owner.snapshot_ids
                 ):
                     violations.append(f"{claim.claim_id}:attempt:{att.rung}:{att.outcome}")
@@ -394,9 +503,8 @@ def audit_original_source_mislabels(
             continue
         fx = fixture_by_sid.get(entry.snapshot_id)
         if not (
-            entry.category == "live_original" and entry.kind == "primary"
-            and entry.availability == "available" and fx is not None
-            and fx.category == "live_original" and fx.has_verified_payload
+            entry.category == "live_original" and entry.kind == "primary" and entry.availability == "available"
+            and fx is not None and fx.category == "live_original" and fx.has_verified_payload
         ):
             violations.append(f"timeline:{entry.snapshot_id}:{entry.category}")
     return len(violations), tuple(violations)
@@ -409,43 +517,50 @@ def audit_unsupported_affirmatives(
     violations: list[str] = []
     artifact_digests = set(getattr(doc, "artifact_digests", ()))
     for claim in doc.claims:
+        conclusion = claim.conclusion
+        headline = getattr(conclusion, "headline", "")
         affirmative = (
-            claim.conclusion.is_affirmative
+            getattr(conclusion, "is_affirmative", False) is True
             or claim.status in {"verified", "corroborated"}
-            or bool(_AFFIRMATIVE_HEADLINE.match(claim.conclusion.headline))
+            or bool(isinstance(headline, str) and _AFFIRMATIVE_HEADLINE.match(headline))
         )
         if not affirmative:
             continue
         reasons = {u.reason for u in claim.unknowns}
         linked = [ev for ev in claim.evidences if ev.is_linked]
         sourced = [ev for ev in linked if ev.is_sourced]
-        cited_ok = bool(sourced) and all(
-            sid in fixture_by_sid
-            and fixture_by_sid[sid].has_verified_payload
-            and fixture_by_sid[sid].content_sha256 == fixture_by_sid[sid].snapshot.content_hash
-            and sha256_digest(fixture_by_sid[sid].payload) == fixture_by_sid[sid].content_sha256
-            for ev in sourced for sid in ev.snapshot_ids
+        cited_ok = (
+            bool(sourced)
+            and all(bool(ev.snapshot_ids) for ev in sourced)
+            and all(
+                sid in fixture_by_sid
+                and fixture_by_sid[sid].snapshot is not None
+                and fixture_by_sid[sid].has_verified_payload
+                and fixture_by_sid[sid].content_sha256 == fixture_by_sid[sid].snapshot.content_hash
+                and sha256_digest(fixture_by_sid[sid].payload) == fixture_by_sid[sid].content_sha256
+                for ev in sourced for sid in ev.snapshot_ids
+            )
         )
-        actual_max = max((ev.level for ev in sourced), key=lambda lvl: LEVEL_RANK[lvl], default="")
+        levels = [getattr(ev, "level", None) for ev in sourced]
+        levels_ok = bool(levels) and all(lvl in LEVEL_RANK for lvl in levels)
+        actual_max = max(levels, key=lambda lvl: LEVEL_RANK[lvl]) if levels_ok else "invalid"
         e4_ok = all(
-            getattr(ev, "level", "") != "E4"
+            getattr(ev, "level", None) != "E4"
             or (
-                bool(_SHA256.match(ev.reproduced_from))
+                isinstance(getattr(ev, "reproduced_from", None), str) and bool(_SHA256.match(ev.reproduced_from))
                 and ev.reproduced_from in artifact_digests
-                and bool(ev.note.strip())
+                and isinstance(getattr(ev, "note", None), str) and bool(ev.note.strip())
             )
             for ev in linked
         )
-        gs = claim.group_summary
+        gs = claim.group_summary if isinstance(claim.group_summary, Mapping) else {}
+        contra = gs.get("contradicting_group_count", -1)
+        indep = gs.get("independent_group_count", -1)
         threshold_ok = False
         if claim.status == "verified":
-            threshold_ok = actual_max in {"E3", "E4"} and gs["contradicting_group_count"] == 0
+            threshold_ok = actual_max in {"E3", "E4"} and contra == 0
         elif claim.status == "corroborated":
-            threshold_ok = (
-                LEVEL_RANK.get(actual_max, -1) >= 2
-                and gs["independent_group_count"] >= 2
-                and gs["contradicting_group_count"] == 0
-            )
+            threshold_ok = LEVEL_RANK.get(actual_max, -1) >= 2 and indep >= 2 and contra == 0
         if (
             not claim.has_sourced_evidence or not cited_ok or not e4_ok or not threshold_ok
             or actual_max != claim.evidence_level

@@ -35,6 +35,7 @@ from trustforge.investigation_golden_qa import (
     MIN_CITATION_VALIDITY,
     QA_JSON_FILENAME,
     QA_MARKDOWN_FILENAME,
+    GoldenCase,
     GoldenSetManifest,
     InvestigationGoldenQAError,
     _execute_case,
@@ -98,6 +99,21 @@ def _run_py(*args: str, env_extra: dict[str, str] | None = None) -> subprocess.C
 
 def _load_case(manifest, case_id: str):
     return next(c for c in manifest.cases if c.case_id == case_id)
+
+
+def _raw_manifest() -> dict:
+    return json.loads(GOLDEN_MANIFEST.read_text(encoding="utf-8"))
+
+
+def _tl_doc(doc, timeline):
+    return SimpleNamespace(claims=doc.claims, timeline=tuple(timeline), effective_relations=doc.effective_relations, as_of=doc.as_of, groups=doc.groups)
+
+
+def _audit(claim, bundle, fx_map, expected, *, doc=None, **kw):
+    kw.setdefault("as_of", AS_OF)
+    if doc is not None:
+        kw.setdefault("timeline_by_sid", {t.snapshot_id: t for t in doc.timeline})
+    return audit_citations(claim, bundle=bundle, fixture_by_sid=fx_map, expected=expected, **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -405,18 +421,18 @@ def test_audit_citations_detects_missing_bundle_out_of_scope_and_dropped_require
     claim = doc.claims[0]
     fixture_by_sid = {f.snapshot.snapshot_id: f for f in bundle.fixtures if f.snapshot is not None}
 
-    missing = audit_citations(claim, bundle=FixtureBundle(bundle_id="b-empty", description="e", created_at=AS_OF, fixtures=()), fixture_by_sid={}, expected=case.expected)
+    missing = _audit(claim, FixtureBundle(bundle_id="b-empty", description="e", created_at=AS_OF, fixtures=()), {}, case.expected)
     assert missing and all(not c.valid and not c.exists_in_bundle for c in missing)
 
     out_of_scope = replace(claim, recovery=replace(claim.recovery, target_urls=("https://unrelated.fixture.invalid/x",)))
-    scoped = audit_citations(out_of_scope, bundle=bundle, fixture_by_sid=fixture_by_sid, expected=case.expected)
+    scoped = _audit(out_of_scope, bundle, fixture_by_sid, case.expected)
     assert any("citation_outside_target_url_scope" in c.failures for c in scoped)
 
     entry = doc.timeline[0]
     tampered_timeline = {entry.snapshot_id: replace(entry, content_hash="sha256:" + "0" * 64)}
-    tl_bad = audit_citations(claim, bundle=bundle, fixture_by_sid=fixture_by_sid, expected=case.expected, timeline_by_sid=tampered_timeline)
+    tl_bad = _audit(claim, bundle, fixture_by_sid, case.expected, timeline_by_sid=tampered_timeline)
     assert any("timeline_hash_or_group_mismatch" in c.failures and not c.valid for c in tl_bad)
-    tl_missing = audit_citations(claim, bundle=bundle, fixture_by_sid=fixture_by_sid, expected=case.expected, timeline_by_sid={})
+    tl_missing = _audit(claim, bundle, fixture_by_sid, case.expected, timeline_by_sid={})
     assert any("snapshot_missing_from_timeline" in c.failures and not c.valid for c in tl_missing)
     assert all(c.exists_in_bundle and not c.exists_in_timeline for c in tl_missing)
 
@@ -425,10 +441,10 @@ def test_audit_citations_detects_missing_bundle_out_of_scope_and_dropped_require
         "required_citations": (*case.expected["required_citations"], {
             "snapshot_id": "snap-g-live01-dropped", "uri": "https://aurora.fixture.invalid/dropped",
             "captured_at": "2026-12-11T00:01:00Z", "stance": "supporting",
-            "is_original_source": False, "excerpt_contains": [],
+            "is_original_source": False, "excerpt_contains": ["dropped"],
         }),
     }
-    dropped = audit_citations(claim, bundle=bundle, fixture_by_sid=fixture_by_sid, expected=extra_req)
+    dropped = _audit(claim, bundle, fixture_by_sid, extra_req)
     assert any("required_citation_not_cited_by_claim" in c.failures for c in dropped)
 
 
@@ -463,8 +479,6 @@ def test_audit_original_source_mislabels_and_unsupported_affirmatives_catch_tamp
     # No-evidence / E0 / below-threshold claims must never emit affirmative conclusions.
     # I5 DTO constructors already block these states; exercise the QA auditor directly
     # on tampered in-memory shapes to prove defense-in-depth detection.
-    from types import SimpleNamespace
-
     no_ev = SimpleNamespace(
         claim_id="claim-no-ev", status="verified", evidence_level="",
         conclusion=SimpleNamespace(is_affirmative=True, headline="Verified"),
@@ -496,7 +510,7 @@ def test_audit_original_source_mislabels_and_unsupported_affirmatives_catch_tamp
 
 def test_digest_and_manifest_tampering_fail_closed(tmp_path: pathlib.Path) -> None:
     manifest = load_golden_manifest(GOLDEN_MANIFEST)
-    raw = json.loads(GOLDEN_MANIFEST.read_text(encoding="utf-8"))
+    raw = _raw_manifest()
 
     # Wrong per-case report_digest (with matching rollup) fails the case and digests_match gate.
     shutil.copytree(GOLDEN_MANIFEST.parent / "bundles", tmp_path / "bundles")
@@ -542,7 +556,7 @@ def test_digest_and_manifest_tampering_fail_closed(tmp_path: pathlib.Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_operator_guide_covers_required_topics_and_five_fixed_cli_commands() -> None:
+def test_operator_guide_covers_required_topics_and_five_fixed_cli_commands(tmp_path: pathlib.Path) -> None:
     assert OPERATOR_GUIDE.is_file(), "missing docs/runbooks/INVESTIGATION-MODE-OPERATOR-GUIDE.md"
     text = OPERATOR_GUIDE.read_text(encoding="utf-8")
     for token in (
@@ -574,21 +588,47 @@ def test_operator_guide_covers_required_topics_and_five_fixed_cli_commands() -> 
                 idx += 1
             commands.append((tag, block))
         idx += 1
-    assert [tag for tag, _ in commands] == [
-        "fixed-case:1", "fixed-case:2", "fixed-case:3", "fixed-case:4",
-        "fixed-case:5a", "fixed-case:5b", "multi-claim-example",
-    ]
+    assert [tag for tag, _ in commands] == ["fixed-case:1", "fixed-case:2", "fixed-case:3", "fixed-case:4", "fixed-case:5a", "fixed-case:5b", "multi-claim-example"]
 
     env = _subprocess_env()
+    out_dirs = {"fixed-case:1": "case-1", "fixed-case:2": "case-2", "fixed-case:3": "case-3", "fixed-case:4": "case-4",
+                "fixed-case:5a": "case-5a-insufficient", "fixed-case:5b": "case-5b-unresolved", "multi-claim-example": "multi-claim"}
     for tag, block in commands:
         assert len(block) > 0 and sum("trustforge.cli investigate" in ln for ln in block) == 1
-        script = "\n".join(block)
+        script = "\n".join(block).replace("out/investigation-guide/", str(tmp_path) + "/")
         res = subprocess.run(
             ["/bin/bash", "-c", script], cwd=str(ROOT), env=env,
             capture_output=True, text=True, timeout=60,
         )
         expected_rc = 3 if tag in ("fixed-case:4", "fixed-case:5b", "multi-claim-example") else 0
         assert res.returncode == expected_rc, f"{tag} rc={res.returncode}\n{res.stdout}\n{res.stderr}"
+        report = json.loads((tmp_path / out_dirs[tag] / "investigation_report.json").read_text(encoding="utf-8"))
+        claims = {c["text"]: c for c in report["claims"]}
+        first = report["claims"][0]
+        if tag == "fixed-case:1":
+            assert (first["status"], first["evidence_level"], first["recovery"]["is_original_source"]) == ("verified", "E3", True)
+        elif tag == "fixed-case:2":
+            assert (first["status"], first["evidence_level"], first["recovery"]["is_original_source"], first["recovery"]["settled_rung"]) == ("verified", "E3", False, "official_mirror")
+        elif tag == "fixed-case:3":
+            assert (first["status"], first["evidence_level"]) == ("corroborated", "E2")
+            assert first["group_summary"]["independent_group_count"] == 2
+            assert first["group_summary"]["same_origin_copy_count"] >= 1
+            assert any("deduplicated_same_origin:snap-g-dup01-audit" in a["detail"] for a in first["recovery"]["attempts"])
+        elif tag == "fixed-case:4":
+            assert first["status"] == "unresolved" and first["conclusion"]["is_affirmative"] is False
+            assert "unresolved_contradiction" in {u["reason"] for u in first["unknowns"]}
+            assert first["supporting_evidence_ids"] and first["contradicting_evidence_ids"]
+        elif tag == "fixed-case:5a":
+            assert first["status"] == "unverified"
+            assert "insufficient_evidence" in {u["reason"] for u in first["unknowns"]}
+        elif tag == "fixed-case:5b":
+            assert first["status"] == "unresolved"
+            assert {"no_evidence", "unresolved_source"} <= {u["reason"] for u in first["unknowns"]}
+        elif tag == "multi-claim-example":
+            statuses = {c["status"] for c in claims.values()}
+            assert statuses == {"verified", "unresolved"}
+            unbound = claims["Unbound claim without any URL."]
+            assert unbound["status"] == "unresolved" and unbound["recovery"]["target_urls"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -630,7 +670,7 @@ def test_finding1_audit_timeline_closure_cross_scope_relation_and_three_branches
         bundle=base,
     ).timeline if t.snapshot_id == "snap-rec-toolbar-quote")
     t2 = tuple(sorted((*doc.timeline, extra), key=lambda t: t.sort_key))
-    d2 = SimpleNamespace(claims=doc.claims, timeline=t2, effective_relations=doc.effective_relations)
+    d2 = _tl_doc(doc, t2)
     assert any(v.startswith("timeline_unrelated_snapshots:") for v in audit_timeline_closure(d2, bundle, (draft_url,)))
 
     # Branch 3: timeline_missing_same_origin_closure (drop skipped archive from mirror closure).
@@ -682,21 +722,21 @@ def test_finding3_audit_citations_unlisted_keywords_uri_and_captured_at() -> Non
     tl_map = {t.snapshot_id: t for t in doc.timeline}
     cit0 = case.expected["required_citations"][0]
 
-    raw = json.loads(GOLDEN_MANIFEST.read_text(encoding="utf-8"))
+    raw = _raw_manifest()
     raw["cases"][0]["expected"]["required_citations"][0]["excerpt_contains"] = []
     with pytest.raises(InvestigationGoldenQAError, match="excerpt_contains"):
         GoldenSetManifest.from_dict(raw, root_dir=GOLDEN_MANIFEST.parent, manifest_digest="sha256:" + "0" * 64)
 
-    unlisted = audit_citations(claim, bundle=bundle, fixture_by_sid=fx_map, expected={**case.expected, "required_citations": ()}, timeline_by_sid=tl_map)
+    unlisted = _audit(claim, bundle, fx_map, {**case.expected, "required_citations": ()}, doc=doc)
     assert any("unlisted_citation_not_in_required_citations" in c.failures and not c.valid for c in unlisted)
 
-    empty_kw = audit_citations(claim, bundle=bundle, fixture_by_sid=fx_map, expected={**case.expected, "required_citations": ({**cit0, "excerpt_contains": []},)}, timeline_by_sid=tl_map)
+    empty_kw = _audit(claim, bundle, fx_map, {**case.expected, "required_citations": ({**cit0, "excerpt_contains": []},)}, doc=doc)
     assert any("required_citation_missing_excerpt_keywords" in c.failures and not c.valid for c in empty_kw)
 
-    bad_uri = audit_citations(claim, bundle=bundle, fixture_by_sid=fx_map, expected={**case.expected, "required_citations": ({**cit0, "uri": "https://aurora.fixture.invalid/other"},)}, timeline_by_sid=tl_map)
+    bad_uri = _audit(claim, bundle, fx_map, {**case.expected, "required_citations": ({**cit0, "uri": "https://aurora.fixture.invalid/other"},)}, doc=doc)
     assert any("citation_uri_mismatch" in c.failures and not c.uri_traceable for c in bad_uri)
 
-    bad_ts = audit_citations(claim, bundle=bundle, fixture_by_sid=fx_map, expected={**case.expected, "required_citations": ({**cit0, "captured_at": "2026-12-11T00:59:00Z"},)}, timeline_by_sid=tl_map)
+    bad_ts = _audit(claim, bundle, fx_map, {**case.expected, "required_citations": ({**cit0, "captured_at": "2026-12-11T00:59:00Z"},)}, doc=doc)
     assert any("citation_captured_at_mismatch" in c.failures and not c.timestamp_valid for c in bad_ts)
 
 
@@ -770,7 +810,7 @@ def test_finding6_clean_press_quotes_and_default_as_of_temporal_gate(tmp_path: p
                 assert fx.payload.startswith(b"{") or fx.payload.startswith(b"<?xml")
 
     shutil.copytree(GOLDEN_MANIFEST.parent, tmp_path / "gs")
-    bad = json.loads(GOLDEN_MANIFEST.read_text(encoding="utf-8"))
+    bad = _raw_manifest()
     bad["default_as_of"] = "2026-12-11T00:00:00Z"
     (tmp_path / "gs" / "manifest.json").write_text(json.dumps(bad), encoding="utf-8")
     with pytest.raises(InvestigationGoldenQAError, match="precedes fixture retrieval"):
@@ -834,3 +874,244 @@ def test_finding8_write_qa_evidence_atomic_preflight_and_module_size(tmp_path: p
         text = mod_path.read_text(encoding="utf-8")
         for banned in ("socket", "urllib", "requests", "httpx", "aiohttp", "http.client", "ssl", "boto3"):
             assert f"import {banned}" not in text and f"from {banned}" not in text
+
+
+# ---------------------------------------------------------------------------
+# Round-2 review findings (PR #1560): regression tests
+# ---------------------------------------------------------------------------
+
+
+def _write_gs_copy(tmp_path: pathlib.Path, mutate) -> pathlib.Path:
+    gs = tmp_path / "gs"
+    if not gs.exists():
+        shutil.copytree(GOLDEN_MANIFEST.parent, gs)
+    doc = _raw_manifest()
+    mutate(doc)
+    mpath = gs / "manifest.json"
+    mpath.write_text(json.dumps(doc, ensure_ascii=True), encoding="utf-8")
+    return mpath
+
+
+def _run_qa_main(mpath: pathlib.Path, out: pathlib.Path) -> tuple[int, str]:
+    err = io.StringIO()
+    rc = qa_main(["--golden-set", str(mpath), "--out", str(out)], stdout=io.StringIO(), stderr=err)
+    return rc, err.getvalue()
+
+
+def test_r2_finding1_qa_main_exception_boundary_and_markdown_escaping(tmp_path: pathlib.Path) -> None:
+    idx_insuf = next(i for i, c in enumerate(_raw_manifest()["cases"]) if c["case_id"] == "insuf-02")
+    mutations = [
+        lambda d: d["cases"][idx_insuf].update({"inferences": None}),
+        lambda d: d["cases"][idx_insuf].update({"reproductions": 123}),
+        lambda d: d["cases"][idx_insuf].update({"inferences": [{"claim_index": 0}]}),
+        lambda d: d["cases"][0].update({"title": "Lone surrogate \ud800"}),
+        lambda d: d["cases"][0]["spec"].update({"subject": "Bad \ud800"}),
+        lambda d: d["cases"][0]["expected"]["required_citations"][0].update({"uri": "not-a-url"}),
+    ]
+    for i, mutate in enumerate(mutations):
+        mpath = _write_gs_copy(tmp_path / f"m{i}", mutate)
+        rc, err = _run_qa_main(mpath, tmp_path / f"out{i}")
+        assert rc == 2, f"mutation {i} rc={rc}: {err}"
+        assert err.startswith("error: ") and len(err.strip().splitlines()) == 1
+        assert "Traceback" not in err and "precedes fixture retrieval" not in err
+
+    huge = tmp_path / "huge.json"
+    huge.write_bytes(b" " * (1_048_576 + 1))
+    rc, err = _run_qa_main(huge, tmp_path / "out-huge")
+    assert rc == 2 and err.startswith("error: ") and "Traceback" not in err
+
+    report = run_golden_qa(load_golden_manifest(GOLDEN_MANIFEST))
+    evil = "Evil\n# Forged Heading\n| `forged` | PASS |\x1b[31m"
+    bad_report = replace(report, cases=(replace(report.cases[0], title=evil), *report.cases[1:]))
+    md = render_qa_markdown(bad_report)
+    assert "\n# Forged Heading" not in md and "\x1b" not in md
+    assert "\\# Forged Heading" in md and "\\| \\`forged\\` \\| PASS \\|" in md
+
+
+def test_r2_finding2_python_api_closure_preserves_unresolved_url_bridge(tmp_path: pathlib.Path) -> None:
+    from trustforge.investigation_contract import SourceRelation, SourceSnapshot
+    from trustforge.investigation_fixtures import SourceFixture
+    from trustforge.investigation_golden_audit import same_origin_closure_sids
+
+    p1 = b"<html><p>Mirror primary notice v1.</p></html>\n"
+    p2 = b"<html><p>Alias quotation of notice v1.</p></html>\n"
+    snap1 = SourceSnapshot(snapshot_id="snap-bridge-mirror", source_id="src-m", uri="https://mirror.fixture.invalid/n", captured_at="2026-12-11T00:01:00Z", content_hash=sha256_digest(p1), kind="primary", excerpt="Mirror primary notice v1.")
+    mirror = SourceFixture(fixture_id="fix-bridge-mirror", category="official_mirror", retrieval_method="official_mirror", availability="available", evidence_level="E3", requested_url="https://mirror.fixture.invalid/n", canonical_url="https://origin.fixture.invalid/a", retrieved_at="2026-12-11T00:01:00Z", http_status=200, content_type="text/html", content_file="sources/m.html", content_sha256=sha256_digest(p1), snapshot=snap1).with_payload(p1)
+    bridge = SourceFixture(fixture_id="fix-bridge-gone", category="unresolved_source", retrieval_method="unresolved", availability="deleted", evidence_level="E0", requested_url="https://origin.fixture.invalid/a", canonical_url="https://alias.fixture.invalid/a", retrieved_at="2026-12-11T00:00:30Z", http_status=410, failure_reason="http_410_gone")
+    snap2 = SourceSnapshot(snapshot_id="snap-bridge-alias", source_id="src-a", uri="https://alias.fixture.invalid/a", captured_at="2026-12-11T00:02:00Z", content_hash=sha256_digest(p2), kind="secondary", excerpt="Alias quotation of notice v1.")
+    alias_q = SourceFixture(fixture_id="fix-bridge-alias", category="secondary_quotation", retrieval_method="secondary_quote", availability="available", evidence_level="E1", requested_url="https://alias.fixture.invalid/a", retrieved_at="2026-12-11T00:02:00Z", http_status=200, content_type="text/html", content_file="sources/a.html", content_sha256=sha256_digest(p2), snapshot=snap2).with_payload(p2)
+
+    full = same_origin_closure_sids((mirror, bridge, alias_q), {"snap-bridge-mirror"}, ())
+    filtered = same_origin_closure_sids((mirror, alias_q), {"snap-bridge-mirror"}, ())
+    assert full == frozenset({"snap-bridge-mirror", "snap-bridge-alias"})
+    assert filtered == frozenset({"snap-bridge-mirror"})
+
+    bundle = FixtureBundle(bundle_id="bundle-bridge", description="bridge", created_at=AS_OF, fixtures=(mirror, bridge, alias_q))
+    bdir = tmp_path / "bundles" / "bridge"
+    (bdir / "sources").mkdir(parents=True)
+    (bdir / "sources" / "m.html").write_bytes(p1)
+    (bdir / "sources" / "a.html").write_bytes(p2)
+    (bdir / "bundle.json").write_bytes(bundle.to_canonical_bytes())
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    case = GoldenCase(
+        case_id="bridge", category="live_source", title="bridge", description="bridge",
+        bundle="bundles/bridge/bundle.json",
+        spec={"claims": ["Mirror primary notice v1."], "target_urls": ["https://mirror.fixture.invalid/n"]},
+        reproductions=({"claim_index": 0, "reproduced_from": sha256_digest(b"r"), "snapshot_ids": ["snap-bridge-mirror"], "note": "Replay notice v1."},),
+        expected=_load_case(manifest, "live-05").expected,
+    )
+    doc, _, _, path, _ = _execute_case(replace(manifest, root_dir=tmp_path), case, work_root=tmp_path / "w")
+    assert path == "python_api"
+    assert {t.snapshot_id for t in doc.timeline} == {"snap-bridge-mirror", "snap-bridge-alias"}
+
+
+def test_r2_finding3_audit_citations_bidirectional_original_flag() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    for cid, forged_flag in (("live-01", False), ("arch-01", True)):
+        case, bundle, doc, fx_map = _build_case_doc(manifest, cid)
+        req = {**case.expected["required_citations"][0], "is_original_source": forged_flag}
+        checks = _audit(doc.claims[0], bundle, fx_map, {**case.expected, "required_citations": (req,)}, doc=doc)
+        assert any("citation_original_source_mismatch" in c.failures and not c.valid for c in checks), cid
+
+
+def test_r2_finding4_audit_timeline_closure_without_bundle() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    _, _, doc, _ = _build_case_doc(manifest, "dup-01")
+    assert audit_timeline_closure(doc, None, ()) == ()
+    _, _, live_doc, _ = _build_case_doc(manifest, "live-01")
+    tampered = SimpleNamespace(
+        claims=doc.claims, timeline=(*doc.timeline, live_doc.timeline[0]),
+        effective_relations=doc.effective_relations, as_of=doc.as_of, groups=doc.groups,
+    )
+    assert any(v.startswith("timeline_unrelated_snapshots:") for v in audit_timeline_closure(tampered, None, ()))
+
+
+def test_r2_finding5_manifest_uses_bounded_pinned_read(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from trustforge.investigation_golden_qa import MAX_GOLDEN_MANIFEST_BYTES
+
+    calls: list[int | None] = []
+    real_read = __import__("trustforge.investigation_golden_qa", fromlist=["read_regular_file"]).read_regular_file
+
+    def _spy(path: pathlib.Path, *, maximum_bytes: int | None = None):
+        calls.append(maximum_bytes)
+        return real_read(path, maximum_bytes=maximum_bytes)
+
+    monkeypatch.setattr("trustforge.investigation_golden_qa.read_regular_file", _spy)
+    load_golden_manifest(GOLDEN_MANIFEST)
+    assert calls == [MAX_GOLDEN_MANIFEST_BYTES]
+
+
+def test_r2_finding6_case_level_as_of_and_timeline_temporal_bound(tmp_path: pathlib.Path) -> None:
+    mpath = _write_gs_copy(tmp_path, lambda d: d["cases"][0]["spec"].update({"as_of": "2026-12-11T00:00:00Z"}))
+    with pytest.raises(InvestigationGoldenQAError, match="precedes fixture retrieval"):
+        load_golden_manifest(mpath)
+    rc, err = _run_qa_main(mpath, tmp_path / "out")
+    assert rc == 2 and "precedes fixture retrieval" in err
+
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    case, bundle, doc, fx_map = _build_case_doc(manifest, "arch-04")
+    future = replace(doc.timeline[0], captured_at="2026-12-11T02:00:00Z")
+    tdoc = _tl_doc(doc, (future, *doc.timeline[1:]))
+    urls = case.spec["target_urls"]
+    assert any(v.startswith("timeline_captured_after_as_of:") for v in audit_timeline_closure(tdoc, bundle, urls))
+
+    with pytest.raises(TypeError):
+        audit_citations(doc.claims[0], bundle=bundle, fixture_by_sid=fx_map, expected=case.expected)  # type: ignore[call-arg]
+
+
+def test_r2_finding7_bundle_and_out_dir_symlink_containment(tmp_path: pathlib.Path) -> None:
+    def _noop(d):
+        return None
+
+    gs = tmp_path / "gs"
+    shutil.copytree(GOLDEN_MANIFEST.parent, gs)
+    shutil.move(str(gs / "bundles" / "live-01"), str(tmp_path / "outside-live01"))
+    (gs / "bundles" / "live-01").symlink_to(tmp_path / "outside-live01", target_is_directory=True)
+    with pytest.raises(InvestigationGoldenQAError, match="escapes golden-set directory"):
+        load_golden_manifest(gs / "manifest.json")
+
+    report = run_golden_qa(load_golden_manifest(GOLDEN_MANIFEST))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        write_qa_evidence(report, tmp_path / "link" / "sub")
+    assert not (outside / "sub").exists()
+
+    if sys.platform == "darwin" and pathlib.Path("/var").is_symlink():
+        resolved = tmp_path.resolve()
+        var_alias = pathlib.Path("/var", *resolved.parts[3:]) if resolved.parts[1] == "private" and resolved.parts[2] == "var" else None
+        if var_alias is not None:
+            jp, mp = write_qa_evidence(report, var_alias / "qa-var")
+            assert jp.is_file() and mp.is_file()
+
+
+def test_r2_finding8_audit_unsupported_affirmatives_malformed_objects_fail_closed() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    _, _, doc, fx_map = _build_case_doc(manifest, "live-01")
+    claim = doc.claims[0]
+    ev = claim.evidences[0]
+    digest = "sha256:" + "a" * 64
+    bad_variants = [
+        {"level": "E9"},
+        {"level": None},
+        {"level": "E4", "reproduced_from": None, "note": "replay"},
+        {"level": "E4", "reproduced_from": digest, "note": None},
+        {"level": "E3", "snapshot_ids": ()},
+    ]
+    for override in bad_variants:
+        fields = {
+            "is_linked": True, "is_sourced": True, "level": ev.level,
+            "snapshot_ids": ev.snapshot_ids, "reproduced_from": "", "note": "ok",
+        }
+        fields.update(override)
+        malformed = SimpleNamespace(
+            claim_id=claim.claim_id, status="verified", evidence_level="E3",
+            conclusion=claim.conclusion, has_sourced_evidence=True, unknowns=(),
+            evidences=(SimpleNamespace(**fields),),
+            group_summary={"contradicting_group_count": 0, "independent_group_count": 1},
+        )
+        count, _ = audit_unsupported_affirmatives(SimpleNamespace(claims=(malformed,), artifact_digests=(digest,)), fx_map)
+        assert count == 1, override
+
+
+def test_r2_finding9_uncited_closure_timeline_entry_integrity() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    case, bundle, doc, _ = _build_case_doc(manifest, "arch-04")
+    assert audit_timeline_closure(doc, bundle, case.spec["target_urls"]) == ()
+    sid = "snap-g-arch04-toolbar"
+    assert sid in {t.snapshot_id for t in doc.timeline} and sid not in doc.claims[0].snapshot_ids
+    for field, bad_val in (
+        ("excerpt", "forged excerpt"),
+        ("uri", "https://evil.fixture.invalid/x"),
+        ("content_hash", "sha256:" + "0" * 64),
+        ("captured_at", "2026-12-11T00:19:01Z"),
+        ("group_id", "grp-forged"),
+    ):
+        new_tl = tuple(replace(t, **{field: bad_val}) if t.snapshot_id == sid else t for t in doc.timeline)
+        tdoc = _tl_doc(doc, new_tl)
+        violations = audit_timeline_closure(tdoc, bundle, case.spec["target_urls"])
+        assert any(v.startswith(f"timeline_entry_mismatch:{sid}:") for v in violations), (field, violations)
+
+
+def test_r2_finding10_audit_citations_direct_call_hardening() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    case, bundle, doc, fx_map = _build_case_doc(manifest, "live-01")
+    claim = doc.claims[0]
+    cit0 = case.expected["required_citations"][0]
+    tl_map = {t.snapshot_id: t for t in doc.timeline}
+
+    blank = _audit(claim, bundle, fx_map, {**case.expected, "required_citations": ({**cit0, "excerpt_contains": ["   "]},)}, doc=doc)
+    assert any("required_citation_missing_excerpt_keywords" in c.failures and not c.valid for c in blank)
+
+    unrelated = _audit(replace(claim, text="Pizza recipe for dinner tonight"), bundle, fx_map, case.expected, doc=doc)
+    assert any("claim_text_unrelated_to_citation" in c.failures and not c.valid for c in unrelated)
+
+    blank_claim = SimpleNamespace(**{f: ("" if f == "text" else getattr(claim, f)) for f in claim.__slots__})
+    empty_text = _audit(blank_claim, bundle, fx_map, case.expected, doc=doc)
+    assert any("empty_or_uninformative_claim_text" in c.failures and not c.valid for c in empty_text)
+
+    bare = _audit(replace(claim, recovery=None), bundle, fx_map, case.expected, doc=doc)
+    assert bare and all(c.valid for c in bare), [c.failures for c in bare]
+    bare_scoped = _audit(replace(claim, recovery=None), bundle, fx_map, case.expected, doc=doc, target_urls=("https://unrelated.fixture.invalid/x",))
+    assert any("citation_outside_target_url_scope" in c.failures for c in bare_scoped)
