@@ -39,7 +39,9 @@ COMMIT = subprocess.check_output(
 # ---------------------------------------------------------------------------
 
 def _doc(doc_id: str, kind: str, source: str, text: str, ts: float) -> Document:
-    return Document(doc_id, kind, source, text, ts)
+    # Pass ts by keyword: Document's 5th positional field is schema_version,
+    # not ts (#1442 — previously all parity fixtures silently ran with ts=0.0).
+    return Document(doc_id, kind, source, text, ts=ts)
 
 
 def _claim(claim_id: str, text: str, doc: Document, *, ctype: str = "fact", direction: str = "neutral") -> Claim:
@@ -335,8 +337,8 @@ class TestDeterminism:
         kernel_input = to_kernel_input(claims, pit_epoch=now, coin="BTC", query="BTC outlook")
         output = run_kernel(kernel_input)
         ko = fixture["expected_kernel_output"]
-        assert output.trust_score == pytest.approx(ko["trust_score"])
-        assert output.confidence == pytest.approx(ko["confidence"])
+        assert output.trust_score == ko["trust_score"]
+        assert output.confidence == ko["confidence"]
         assert output.abstain == ko["abstain"]
         assert output.direction == ko["direction"]
         assert output.supporting_count == ko["supporting_count"]
@@ -346,8 +348,8 @@ class TestDeterminism:
         assert len(output.scored_claims) == len(ko["scored_claims"])
         for sc, expected in zip(output.scored_claims, ko["scored_claims"]):
             assert sc.claim.id == expected["claim_id"]
-            assert sc.trust == pytest.approx(expected["trust"])
-            assert dict(sc.components) == pytest.approx(expected["components"])
+            assert sc.trust == expected["trust"]
+            assert dict(sc.components) == expected["components"]
             assert list(sc.manip_flags) == expected["manip_flags"]
             assert list(sc.info_flags) == expected["info_flags"]
         assert [sc.claim.id for sc in output.supporting] == ko["supporting"]

@@ -61,7 +61,7 @@ from .ledger import append_run
 from .ports import resolve_providers
 from .report_lineage import attach_report_lineage, extract_evidence_ids
 from .schema import COIN_POOL, QuestionType, iso_utc
-from .trust.scoring import build_stance_fn
+from .agent.claim_adapter import build_stance_fn
 
 STAGES = ("source_ingestion", "claim_extraction", "trust_reasoning", "evidence_assembly", "report_delivery")
 

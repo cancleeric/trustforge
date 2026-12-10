@@ -1,6 +1,6 @@
 {
   "case_id": "failure_cases",
-  "commit": "6dbf60487c88d4f108776842539693db3fafab0b",
+  "commit": "d821774191fd4b9de766eae14dd5bc4907860040",
   "description": "Empty claims list",
   "expected_kernel_output": {
     "abstain": true,

@@ -5,7 +5,7 @@ Bedrock 只負責把推理「行文」成可讀敘述，不得把第三方現成
 
 顯式 3 步驟推理鏈（P0-3）：
   Step 1 — Claim 抽取（Bedrock #1）：extract_claims_with_llm → 結構化主張
-  Step 2 — 判斷形成（純 pipeline）：score + aggregate → TrustedBrief
+  Step 2 — 判斷形成（純核心）：trustforge_core.run_kernel → KernelOutput → TrustedBrief
   Step 3 — 帶溯源行文（Bedrock #2）：narrative 強制引用 claim_id
   Step 4 — 限制複審（Bedrock #3，選用，預算允許才執行）
 """
@@ -31,9 +31,16 @@ from ..ledger import append_run
 from ..ports import BedrockLLMAdapter, LLMProvider, as_model_provider, resolve_providers
 from ..schema import BasisItem, Evidence, QuestionType, Report, iso_utc
 from ..term_annotations import annotate_terms
-from ..trust.scoring import Claim, KIND_REPUTATION, ScoredClaim, TrustedBrief
 from . import narrative_locale as _loc
 from .authoritative_kernel_mapper import run_authoritative_judgment
+from .claim_adapter import (
+    KIND_REPUTATION,
+    Claim,
+    ScoredClaim,
+    TrustedBrief,
+    build_stance_fn,
+    extract_claims,
+)
 from .evidence_grouper import group_evidence
 from .kernel_mapper import to_kernel_claim
 from .kernel_projection import KernelJudgment
@@ -412,11 +419,9 @@ def _stance_consensus_direction(supporting: list[ScoredClaim]) -> str | None:
     設計意圖：
     - 獨立來源門檻（≥2）確保不是單一來源的方向判斷就主導結論。
     - 1.3 倍閾值確保多空差異有足夠顯著性，避免微弱優勢下硬給方向。
-    - 使用 `_canonical_source` 去重（repo-wide 唯一來源正規化），與
-      trust.scoring 的獨立性 invariant 一致。
+    - 使用 `_core_canonical_source` 去重（repo-wide 唯一來源正規化），與
+      核心評分的獨立性 invariant 一致。
     """
-    from ..trust.scoring import _canonical_source
-
     bullish_weight = 0.0
     bearish_weight = 0.0
     directional_sources: set[str] = set()
@@ -425,7 +430,7 @@ def _stance_consensus_direction(supporting: list[ScoredClaim]) -> str | None:
         direction = sc.claim.direction
         if direction not in ("bullish", "bearish"):
             continue
-        source_key = _canonical_source(sc.claim.doc.source)
+        source_key = _core_canonical_source(sc.claim.doc.source)
         directional_sources.add(source_key)
         if direction == "bullish":
             bullish_weight += sc.trust
@@ -522,8 +527,6 @@ class _ModelProviderClientBridge(OrchestratorClientLike):
         mode: str | None = None,
         question: str | None = None,
     ) -> list[Claim]:
-        from ..trust.scoring import extract_claims
-
         self.last_claim_extraction_model_invoked = False
         return extract_claims(docs)
 
@@ -814,17 +817,15 @@ def _harvest_stance_cost_events(client: OrchestratorClientLike, log: ExecutionLo
 def _normalize_source_key(source: str) -> str:
     """來源去重/相等比對用的正規化 key。
 
-    委託給 `trust.scoring._canonical_source`（issue #72 repo-wide canonical
-    source identity 的**唯一**真相來源）：先 `strip().casefold()` 治大小寫/
+    委託給 `trustforge_core.source_identity.canonical_source`（issue #72 repo-wide
+    canonical source identity 的**唯一**真相來源）：先 `strip().casefold()` 治大小寫/
     前後空白變體（`"CoinDesk"` / `" coindesk "` / `"COINDESK"`），再套別名
     收斂（如 `coindesk.com` → `coindesk`、`twitter` → `x`）。**只用於比對**，
     顯示一律用原始 `source` 字串，不改寫使用者看到的來源名稱。
 
-    保留此函式名僅為向後相容既有呼叫端；新程式碼可直接用 `_canonical_source`。
+    保留此函式名僅為向後相容既有呼叫端；新程式碼可直接用 `_core_canonical_source`。
     """
-    from trustforge.trust.scoring import _canonical_source
-
-    return _canonical_source(source)
+    return _core_canonical_source(source)
 
 
 def _independent_source_keys(sources: Iterable[str | None]) -> set[str]:
@@ -1614,7 +1615,6 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
     # （demo/sample_data/stance_cache.json），快取 miss 時 fail-safe 回
     # "neutral"，不即時打 Bedrock、不 raise。
     if stance_fn is None:
-        from ..trust.scoring import build_stance_fn  # 延遲匯入避免頂層循環
         stance_fn = build_stance_fn(
             # #9 online-stance 預算配額硬化：判斷用 `stance_offline`（非
             # `offline`）——`pipeline.run()` 在敘事離線但 online-stance 開關
@@ -2029,8 +2029,6 @@ def run_agent_pipeline(
 
     Execution Log 保證 ≥2 筆 bedrock.complete 記錄（Step1 + Step3）。
     """
-    from ..trust.scoring import build_stance_fn  # 延遲匯入避免頂層循環
-
     client, model_provider = _resolve_orchestrator_providers(client, model_provider)
     log = log or ExecutionLog(now_fn=now_fn)
     # comparison 兩幣共用同一個 log（見 pipeline.run_comparison）：若帳本收尾直接
