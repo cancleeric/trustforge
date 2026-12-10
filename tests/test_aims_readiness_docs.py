@@ -30,8 +30,9 @@ READINESS_DOCS = [
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 _UNICODE_DASHES = str.maketrans({ch: "-" for ch in "\u2010\u2011\u2012\u2013\u2014\u2212"})
-# Attribute body excludes '<' so malformed '<a<a<a...' cannot cause O(N^2) scans.
-_INLINE_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?/?>")
+# Attribute body excludes '<' and is length-capped so unclosed tags cannot scan
+# to end-of-string repeatedly (no O(N^2) on '<a href=...' floods).
+_INLINE_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]{0,500})?/?>")
 _KNOWN_HYPHENATED_CLAIM_RE = re.compile(r"\b(?:certi-fied|com-pliant|confor-mant|confor-mity)\b", re.IGNORECASE)
 _HYPHEN_LINEBREAK_RE = re.compile(r"([A-Za-z])-\n([A-Za-z])")
 
@@ -171,7 +172,7 @@ def _check_readiness_doc(doc: Path, raw_text: str) -> None:
 # quantifiers over nullable separators). Bare nouns such as "conformity
 # statement", "Compliance Counsel", or "compliance owner" never match.
 _DIRECT_CLAIM_RE = re.compile(
-    r"\b(?:certified|compliant|conformant|conform(?:s|ing)?\s+(?:to|with)"
+    r"\b(?:certified|compliant|conformant|conform(?:s|ing)?\b(?:\s+[a-z]+){0,2}\s+(?:to|with)"
     r"|compl(?:y|ies|ying)\b(?:\s+[a-z]+){0,2}\s+with|CE-ready)\b"
     r"|\b(?:(?:ISO(?:/IEC)?\s*)?42001(?::\d{4})?|(?:EU\s+)?AI\s+Act|EN\s*18286|certification|compliance)[- ]ready\b"
     r"|\bready\s+for\s+(?:the\s+)?(?:(?:ISO(?:/IEC)?\s*)?42001|(?:EU\s+)?AI\s+Act|EN\s*18286)\b"
@@ -213,31 +214,34 @@ _RULE_A_NEG_RE = re.compile(
 )
 # Negative subject directly preceding the claim ("No component implements ...").
 _RULE_A_NEG_SUBJECT_RE = re.compile(r"\bno\s+[a-z]+\s+$", re.IGNORECASE)
-# A-list: negative verb + pure coordination of known claim words. Every
-# iteration MUST consume one full claim word, so matching is strictly linear.
-_RULE_A_LIST_RE = re.compile(
-    r"\b(?:must\s+not\s+state|no\s+row\s+is\s+marked|never\s+claims?\s+to\s+be)\s+"
-    r"(?:(?:certified|compliant|conformant|conformity|effective)"
-    r"(?:\s*,\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+|\s+)?)*$",
+# A-list: scanned ONCE per clause from left to right. Every item consumes one
+# full claim word plus an optional non-empty separator, so the scan is O(N).
+_RULE_A_LIST_HEAD_RE = re.compile(
+    r"\s*(?:[a-z]+\s+){0,2}(?:must\s+not\s+state|no\s+row\s+is\s+marked|never\s+claims?\s+to\s+be)\s+",
     re.IGNORECASE,
 )
+_RULE_A_LIST_ITEM_RE = re.compile(
+    r"(?:certified|compliant|conformant|conformity|effective)"
+    r"(?:\s*,\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+|\s+)?",
+    re.IGNORECASE,
+)
+_MUST_NOT_STATE_RE = re.compile(r"\s*(?:[a-z]+\s+){0,2}must\s+not\s+state\b", re.IGNORECASE)
+# A-neg and negative-subject frames span at most ~50 chars; slicing a bounded
+# tail keeps each per-match lookbehind O(1) even on 2,000-item lists.
+_LOOKBEHIND_WINDOW = 80
 _DOUBLE_NEGATION_RE = re.compile(
     r"(?:\b(?:not|never|no|cannot)\s+"
     r"|\bno\s+[a-z]+\s+(?:is|are|was|were)(?:\s+[a-z]+){0,2}\s+"
-    r"|\b(?:must|does|do|did)\s+not\s+[a-z]+\s+"
-    r"|\bmust\s+not\s+state\b[^.!?;]*)$",
+    r"|\b(?:must|does|do|did)\s+not\s+[a-z]+\s+)$",
     re.IGNORECASE,
 )
 
 # Rule B — entire clause must be an explicit prohibited-list definition.
-# 1) Colon-headed definition: header allows only "— qualified or not —" (already
-#    normalized to "-") or a parenthetical between subject and "are prohibited";
-#    body bans dashes/semicolons/while/so and any unquoted copula/auxiliary.
-# 2) SoA trailing-predicate form: "The values `...`, or equivalent ... are
-#    prohibited until the applicable legal, auditor and executive approvals exist".
+# Unquoted prose (outside quoted spans and validated parentheticals) must
+# fullmatch a closed vocabulary; no parenthetical is unconditionally erased.
 _RULE_B_COLON_HEAD_RE = re.compile(
     r"^(?:Prohibited(?:\s+claims?)?|Forbidden(?:\s+claims?)?"
-    r"|(?:The\s+)?following\s+(?:claims|values|terms)(?:\s*-\s*qualified\s+or\s+not\s*-|\s*\([^)]*\))?"
+    r"|(?:The\s+)?following\s+(?:claims|values|terms)(?:\s*-\s*qualified\s+or\s+not\s*-|\s*\([^()]*\))?"
     r"\s+are\s+(?:prohibited|forbidden))\s*:\s*",
     re.IGNORECASE,
 )
@@ -247,13 +251,23 @@ _RULE_B_VALUES_RE = re.compile(
     r"are\s+prohibited\s+until\s+the\s+applicable\s+legal,\s+auditor\s+and\s+executive\s+approvals\s+exist\.?$",
     re.IGNORECASE,
 )
-_RULE_B_BODY_BAN_RE = re.compile(r"(?:\s-\s)|—|;|\bwhile\b|\bso\b", re.IGNORECASE)
-_UNQUOTED_AUX_RE = re.compile(
-    r"\b(?:is|are|was|were|be|been|has|have|had|does|do|did|can|cannot|will|would"
-    r"|must|should|shall|may|might)\b",
+_RULE_B_ALLOWED_WORDS = frozenset(
+    {
+        "and", "or", "a", "an", "the", "any", "equivalent", "unqualified", "external",
+        "claim", "claims", "conformity", "use", "of", "certification", "marks", "logos",
+        "badges", "applied", "to", "product", "system", "standard", "regulation",
+        "qualified", "not", "eg",
+    }
+)
+_RULE_B_CLAIM_NOUN_RE = re.compile(
+    r"\b(?:certified|compliant|conformant|conforms?|conformity|conformance|compliance"
+    r"|compl(?:y|ies|ying))\b",
     re.IGNORECASE,
 )
-_PAREN_NOTE_RE = re.compile(r"\([^)]*\)")
+_RULE_B_PAREN_RE = re.compile(r"\(([^()]*)\)")
+_RULE_B_WORD_RE = re.compile(r"[a-z]+")
+_RULE_B_PAREN_RESIDUE_RE = re.compile(r"[^\s,/-]")
+_RULE_B_BODY_RESIDUE_RE = re.compile(r"[^\s,/]")
 _QUOTED_SPAN_RE = re.compile(r"`([^`]*)`|\"([^\"]*)\"")
 _ABBREV_RE = re.compile(r"\b(?:e\.g|i\.e|etc|vs|cf|al)\.", re.IGNORECASE)
 _CLAUSE_SPLIT_RE = re.compile(
@@ -262,11 +276,11 @@ _CLAUSE_SPLIT_RE = re.compile(
 )
 
 
-def _strip_inline_markup(clause: str) -> tuple[str, list[tuple[int, int]]]:
+def _strip_inline_markup(clause: str) -> tuple[str, set[tuple[int, int]]]:
     """Strip `code`, "quoted", **bold**, and *italic* markers for matching while
-    keeping the exact plain-text spans that were quoted (for Rule B)."""
+    keeping the exact plain-text spans that were quoted (O(1) set lookup)."""
     parts: list[str] = []
-    quoted_spans: list[tuple[int, int]] = []
+    quoted_spans: set[tuple[int, int]] = set()
     pos = 0
     cursor = 0
     for match in _QUOTED_SPAN_RE.finditer(clause):
@@ -276,30 +290,55 @@ def _strip_inline_markup(clause: str) -> tuple[str, list[tuple[int, int]]]:
         inner = match.group(1) if match.group(1) is not None else match.group(2)
         inner = inner.replace("**", "").replace("*", "")
         parts.append(inner)
-        quoted_spans.append((cursor, cursor + len(inner)))
+        quoted_spans.add((cursor, cursor + len(inner)))
         cursor += len(inner)
         pos = match.end()
     parts.append(clause[pos:].replace("**", "").replace("*", ""))
     return "".join(parts), quoted_spans
 
 
-def _rule_b_allows_clause(raw_clause: str, plain: str, quoted_spans: list[tuple[int, int]]) -> bool:
+def _rule_b_unquoted_segment_ok(segment: str) -> bool:
+    """Validate that unquoted prose is only closed-vocabulary words, commas,
+    slashes, and parentheticals free of quotes and claim words."""
+    for paren in _RULE_B_PAREN_RE.finditer(segment):
+        inner = paren.group(1)
+        if "`" in inner or '"' in inner:
+            return False
+        norm = inner.replace("e.g.", "eg").lower()
+        if _RULE_B_CLAIM_NOUN_RE.search(norm):
+            return False
+        if any(word not in _RULE_B_ALLOWED_WORDS for word in _RULE_B_WORD_RE.findall(norm)):
+            return False
+        residue = _RULE_B_WORD_RE.sub(" ", norm)
+        if _RULE_B_PAREN_RESIDUE_RE.search(residue):
+            return False
+    stripped = _RULE_B_PAREN_RE.sub(" ", segment)
+    if "(" in stripped or ")" in stripped:
+        return False
+    norm = stripped.replace("e.g.", "eg").strip()
+    if norm.endswith("."):
+        norm = norm[:-1]
+    if any(word not in _RULE_B_ALLOWED_WORDS for word in _RULE_B_WORD_RE.findall(norm)):
+        return False
+    residue = _RULE_B_WORD_RE.sub(" ", norm)
+    return not _RULE_B_BODY_RESIDUE_RE.search(residue)
+
+
+def _rule_b_allows_clause(raw_clause: str, plain: str, quoted_spans: set[tuple[int, int]]) -> bool:
     if _RULE_B_VALUES_RE.match(raw_clause):
         return True
     header = _RULE_B_COLON_HEAD_RE.match(plain)
     if not header:
         return False
-    body = plain[header.end() :]
-    if _RULE_B_BODY_BAN_RE.search(body):
-        return False
-    chars = list(body)
-    base = header.end()
+    chars = list(plain)
     for start, end in quoted_spans:
-        if start >= base:
-            for idx in range(start - base, min(end - base, len(chars))):
-                chars[idx] = " "
-    unquoted = _PAREN_NOTE_RE.sub(" ", "".join(chars))
-    return not _UNQUOTED_AUX_RE.search(unquoted)
+        for idx in range(start, min(end, len(chars))):
+            chars[idx] = " "
+    blanked = "".join(chars)
+    header_text = blanked[: header.end()]
+    if "(" in header_text and not _rule_b_unquoted_segment_ok(header_text[: header_text.rfind(":")]):
+        return False
+    return _rule_b_unquoted_segment_ok(blanked[header.end() :])
 
 
 def _split_segment_clauses(text: str, lineno: int) -> list[tuple[int, str]]:
@@ -366,34 +405,59 @@ def _iter_claim_clauses(text: str) -> list[tuple[int, str]]:
     return clauses
 
 
+def _scan_a_list_span(plain: str) -> tuple[int, int] | None:
+    """Return (start, end) of a leading pure claim-word list, scanned once."""
+    head = _RULE_A_LIST_HEAD_RE.match(plain)
+    if not head:
+        return None
+    pos = head.end()
+    while True:
+        item = _RULE_A_LIST_ITEM_RE.match(plain, pos)
+        if not item:
+            break
+        pos = item.end()
+    return (head.end(), pos) if pos > head.end() else None
+
+
 def _is_exempt_claim(
     raw_clause: str,
     plain: str,
-    quoted_spans: list[tuple[int, int]],
+    quoted_spans: set[tuple[int, int]],
     start: int,
     end: int,
     *,
     is_contextual: bool,
+    a_list_span: tuple[int, int] | None,
+    must_not_state: bool,
     rule_b_cache: list[bool | None],
 ) -> bool:
-    prefix = plain[:start]
-    suffix = plain[end:]
-
-    # Attributive meta-language mention, not a predicative product claim.
-    if not is_contextual and _META_NOUN_AFTER_RE.match(suffix):
+    # Attributive meta-language mention (bounded lookahead).
+    if not is_contextual and _META_NOUN_AFTER_RE.match(plain[end : end + 120]):
         return True
+
+    # Rule A-list: O(1) span membership computed once per clause.
+    if not is_contextual and a_list_span and a_list_span[0] <= start < a_list_span[1]:
+        return True
+
+    # Bounded lookbehind keeps each per-match regex O(1).
+    prefix_tail = plain[max(0, start - _LOOKBEHIND_WINDOW) : start]
+    tail_base = start - len(prefix_tail)
 
     # Rule A-neg: immediate negation with closed phrases + double-negation guard.
-    m_neg = _RULE_A_NEG_RE.search(prefix)
-    if m_neg and not _DOUBLE_NEGATION_RE.search(prefix[: m_neg.start()]):
-        return True
+    m_neg = _RULE_A_NEG_RE.search(prefix_tail)
+    if m_neg:
+        neg_start = tail_base + m_neg.start()
+        before_tail = plain[max(0, neg_start - _LOOKBEHIND_WINDOW) : neg_start]
+        if not must_not_state and not _DOUBLE_NEGATION_RE.search(before_tail):
+            return True
+
     # Rule A: negative subject directly preceding the claim.
-    m_subj = _RULE_A_NEG_SUBJECT_RE.search(prefix)
-    if m_subj and not _DOUBLE_NEGATION_RE.search(prefix[: m_subj.start()]):
-        return True
-    # Rule A-list: negative verb + pure claim-word coordination (linear time).
-    if not is_contextual and _RULE_A_LIST_RE.search(prefix):
-        return True
+    m_subj = _RULE_A_NEG_SUBJECT_RE.search(prefix_tail)
+    if m_subj:
+        subj_start = tail_base + m_subj.start()
+        before_tail = plain[max(0, subj_start - _LOOKBEHIND_WINDOW) : subj_start]
+        if not _DOUBLE_NEGATION_RE.search(before_tail):
+            return True
 
     # Rule B: entire clause is a valid prohibited-list definition + quoted term.
     if (start, end) in quoted_spans:
@@ -413,6 +477,9 @@ def _unqualified_claims(doc: Path, raw_text: str) -> list[tuple[int, str, str]]:
         matches = [(m, False) for m in _DIRECT_CLAIM_RE.finditer(plain)]
         if has_standard:
             matches.extend((m, True) for m in _CONTEXTUAL_CLAIM_RE.finditer(plain))
+        # Per-clause one-time computations (never re-scan the whole prefix per match).
+        a_list_span = _scan_a_list_span(plain) if matches else None
+        must_not_state = bool(_MUST_NOT_STATE_RE.match(plain)) if matches else False
         rule_b_cache: list[bool | None] = [None]
         for match, is_contextual in matches:
             if not _is_exempt_claim(
@@ -422,6 +489,8 @@ def _unqualified_claims(doc: Path, raw_text: str) -> list[tuple[int, str, str]]:
                 match.start(),
                 match.end(),
                 is_contextual=is_contextual,
+                a_list_span=a_list_span,
+                must_not_state=must_not_state,
                 rule_b_cache=rule_b_cache,
             ):
                 offenders.append((lineno, match.group(0), plain))
@@ -642,6 +711,18 @@ def test_approved_header_accepts_numbered_pr_and_real_date(approval: str):
         "Prohibited claims: `certified`, but TrustForge is `compliant`",
         "Prohibited claims: `certified`. TrustForge is `compliant`.",
         "## External Claims Guardrail\nTrustForge is certified",
+        # R1: Rule B unquoted whitelist fullmatch (no parenthetical erasure).
+        "Prohibited: `certified`, and TrustForge remains `compliant`.",
+        "Prohibited: `certified`, which proves TrustForge is `compliant`.",
+        "Prohibited: `certified`: TrustForge is `compliant`",
+        "Prohibited: `certified`, status = `compliant`",
+        "Prohibited: `certified` (and TrustForge is `compliant`).",
+        "Prohibited: `certified` (is).",
+        "The following claims (TrustForge is `certified`) are prohibited: `compliant`.",
+        "Prohibited: `certified` (conformity).",
+        # R2: conform with adverb insertion.
+        "TrustForge conforms fully to ISO 42001",
+        "TrustForge conforms strictly to ISO/IEC 42001",
         # Vocabulary gaps: verb forms, adverbs, shorthand, predicative nouns.
         "TrustForge conform to ISO 42001",
         "TrustForge complies fully with ISO 42001",
@@ -749,3 +830,21 @@ def test_claim_guard_runs_in_linear_time_without_redos(payload: str):
     elapsed = time.perf_counter() - start
     assert elapsed < 0.05, f"claim guard took {elapsed:.4f}s (possible ReDoS)"
     assert offenders != []
+
+
+def test_two_thousand_item_lists_are_checked_in_linear_time():
+    # Near-miss 2,000-item Rule A list must finish < 0.1s and still BLOCK.
+    near_miss = "It must not state " + "certified, " * 2000 + "a" * 10 + "1 certified"
+    start = time.perf_counter()
+    offenders = _unqualified_claims(Path("poc.md"), near_miss)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.1, f"2,000-item Rule A clause took {elapsed:.4f}s"
+    assert offenders != []
+
+    # Valid 2,000-item quoted Rule B list must finish < 0.1s with zero offenders.
+    valid_list = "Prohibited claims: " + ", ".join(["`certified`"] * 2000) + "."
+    start = time.perf_counter()
+    valid_offenders = _unqualified_claims(Path("poc.md"), valid_list)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.1, f"2,000-item Rule B clause took {elapsed:.4f}s"
+    assert valid_offenders == []
