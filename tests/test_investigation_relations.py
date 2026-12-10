@@ -1185,6 +1185,134 @@ def test_quote_scan_limit_fails_closed_at_225_by_225() -> None:
     assert ok.independent_group_count == 1
 
 
+def test_quote_quota_counts_distinct_primary_roots_not_mirror_captures() -> None:
+    # N1 case A: 1 live_original + 223 official mirrors share ONE Phase A
+    # primary root; 225 secondary singletons must cost 225 x 1 = 225 pairs,
+    # not 225 x 224 = 50,400.
+    live_body = (FIXTURE_DIR / "relation_sources" / "live_original.html").read_bytes()
+    live = _descriptor(
+        "snap-live",
+        payload=live_body,
+        category="live_original",
+        kind="primary",
+        source_id="src-team",
+        uri="https://team.fixture.invalid/notice",
+        excerpt=QUOTE_TEXT,
+    )
+    mirrors = tuple(
+        _descriptor(
+            f"snap-mirror-{i:03d}",
+            payload=live_body,
+            category="official_mirror",
+            kind="primary",
+            source_id=f"src-mirror-{i:03d}",
+            uri=f"https://mirror-{i:03d}.fixture.invalid/notice",
+            canonical_url="https://team.fixture.invalid/notice",
+            excerpt=QUOTE_TEXT,
+        )
+        for i in range(223)
+    )
+    singletons = tuple(
+        _descriptor(
+            f"snap-solo-{i:03d}",
+            kind="secondary",
+            excerpt="Unrelated community discussion about validator rewards next year.",
+        )
+        for i in range(225)
+    )
+    analysis = analyze_sources((live, *mirrors, *singletons))
+    assert analysis.article_count == 449
+    assert analysis.independent_group_count == 1
+    assert analysis.origin_group_count == 226
+    assert analysis.unknown_group_count == 225
+    assert analysis.group_for_snapshot("snap-live").article_count == 224
+
+    # The 225 distinct-root pairs really are scanned: quoting singletons merge.
+    quoting = tuple(
+        _descriptor(f"snap-quote-{i:03d}", kind="secondary", excerpt=QUOTE_TEXT)
+        for i in range(225)
+    )
+    merged = analyze_sources((live, *mirrors, *quoting))
+    assert merged.article_count == 449
+    assert merged.origin_group_count == 1
+    assert merged.independent_group_count == 1
+
+
+def test_quote_quota_scopes_to_cited_claim_snapshots() -> None:
+    # N1 case B: a 450-snapshot report whose unscoped analysis exceeds the
+    # quota must still allow small cited claims (no cross-claim DoS), while
+    # unscoped or genuinely oversized scoped analyses still fail closed.
+    live_body = (FIXTURE_DIR / "relation_sources" / "live_original.html").read_bytes()
+    live = _descriptor(
+        "snap-live",
+        payload=live_body,
+        category="live_original",
+        kind="primary",
+        source_id="src-team",
+        uri="https://team.fixture.invalid/notice",
+        excerpt=QUOTE_TEXT,
+    )
+    outlet = _descriptor(
+        "snap-outlet",
+        payload=b"<html>Independent validator telemetry report body.</html>",
+        excerpt="Independent validator telemetry report body.",
+    )
+    quoted = _descriptor(
+        "snap-quoted",
+        payload=f"<html>Outlet commentary: {QUOTE_TEXT}</html>".encode(),
+        excerpt=QUOTE_TEXT,
+    )
+    other_primaries = tuple(
+        _descriptor(f"snap-prim-{i:03d}", payload=f"<p>primary {i}</p>".encode(), kind="primary")
+        for i in range(224)
+    )
+    other_singletons = tuple(
+        _descriptor(f"snap-solo-{i:03d}", kind="secondary", excerpt=QUOTE_TEXT)
+        for i in range(223)
+    )
+    all_desc = (live, outlet, quoted, *other_primaries, *other_singletons)
+    assert len(all_desc) == 450
+    rel = SourceRelation(
+        relation_id="rel-outlet-live",
+        from_snapshot="snap-outlet",
+        to_snapshot="snap-live",
+        relation="corroborates",
+        independence="independent",
+    )
+    snapshots = tuple(d.snapshot for d in all_desc)
+    report = InvestigationReport(
+        report_id="r-large",
+        investigation_id="inv-i4",
+        request=_request(),
+        claims=(
+            Claim(claim_id="c-small", investigation_id="inv-i4", text="small", status="unverified", evidence_ids=("ev-s",)),
+            Claim(claim_id="c-quoted", investigation_id="inv-i4", text="quoted", status="unverified", evidence_ids=("ev-q",)),
+            Claim(claim_id="c-big", investigation_id="inv-i4", text="big", status="unverified", evidence_ids=("ev-b",)),
+        ),
+        evidences=(
+            Evidence(evidence_id="ev-s", claim_id="c-small", level="E1", snapshot_ids=("snap-live", "snap-outlet")),
+            Evidence(evidence_id="ev-q", claim_id="c-quoted", level="E1", snapshot_ids=("snap-live", "snap-quoted")),
+            Evidence(evidence_id="ev-b", claim_id="c-big", level="E1", snapshot_ids=tuple(s.snapshot_id for s in snapshots)),
+        ),
+        snapshots=snapshots,
+        relations=(rel,),
+        generated_at="2026-10-03T01:00:00Z",
+    )
+    small = analyze_report(report, claim_id="c-small", descriptors=all_desc)
+    assert small.article_count == 2
+    assert small.independent_group_count == 2
+
+    quoted_scope = analyze_report(report, claim_id="c-quoted", descriptors=all_desc)
+    assert quoted_scope.article_count == 2
+    assert quoted_scope.independent_group_count == 1
+    assert quoted_scope.same_origin_copy_count == 1
+
+    with pytest.raises(InvestigationRelationError, match="MAX_QUOTE_SCAN_PAIRS"):
+        analyze_report(report, descriptors=all_desc)
+    with pytest.raises(InvestigationRelationError, match="MAX_QUOTE_SCAN_PAIRS"):
+        analyze_report(report, claim_id="c-big", descriptors=all_desc)
+
+
 def test_primary_snapshots_never_soft_merge_as_quotes() -> None:
     body_a = f"<html>Primary A states: {QUOTE_TEXT}</html>".encode()
     body_b = f"<html>Primary B states: {QUOTE_TEXT}</html>".encode()

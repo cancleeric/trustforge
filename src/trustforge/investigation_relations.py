@@ -37,12 +37,13 @@ Relation kinds (:data:`RELATION_KINDS`)
 
 Scale limit (fail closed)
 -------------------------
-Soft verbatim-quote inference scans unlinked non-primary singletons against
-primary captures over a frozen Phase A component snapshot and batches unions
-afterwards.  If ``len(quote_candidates) * len(primaries)`` exceeds
-:data:`MAX_QUOTE_SCAN_PAIRS`, :func:`analyze_sources` raises
-:class:`InvestigationRelationError` rather than silently skipping same-origin
-quotes.
+Soft verbatim-quote inference scans active unlinked non-primary singletons
+against active primary captures over a frozen Phase A component snapshot and
+batches unions afterwards.  If ``len(active_quote_candidates) *
+len(distinct_active_primary_roots)`` exceeds :data:`MAX_QUOTE_SCAN_PAIRS`,
+:func:`analyze_sources` raises :class:`InvestigationRelationError` rather than
+silently skipping same-origin quotes (uncited snapshots in claim-scoped
+:func:`analyze_report` do not consume the quota).
 
 Independence, disputes, and dedup invariants
 --------------------------------------------
@@ -1279,27 +1280,37 @@ def analyze_sources(
     independent_pairs = _pair_set(explicit, ordered, contradiction=False)
     declared_contra_pairs = _pair_set(explicit, ordered, contradiction=True)
 
+    # Active subset: full set when unscoped, or the claim's cited snapshots.
+    active = [
+        d for d in ordered if _scope_snapshot_ids is None or d.snapshot_id in _scope_snapshot_ids
+    ]
+
     # Phase B: fail-closed verbatim-quote scan on a frozen Phase A snapshot.
+    # Quota counts active candidates x distinct active Phase A primary roots;
+    # uncited snapshots never consume quota, and same-component mirrors do not
+    # multiply the distinct-root budget.  Full-set guards below still cover all.
     phase_a_root = {sid: uf.find(sid) for sid in by_id}
     component_sizes: dict[str, int] = {}
     for root in phase_a_root.values():
         component_sizes[root] = component_sizes.get(root, 0) + 1
     primaries = [
-        d for d in ordered if d.snapshot.kind == "primary" and (d.payload or d.snapshot.excerpt)
+        d for d in active if d.snapshot.kind == "primary" and (d.payload or d.snapshot.excerpt)
     ]
+    distinct_primary_roots = {phase_a_root[d.snapshot_id] for d in primaries}
     quote_candidates = [
         d
-        for d in ordered
+        for d in active
         if component_sizes[phase_a_root[d.snapshot_id]] == 1
         and d.snapshot.kind != "primary"
         and d.declared_kind not in {"original", "contradiction"}
         and len(d.snapshot.excerpt.strip()) >= MIN_QUOTE_EXCERPT_CHARS
     ]
-    scan_pairs = len(quote_candidates) * len(primaries)
+    scan_pairs = len(quote_candidates) * len(distinct_primary_roots)
     if scan_pairs > MAX_QUOTE_SCAN_PAIRS:
         raise InvestigationRelationError(
             f"verbatim quote scan requires {scan_pairs} pairs "
-            f"({len(quote_candidates)} candidates x {len(primaries)} primaries), "
+            f"({len(quote_candidates)} candidates x "
+            f"{len(distinct_primary_roots)} distinct primary roots), "
             f"exceeding MAX_QUOTE_SCAN_PAIRS={MAX_QUOTE_SCAN_PAIRS}"
         )
     pending_merges: list[tuple[str, str]] = []
@@ -1321,9 +1332,6 @@ def analyze_sources(
     _check_same_origin_guards(uf, independent_pairs, declared_contra_pairs)
 
     # Build active origin groups (intersect full components with scope if given).
-    active = [
-        d for d in ordered if _scope_snapshot_ids is None or d.snapshot_id in _scope_snapshot_ids
-    ]
     members_by_root: dict[str, list[SourceDescriptor]] = {}
     for descriptor in active:
         members_by_root.setdefault(uf.find(descriptor.snapshot_id), []).append(descriptor)
