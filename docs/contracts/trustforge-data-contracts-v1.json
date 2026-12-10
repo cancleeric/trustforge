@@ -2167,6 +2167,12 @@
           }
         ]
       },
+      "evidence_ids": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
       "excluded_source_kind_counts": {
         "additionalProperties": {
           "minimum": 0,
@@ -2236,6 +2242,12 @@
       "market_judgment": {
         "type": "string"
       },
+      "memory_lineage": {
+        "type": [
+          "object",
+          "null"
+        ]
+      },
       "question": {
         "type": "string"
       },
@@ -2270,8 +2282,17 @@
         },
         "type": "array"
       },
+      "run_id": {
+        "type": "string"
+      },
       "schema_version": {
         "const": "1.1.0"
+      },
+      "scoring_version": {
+        "type": "string"
+      },
+      "snapshot_id": {
+        "type": "string"
       },
       "source_kind_distribution": {
         "additionalProperties": {

@@ -22,6 +22,11 @@
       "reason": "Issue #199; official HOYA BIT trades contract is not available."
     },
     {
+      "symbol": "trustforge.pg_shim.PgConnection.executescript",
+      "kind": "not_implemented",
+      "reason": "Intentional DB-API boundary (#1517/#1519): multi-statement executescript is sqlite-only; analysis_flow skips runtime DDL on postgres and schema is pre-created by controlled migrations."
+    },
+    {
       "symbol": "trustforge.ports.NullCacheAdapter.set",
       "kind": "pass",
       "reason": "Intentional null-object cache sink: offline writes are discarded by contract."

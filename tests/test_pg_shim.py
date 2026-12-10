@@ -110,6 +110,188 @@ def test_connection_pragma_returns_noop_cursor():
     assert cur.fetchone() is None and cur.fetchall() == [] and cur.rowcount == 0
 
 
+def test_connection_executescript_is_intentionally_unsupported():
+    # postgres schema 由受控 migration 預建；runtime 不得執行 sqlite 多句 DDL script。
+    raw = _FakeRawConn(rows=[], description=None)
+    conn = PgConnection(raw)
+    with pytest.raises(NotImplementedError, match="executescript is sqlite-only"):
+        conn.executescript("CREATE TABLE t (id INTEGER)")
+
+
+# ---- connect_analysis_flow / PgRow / PgCursor / PgConnection edge branches ----
+
+
+@pytest.mark.parametrize(
+    ("base_options", "expected_options"),
+    [
+        ("-c statement_timeout=15000", "-c statement_timeout=15000 -c search_path=trustforge"),
+        ("", "-c search_path=trustforge"),
+    ],
+)
+def test_connect_analysis_flow_sets_search_path_and_autocommit(
+    monkeypatch, base_options, expected_options
+):
+    import sys
+    from types import ModuleType
+
+    from trustforge import pg_connect
+    from trustforge.pg_shim import connect_analysis_flow
+
+    captured = {}
+    raw_conn = object()
+    fake_module = ModuleType("psycopg")
+
+    def _connect(**kwargs):
+        captured.update(kwargs)
+        return raw_conn
+
+    fake_module.connect = _connect
+    monkeypatch.setitem(sys.modules, "psycopg", fake_module)
+    monkeypatch.setattr(
+        pg_connect,
+        "connection_params_from_env",
+        lambda: {"host": "db.example", "port": 5432, "options": base_options},
+    )
+
+    conn = connect_analysis_flow()
+    assert isinstance(conn, PgConnection)
+    assert conn._raw is raw_conn
+    assert captured == {
+        "host": "db.example",
+        "port": 5432,
+        "options": expected_options,
+        "autocommit": True,
+    }
+
+
+def test_pg_row_equality_repr_and_not_implemented():
+    from trustforge.pg_shim import PgRow
+
+    row = PgRow(("id", "coin"), ("j1", "BTC"))
+    assert row == PgRow(("different_col_name", "c"), ("j1", "BTC"))
+    assert row != PgRow(("id", "coin"), ("j2", "BTC"))
+    assert row.__eq__("not-a-row") is NotImplemented
+    assert row != "not-a-row"
+    assert repr(row) == "PgRow({'id': 'j1', 'coin': 'BTC'})"
+
+
+def test_cursor_wraps_none_and_empty_description():
+    from trustforge.pg_shim import PgCursor
+
+    raw = _FakeRawCursor(rows=[None, ("BTC",)], description=None)
+    cur = PgCursor(raw)
+    assert cur.fetchone() is None
+    row = cur.fetchone()
+    assert isinstance(row, PgRow)
+    assert row.keys() == []
+    assert row[0] == "BTC"
+    assert cur.description is None
+
+
+def test_cursor_fetchall_fetchmany_iter_description_and_close():
+    from trustforge.pg_shim import PgCursor
+
+    def _attach_fetchmany(raw):
+        def _fetchmany(size=None):
+            count = len(raw._rows) if size is None else size
+            out, raw._rows = raw._rows[:count], raw._rows[count:]
+            return out
+
+        raw.fetchmany = _fetchmany
+        return raw
+
+    desc = [type("D", (), {"name": "coin"})()]
+    raw = _attach_fetchmany(_FakeRawCursor(rows=[("BTC",), ("ETH",), ("SOL",)], description=desc))
+    closed = []
+    raw.close = lambda: closed.append(True)
+    cur = PgCursor(raw)
+
+    assert cur.description is desc
+    assert cur.fetchmany(1) == [("BTC",)]
+    assert list(cur) == [("ETH",), ("SOL",)]
+    assert cur.fetchall() == []
+
+    raw2 = _attach_fetchmany(_FakeRawCursor(rows=[("BTC",), ("ETH",)], description=desc))
+    cur2 = PgCursor(raw2)
+    assert cur2.fetchmany() == [("BTC",), ("ETH",)]
+
+    cur.close()
+    assert closed == [True]
+    noop = PgCursor(None, noop=True)
+    assert noop.description is None
+    assert noop.fetchmany(5) == []
+    assert noop.fetchmany() == []
+    noop.close()  # must not touch a null raw cursor
+
+
+def test_connection_executemany_translates_and_handles_pragma():
+    raw = _FakeRawConn(rows=[], description=None)
+    conn = PgConnection(raw)
+    cur = conn.executemany("INSERT INTO t VALUES(?)", [(1,), (2,)])
+    assert raw._cur.executed == ("INSERT INTO t VALUES(%s)", [(1,), (2,)])
+    assert cur.rowcount == 0
+
+    raw._cur.executed = None
+    noop = conn.executemany("PRAGMA busy_timeout=10000", [])
+    assert raw._cur.executed is None
+    assert noop.fetchall() == []
+
+
+def test_connection_close_rolls_back_open_transaction():
+    class _Raw:
+        def __init__(self):
+            self.sqls = []
+            self.closed = False
+
+        def cursor(self):
+            raw = self
+
+            class C:
+                description = None
+                rowcount = 0
+
+                def execute(self, sql, params=None):
+                    raw.sqls.append(sql)
+
+                def close(self):
+                    pass
+
+            return C()
+
+        def close(self):
+            self.closed = True
+
+    raw = _Raw()
+    conn = PgConnection(raw)
+    conn.close()
+    assert raw.sqls == [] and raw.closed is True
+
+    raw2 = _Raw()
+    conn2 = PgConnection(raw2)
+    conn2.execute("BEGIN IMMEDIATE")
+    assert conn2._in_txn is True
+    conn2.close()
+    assert raw2.sqls == ["BEGIN", "ROLLBACK"]
+    assert conn2._in_txn is False and raw2.closed is True
+
+
+def test_connection_context_manager_closes_and_propagates_exceptions():
+    raw = _FakeRawConn(rows=[], description=None)
+    closed = []
+    raw.close = lambda: closed.append(True)
+    with PgConnection(raw) as conn:
+        assert isinstance(conn, PgConnection)
+    assert closed == [True]
+
+    raw2 = _FakeRawConn(rows=[], description=None)
+    closed2 = []
+    raw2.close = lambda: closed2.append(True)
+    with pytest.raises(ValueError, match="boom"):
+        with PgConnection(raw2):
+            raise ValueError("boom")
+    assert closed2 == [True]
+
+
 def test_connection_commit_delegates():
     # commit() 只在明確 BEGIN 後才下 COMMIT（autocommit 模式，逐句已自動提交）
     raw = _FakeRawConn(rows=[], description=None)

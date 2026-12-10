@@ -132,6 +132,13 @@ class TestFlagOffRegression:
             payload = json.loads(row["payload_json"])
             report = dict(payload["report"])
             report.pop("generated_at", None)
+            # #1426/#1533：run_id / snapshot_id / evidence_ids 為 run-scoped
+            # lineage（隨兩次 run 的 job_id / snapshot_id / claim_id 改變）；
+            # 比對前須先確認有蓋章再剔除。scoring_version 為確定性契約標籤，
+            # 保留參與 byte-for-byte 比對，確保 flag-off 分析信號零漂移。
+            for _lineage_key in ("run_id", "snapshot_id", "evidence_ids"):
+                assert report.get(_lineage_key), (row["mode"], _lineage_key)
+                report.pop(_lineage_key, None)
             # #960：claim_id / claim_ids 是 run-scoped（契約 §1.1）——與 generated_at
             # 同性質：兩次 formal run（相異 job_id → 相異 scope）必然相異。比對分析
             # 信號時須剔除，否則會把「設計上的 run-scoped 差異」誤判為 flag 擾動。
