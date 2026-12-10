@@ -1,33 +1,18 @@
 """Investigation Mode I5: assemble evidence, contradiction, and conclusion report (#1462).
 
-Platform-owned pure assembly layer over the Investigation Mode chain:
-
-- I1 :mod:`trustforge.investigation_contract` — validated claims, evidence,
-  snapshots, explicit relations, and the E0–E4 / status verification gate.
-- I2 :mod:`trustforge.investigation_fixtures` — optional fixture provenance
-  (``retrieved_at``, ``archived_at``, ``availability``, HTTP status, category).
-- I3 :mod:`trustforge.investigation_recovery` — optional recovery ladder trace
-  (``settled_rung``, attempts, structured failures, ``is_original_source``).
-- I4 :mod:`trustforge.investigation_relations` — origin groups, pairwise
-  relation classifications, and ``corroborating`` / ``contradicting`` /
-  ``unknown`` group roles (report-wide and claim-scoped).
-
-DTOs, invariants, and the canonical codec live in
-:mod:`trustforge.investigation_report_models` and are re-exported here for a
-single public import surface.  Markdown rendering lives in
+Pure offline assembly over I1 (:mod:`trustforge.investigation_contract`), optional
+I2 fixtures (:mod:`trustforge.investigation_fixtures`), optional I3 recovery
+(:mod:`trustforge.investigation_recovery`), and I4 origin groups/roles
+(:mod:`trustforge.investigation_relations`).  DTOs and the canonical codec live in
+:mod:`trustforge.investigation_report_models` (re-exported here); Markdown lives in
 :mod:`trustforge.investigation_report_render`.
 
-Hard guarantees (issue #1462 acceptance criteria):
-- Every claim carries an evidence summary or an explicit ``UnknownItem``.
-- Supporting (corroborating), contradicting, and unknown-stance evidence are
-  projected side by side without discarding source relations or E-levels.
-- ``verified`` requires linked E3/E4 and zero contradicting groups;
-  ``corroborated`` requires linked E2+, >=2 independent non-contradicting
-  origin groups, and zero contradicting groups (I3 E2 representative snapshots
-  are bridged to explicit ``corroborates(independent)`` edges unless I4 proves
-  them same-origin or contradicting, which fails closed).
-- ``as_of`` is caller-supplied; this module never reads a clock, network,
-  filesystem, or randomness.
+Guarantees: every claim has evidence or explicit ``UnknownItem``; supporting /
+contradicting / unknown stances preserve relations and E-levels; ``verified``
+requires linked E3/E4 + zero contradicting groups; ``corroborated`` requires
+linked E2+ + >=2 independent non-contradicting groups (I3 E2 representatives are
+star-bridged unless I4 proves same-origin/contradiction, which fails closed);
+caller-supplied ``as_of`` (no clock, network, filesystem, or randomness).
 """
 
 from __future__ import annotations
@@ -43,6 +28,7 @@ from trustforge.investigation_contract import (
     InvestigationReport,
     InvestigationSummary,
     SourceRelation,
+    SourceSnapshot,
 )
 from trustforge.investigation_fixtures import SourceFixture
 from trustforge.investigation_recovery import (
@@ -59,6 +45,7 @@ from trustforge.investigation_relations import (
     RelationAnalysis,
     SourceDescriptor,
     SourceGroup,
+    _anchor_tier,
     analyze_report,
     classify_relation,
 )
@@ -133,6 +120,16 @@ def _analyze(
         raise InvestigationReportError(f"I4 relation analysis rejected report: {exc}") from exc
 
 
+def _check_snapshot_match(
+    snap: SourceSnapshot, report_snaps: Mapping[str, SourceSnapshot], *, label: str
+) -> None:
+    ref = report_snaps.get(snap.snapshot_id)
+    if ref is not None and (
+        snap.uri, snap.source_id, snap.content_hash, snap.kind, snap.captured_at
+    ) != (ref.uri, ref.source_id, ref.content_hash, ref.kind, ref.captured_at):
+        raise InvestigationReportError(f"{label} snapshot {snap.snapshot_id!r} disagrees with report snapshot")
+
+
 # ---------------------------------------------------------------------------
 # Recovery cross-checks and I3 -> I4 E2 independence bridge
 # ---------------------------------------------------------------------------
@@ -194,10 +191,15 @@ def bridge_recovery_relations(
     if not isinstance(report, InvestigationReport):
         raise InvestigationReportError("report must be an InvestigationReport")
     rec_by_claim = _index_recovery(report, recovery)
+    snap_map = {s.snapshot_id: s for s in report.snapshots}
+    desc_map: dict[str, SourceDescriptor] = {}
+    for d in descriptors:
+        if not isinstance(d, SourceDescriptor) or d.snapshot_id in desc_map:
+            raise InvestigationReportError("descriptors must be unique SourceDescriptor entries")
+        _check_snapshot_match(d.snapshot, snap_map, label="descriptor")
+        desc_map[d.snapshot_id] = _as_cached(d)
     if not rec_by_claim:
         return report
-    desc_map = {d.snapshot_id: _as_cached(d) for d in descriptors}
-    snap_map = {s.snapshot_id: s for s in report.snapshots}
 
     def _desc(sid: str) -> SourceDescriptor:
         return desc_map.get(sid) or _CachedDescriptor(snapshot=snap_map[sid])
@@ -210,37 +212,29 @@ def bridge_recovery_relations(
             if ev.level != "E2":
                 continue
             rep_sids = sorted(set(ev.snapshot_ids))
-            for i, left in enumerate(rep_sids):
-                for right in rep_sids[i + 1:]:
-                    cls_ab = classify_relation(_desc(left), _desc(right), relations=relations)
-                    cls_ba = classify_relation(_desc(right), _desc(left), relations=relations)
-                    for cls in (cls_ab, cls_ba):
-                        if cls.kind == "contradiction":
-                            raise InvestigationReportError(
-                                f"E2 evidence {ev.evidence_id} spans contradicting snapshots {left}, {right}"
-                            )
-                        if cls.kind in SAME_ORIGIN_KINDS or cls.independence == "same_entity":
-                            raise InvestigationReportError(
-                                f"E2 evidence {ev.evidence_id} cites same-origin snapshots {left}, {right} ({cls.kind})"
-                            )
-                    if any(
-                        c.kind == "original" and c.independence == "independent"
-                        for c in (cls_ab, cls_ba)
-                    ):
-                        continue
-                    digest = hashlib.sha256(f"{left}\0{right}".encode("utf-8")).hexdigest()[:24]
-                    rid = f"rel-i5-e2-{digest}"
-                    if rid in used_ids:
-                        raise InvestigationReportError(f"derived E2 relation_id collision {rid!r}")
-                    used_ids.add(rid)
-                    added = True
-                    relations.append(
-                        SourceRelation(
-                            relation_id=rid, from_snapshot=left, to_snapshot=right,
-                            relation="corroborates", independence="independent",
-                            note=f"I5 bridge: I3 {ev.evidence_id} independent E2 origin groups",
-                        )
-                    )
+            hub = rep_sids[0]
+            # Star topology (k-1 edges) connects all k independent groups in I4 BFS.
+            for right in rep_sids[1:]:
+                cls_ab = classify_relation(_desc(hub), _desc(right), relations=relations)
+                cls_ba = classify_relation(_desc(right), _desc(hub), relations=relations)
+                for cls in (cls_ab, cls_ba):
+                    if cls.kind == "contradiction":
+                        raise InvestigationReportError(f"E2 evidence {ev.evidence_id} spans contradicting snapshots {hub}, {right}")
+                    if cls.kind in SAME_ORIGIN_KINDS or cls.independence == "same_entity":
+                        raise InvestigationReportError(f"E2 evidence {ev.evidence_id} cites same-origin snapshots {hub}, {right} ({cls.kind})")
+                if any(c.kind == "original" and c.independence == "independent" for c in (cls_ab, cls_ba)):
+                    continue
+                digest = hashlib.sha256(f"{hub}\0{right}".encode("utf-8")).hexdigest()[:24]
+                rid = f"rel-i5-e2-{digest}"
+                if rid in used_ids:
+                    raise InvestigationReportError(f"derived E2 relation_id collision {rid!r}")
+                used_ids.add(rid)
+                added = True
+                relations.append(SourceRelation(
+                    relation_id=rid, from_snapshot=hub, to_snapshot=right,
+                    relation="corroborates", independence="independent",
+                    note=f"I5 bridge: I3 {ev.evidence_id} independent E2 origin groups",
+                ))
     if not added:
         return report
     return replace(report, relations=tuple(sorted(relations, key=lambda r: r.relation_id)))
@@ -258,15 +252,16 @@ def _validate_analysis_scope(
     label: str,
     required_relations: Sequence[SourceRelation] = (),
     report_groups: Sequence[SourceGroup] = (),
+    anchor_sid: str | None = None,
+    expected: RelationAnalysis | None = None,
 ) -> None:
     if not isinstance(analysis, RelationAnalysis):
         raise InvestigationReportError(f"{label} must be a RelationAnalysis")
     covered = {sid for group in analysis.groups for sid in group.snapshot_ids}
     if covered != expected_sids or analysis.article_count != len(expected_sids):
         raise InvestigationReportError(
-            f"{label} snapshot scope mismatch: covers {len(covered)} snapshots, "
-            f"expected {len(expected_sids)} (claim-scoped analyses must use "
-            "analyze_report(report, claim_id=...))"
+            f"{label} snapshot scope mismatch: covers {len(covered)} snapshots, expected {len(expected_sids)} "
+            "(claim-scoped analyses must use analyze_report(report, claim_id=...))"
         )
     effective = analysis.effective_relations()
     for rel in effective:
@@ -287,6 +282,31 @@ def _validate_analysis_scope(
             raise InvestigationReportError(
                 f"{label} origin partition does not equal report-wide groups intersected with claim scope"
             )
+    if expected is not None:
+        # Descriptors carry soft-quote/declaration semantics: recompute I4 once and
+        # require exact groups (including role/anchor) and classifications.
+        if tuple(analysis.groups) != tuple(expected.groups) or (
+            tuple(analysis.classifications) != tuple(expected.classifications)
+        ):
+            raise InvestigationReportError(f"{label} groups/roles or classifications disagree with I4 analysis")
+        return
+    # Bare-snapshot scope: corroborating groups form an independent set w.r.t.
+    # contradictions, and any group contradicting a corroborating group is contradicting.
+    role_of = {sid: g.role for g in analysis.groups for sid in g.snapshot_ids}
+    if anchor_sid is not None and role_of.get(anchor_sid) != "corroborating":
+        raise InvestigationReportError(f"{label} anchor group must be corroborating")
+    for rel in required_relations:
+        left, right = role_of[rel.from_snapshot], role_of[rel.to_snapshot]
+        if rel.relation == "contradicts" and (
+            (left == "corroborating" and right != "contradicting")
+            or (right == "corroborating" and left != "contradicting")
+        ):
+            raise InvestigationReportError(f"{label} contradicts edge {rel.relation_id} has inconsistent group roles")
+        if rel.relation == "corroborates" and rel.independence == "independent" and (
+            (left == "corroborating" and right == "unknown")
+            or (right == "corroborating" and left == "unknown")
+        ):
+            raise InvestigationReportError(f"{label} independent edge {rel.relation_id} cannot reach an unknown group")
 
 
 def _derive_conclusion(
@@ -376,13 +396,17 @@ def _build_unknowns(
     linked_eids = tuple(e.evidence_id for e in linked)
     failure_text = _summarize_failures(recovery.failures) if recovery is not None else ""
 
+    def _with_failures(detail: str) -> str:
+        return f"{detail} Recovery failures: {failure_text}." if failure_text else detail
+
     if not evidences:
-        items.append(UnknownItem(claim_id=claim_id, reason="no_evidence", detail="No evidence items are attached to this claim."))
+        items.append(UnknownItem(claim_id, "no_evidence", "No evidence items are attached to this claim."))
     elif not sourced_linked:
-        detail = "No linked captured-source evidence (E1+); only E0 inference/markers or unlinked items."
-        if failure_text:
-            detail = f"{detail} Recovery failures: {failure_text}."
-        items.append(UnknownItem(claim_id=claim_id, reason="no_captured_source", detail=detail, evidence_ids=all_eids))
+        items.append(UnknownItem(
+            claim_id, "no_captured_source",
+            _with_failures("No linked captured-source evidence (E1+); only E0 inference/markers or unlinked items."),
+            all_eids,
+        ))
 
     if status == "unresolved":
         contra_groups = [g.group_id for g in analysis.groups if g.role == "contradicting"]
@@ -390,53 +414,42 @@ def _build_unknowns(
         if contra_groups or contra_rels:
             detail = (
                 f"Cited sources contradict each other (contradicting groups: "
-                f"{', '.join(contra_groups) or 'none'}; contradicts relations: "
-                f"{', '.join(contra_rels) or 'none'})."
+                f"{', '.join(contra_groups) or 'none'}; contradicts relations: {', '.join(contra_rels) or 'none'})."
             )
             reason = "unresolved_contradiction"
         else:
-            detail = "Source could not be recovered to a verifiable captured original."
-            reason = "unresolved_source"
-        if failure_text:
-            detail = f"{detail} Recovery failures: {failure_text}."
-        items.append(UnknownItem(claim_id=claim_id, reason=reason, detail=detail, evidence_ids=linked_eids))
+            detail, reason = "Source could not be recovered to a verifiable captured original.", "unresolved_source"
+        items.append(UnknownItem(claim_id, reason, _with_failures(detail), linked_eids))
     elif status == "unverified" and sourced_linked:
         max_level = max((e.level for e in linked), key=lambda lvl: _LEVEL_RANK[lvl])
-        detail = (
-            f"Only {max_level} linked sourced evidence is available; E2 requires >=2 "
-            "independent non-contradicting origin groups and E3/E4 requires a primary "
-            "source or reproduced artifact."
-        )
-        if failure_text:
-            detail = f"{detail} Recovery failures: {failure_text}."
-        items.append(UnknownItem(claim_id=claim_id, reason="insufficient_evidence", detail=detail, evidence_ids=linked_eids))
+        items.append(UnknownItem(
+            claim_id, "insufficient_evidence",
+            _with_failures(
+                f"Only {max_level} linked sourced evidence is available; E2 requires >=2 "
+                "independent non-contradicting origin groups and E3/E4 requires a primary "
+                "source or reproduced artifact."
+            ),
+            linked_eids,
+        ))
 
     unknown_groups = [g for g in analysis.groups if g.role == "unknown"]
     if unknown_groups:
         gids = tuple(g.group_id for g in unknown_groups)
         sids = {sid for g in unknown_groups for sid in g.snapshot_ids}
-        items.append(
-            UnknownItem(
-                claim_id=claim_id, reason="unknown_relation",
-                detail=(
-                    f"Origin groups {', '.join(gids)} have unknown independence/lineage "
-                    "relative to the anchor and are excluded from independent_group_count."
-                ),
-                evidence_ids=tuple(e.evidence_id for e in evidences if sids & set(e.snapshot_ids)),
-            )
-        )
+        items.append(UnknownItem(
+            claim_id, "unknown_relation",
+            f"Origin groups {', '.join(gids)} have unknown independence/lineage "
+            "relative to the anchor and are excluded from independent_group_count.",
+            tuple(e.evidence_id for e in evidences if sids & set(e.snapshot_ids)),
+        ))
     for ev in evidences:
         if len(ev.group_roles) > 1:
-            items.append(
-                UnknownItem(
-                    claim_id=claim_id, reason="mixed_stance",
-                    detail=(
-                        f"Evidence {ev.evidence_id} spans origin groups with mixed roles "
-                        f"({', '.join(ev.group_roles)}); treated as unknown stance."
-                    ),
-                    evidence_ids=(ev.evidence_id,),
-                )
-            )
+            items.append(UnknownItem(
+                claim_id, "mixed_stance",
+                f"Evidence {ev.evidence_id} spans origin groups with mixed roles "
+                f"({', '.join(ev.group_roles)}); treated as unknown stance.",
+                (ev.evidence_id,),
+            ))
     items.sort(key=lambda item: (UNKNOWN_REASONS.index(item.reason), item.detail))
     return tuple(items)
 
@@ -483,25 +496,12 @@ def build_investigation_report(
 ) -> InvestigationReportDocument:
     """Assemble a deterministic I5 report from I1 + optional I2/I3/I4 inputs.
 
-    Args:
-        report: Validated I1 :class:`InvestigationReport` (source of truth for
-            claims, evidence levels, snapshots, and explicit relations).
-        as_of: Caller-supplied ISO-8601 UTC timestamp recorded verbatim.
-        recovery: Optional I3 :class:`RecoveryBatchResult` or single
-            :class:`ClaimRecoveryResult` supplying ladder attempts/failures and
-            ``is_original_source``.  Overlapping claims/snapshots/evidences must
-            match ``report``; I3 E2 representative pairs are bridged to explicit
-            ``corroborates(independent)`` edges (see :func:`bridge_recovery_relations`).
-        relations: Optional report-wide I4 :class:`RelationAnalysis` covering
-            exactly ``report.snapshots`` (post-bridge when ``recovery`` adds edges).
-        claim_relations: Optional mapping ``claim_id -> RelationAnalysis`` scoped
-            to that claim's cited snapshots (post-bridge when recovery is used).
-        descriptors: Optional I4 :class:`SourceDescriptor` provenance/declarations.
-        fixtures: Optional I2 :class:`SourceFixture` records enriching timeline
-            ``archived_at``/``retrieved_at``/``availability`` and recovery URLs.
-
-    Returns:
-        :class:`InvestigationReportDocument` with canonical JSON and Markdown.
+    ``report`` (I1) is the source of truth; ``as_of`` is recorded verbatim.
+    Optional ``recovery`` (I3 batch or single result) must match overlapping
+    report claims/snapshots/evidences and is E2-bridged before I4 analysis.
+    Optional ``relations`` / ``claim_relations`` must cover the exact (post-bridge)
+    snapshot scope and agree with I4 group roles/classifications.  Optional I2
+    ``fixtures`` / I4 ``descriptors`` enrich provenance and timeline availability.
     """
     if not isinstance(report, InvestigationReport):
         raise InvestigationReportError("report must be an InvestigationReport")
@@ -512,7 +512,7 @@ def build_investigation_report(
     claims_by_id = {c.claim_id: c for c in report.claims}
     rec_by_claim = _index_recovery(report, recovery)
 
-    # -- Fixture & cached descriptor indexes --------------------------------
+    # -- Fixture & cached descriptor indexes (entry snapshot equality gate) --
     fixture_items = _check_sequence("fixtures", tuple(fixtures), SourceFixture)
     fixture_by_id: dict[str, SourceFixture] = {}
     fixture_by_sid: dict[str, SourceFixture] = {}
@@ -524,6 +524,7 @@ def build_investigation_report(
             sid = fx.snapshot.snapshot_id
             if sid in fixture_by_sid:
                 raise InvestigationReportError(f"duplicate fixture snapshot_id {sid!r}")
+            _check_snapshot_match(fx.snapshot, report_snaps, label=f"fixture {fx.fixture_id}")
             if sid in report_snaps and fx.retrieved_at != report_snaps[sid].captured_at:
                 raise InvestigationReportError(f"fixture {fx.fixture_id} retrieved_at disagrees with snapshot captured_at")
             fixture_by_sid[sid] = fx
@@ -537,6 +538,7 @@ def build_investigation_report(
         sid = descriptor.snapshot_id
         if sid in descriptor_by_sid:
             raise InvestigationReportError(f"duplicate descriptor {sid!r}")
+        _check_snapshot_match(descriptor.snapshot, report_snaps, label="descriptor")
         descriptor_by_sid[sid] = _as_cached(descriptor)
     for sid, fx in fixture_by_sid.items():
         if sid not in all_sids:
@@ -554,16 +556,17 @@ def build_investigation_report(
                     raise InvestigationReportError(f"descriptor and fixture disagree on {field_name} for {sid}")
 
     # Bridge I3 E2 independent groups before running/validating I4 analyses.
-    report = bridge_recovery_relations(
-        report, recovery, descriptors=descriptor_by_sid.values()
-    )
+    report = bridge_recovery_relations(report, recovery, descriptors=descriptor_by_sid.values())
     desc_values = tuple(descriptor_by_sid.values())
 
     # -- I4 report-wide and per-claim analyses ------------------------------
     if relations is None:
         report_analysis = _analyze(report, descriptors=desc_values)
     else:
-        _validate_analysis_scope(relations, all_sids, label="relations", required_relations=report.relations)
+        _validate_analysis_scope(
+            relations, all_sids, label="relations", required_relations=report.relations,
+            expected=_analyze(report, descriptors=desc_values) if desc_values else None,
+        )
         report_analysis = relations
     report_group_of = {sid: g.group_id for g in report_analysis.groups for sid in g.snapshot_ids}
 
@@ -583,15 +586,23 @@ def build_investigation_report(
         cid = claim.claim_id
         owned = sorted(owned_by_claim[cid], key=lambda e: e.evidence_id)
         cited_sids = frozenset(sid for ev in owned for sid in ev.snapshot_ids)
-        scoped_req_rels = tuple(
-            r for r in report.relations
-            if r.from_snapshot in cited_sids and r.to_snapshot in cited_sids
-        )
         if cid in provided_claim_rels:
             claim_analysis = provided_claim_rels[cid]
+            anchor_sid = (
+                min(
+                    (report_snaps[sid] for sid in cited_sids),
+                    key=lambda s: (_anchor_tier(SourceDescriptor.from_snapshot(s)), s.captured_at, s.snapshot_id),
+                ).snapshot_id
+                if cited_sids and not desc_values else None
+            )
             _validate_analysis_scope(
                 claim_analysis, cited_sids, label=f"claim_relations[{cid!r}]",
-                required_relations=scoped_req_rels, report_groups=report_analysis.groups,
+                required_relations=tuple(
+                    r for r in report.relations
+                    if r.from_snapshot in cited_sids and r.to_snapshot in cited_sids
+                ),
+                report_groups=report_analysis.groups, anchor_sid=anchor_sid,
+                expected=_analyze(report, claim_id=cid, descriptors=desc_values) if desc_values else None,
             )
         else:
             claim_analysis = _analyze(report, claim_id=cid, descriptors=desc_values)
@@ -669,7 +680,7 @@ def build_investigation_report(
                 unknown_evidence_ids=tuple(e.evidence_id for e in evidences if e.stance == "unknown"),
                 evidences=tuple(evidences), groups=groups,
                 group_summary=claim_analysis.to_summary_dict(), snapshot_ids=tuple(sorted(cited_sids)),
-                relations=scoped_req_rels if cid not in provided_claim_rels else tuple(
+                relations=tuple(
                     r for r in claim_analysis.effective_relations()
                     if r.from_snapshot in cited_sids and r.to_snapshot in cited_sids
                 ),
@@ -689,21 +700,20 @@ def build_investigation_report(
         for sid in ev.snapshot_ids:
             evs_by_sid.setdefault(sid, set()).add(ev.evidence_id)
 
+    def _first(*values: str) -> str:
+        return next((v for v in values if v), "")
+
     recovery_items = tuple(rec_by_claim.items())
     timeline: list[SourceTimelineEntry] = []
     for snap in report.snapshots:
         sid = snap.snapshot_id
         fx, desc = fixture_by_sid.get(sid), descriptor_by_sid.get(sid)
         attempt = _pick_snapshot_attempt(sid, recovery_items)
-        category = (
-            (fx.category if fx is not None else "") or (desc.category if desc is not None else "")
-            or (RUNG_CATEGORIES.get(attempt.rung, "") if attempt is not None else "") or "unknown"
-        )
-        availability = (
-            (fx.availability if fx is not None else "")
-            or (attempt.availability if attempt is not None and attempt.availability != "not_attempted" else "")
-            or "unknown"
-        )
+        attempt_avail = attempt.availability if attempt is not None and attempt.availability != "not_attempted" else ""
+        category = _first(
+            fx.category if fx else "", desc.category if desc else "",
+            RUNG_CATEGORIES.get(attempt.rung, "") if attempt else "",
+        ) or "unknown"
         is_original = attempt.is_original_source if attempt is not None else category == "live_original"
         timeline.append(
             SourceTimelineEntry(
@@ -711,10 +721,11 @@ def build_investigation_report(
                 captured_at=snap.captured_at,
                 retrieved_at=fx.retrieved_at if fx is not None else snap.captured_at,
                 content_hash=snap.content_hash, group_id=report_group_of[sid],
-                canonical_url=(fx.canonical_url if fx is not None else "") or (desc.canonical_url if desc is not None else ""),
-                archived_at=(fx.archived_at if fx is not None else "") or (desc.archived_at if desc is not None else ""),
-                category=category, availability=availability,
-                retrieval_method=(fx.retrieval_method if fx is not None else "") or (attempt.retrieval_method if attempt is not None else ""),
+                canonical_url=_first(fx.canonical_url if fx else "", desc.canonical_url if desc else ""),
+                archived_at=_first(fx.archived_at if fx else "", desc.archived_at if desc else ""),
+                category=category,
+                availability=_first(fx.availability if fx else "", attempt_avail) or "unknown",
+                retrieval_method=_first(fx.retrieval_method if fx else "", attempt.retrieval_method if attempt else ""),
                 http_status=fx.http_status if fx is not None else (attempt.http_status if attempt is not None else None),
                 is_original_source=is_original, excerpt=snap.excerpt,
                 claim_ids=tuple(sorted(claims_by_sid.get(sid, ()))),

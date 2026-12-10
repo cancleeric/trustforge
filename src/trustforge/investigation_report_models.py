@@ -391,20 +391,15 @@ class AttemptSummary:
         if fixture is not None:
             if fixture.fixture_id != attempt.fixture_id:
                 raise InvestigationReportError("fixture_id mismatch between attempt and fixture")
-            if fixture.snapshot is None:
-                if attempt.snapshot_id:
-                    raise InvestigationReportError("unresolved fixture must not enrich a snapshot attempt")
-            elif (
+            if fixture.snapshot is None and attempt.snapshot_id:
+                raise InvestigationReportError("unresolved fixture must not enrich a snapshot attempt")
+            if fixture.snapshot is not None and (
                 fixture.snapshot.snapshot_id != attempt.snapshot_id
                 or fixture.category != RUNG_CATEGORIES[attempt.rung]
             ):
-                raise InvestigationReportError(
-                    f"fixture {fixture.fixture_id} snapshot/category disagrees with attempt"
-                )
+                raise InvestigationReportError(f"fixture {fixture.fixture_id} snapshot/category disagrees with attempt")
             if fixture.availability != attempt.availability or fixture.http_status != attempt.http_status:
-                raise InvestigationReportError(
-                    f"fixture {fixture.fixture_id} availability/http_status disagrees with attempt"
-                )
+                raise InvestigationReportError(f"fixture {fixture.fixture_id} availability/http_status disagrees with attempt")
         return cls(
             rung=attempt.rung, outcome=attempt.outcome, availability=attempt.availability,
             retrieval_method=attempt.retrieval_method, fixture_id=attempt.fixture_id,
@@ -478,10 +473,7 @@ class RecoverySummary:
         cls, result: ClaimRecoveryResult, fixture_by_id: Mapping[str, SourceFixture]
     ) -> "RecoverySummary":
         attempts = tuple(sorted(
-            (
-                AttemptSummary.from_attempt(a, fixture_by_id.get(a.fixture_id))
-                for a in result.attempts
-            ),
+            (AttemptSummary.from_attempt(a, fixture_by_id.get(a.fixture_id)) for a in result.attempts),
             key=_attempt_sort_key,
         ))
         return cls(
@@ -582,7 +574,7 @@ class EvidenceSummary:
         if self.stance != _stance_for_roles(self.group_roles):
             raise InvestigationReportError(f"stance {self.stance!r} does not match group_roles {self.group_roles!r}")
         _check_text("note", self.note, allow_empty=True)
-        attempts = _check_sequence("attempts", self.attempts, AttemptSummary)
+        attempts = tuple(sorted(_check_sequence("attempts", self.attempts, AttemptSummary), key=_attempt_sort_key))
         object.__setattr__(self, "attempts", attempts)
         if any(a.evidence_id != self.evidence_id for a in attempts):
             raise InvestigationReportError("evidence attempts must reference this evidence_id")
@@ -922,14 +914,14 @@ class ClaimReport:
             ("classifications", classifications), ("unknowns", unknowns),
         ):
             object.__setattr__(self, name, value)
-        if len({e.evidence_id for e in evidences}) != len(evidences):
-            raise InvestigationReportError("duplicate evidence_id in claim report")
-        if len({g.group_id for g in groups}) != len(groups):
-            raise InvestigationReportError("duplicate group_id in claim report")
-        if len({r.relation_id for r in relations}) != len(relations):
-            raise InvestigationReportError("duplicate relation_id in claim report")
-        if len({(c.from_snapshot, c.to_snapshot) for c in classifications}) != len(classifications):
-            raise InvestigationReportError("duplicate classification pair in claim report")
+        for label, keys in (
+            ("evidence_id", [e.evidence_id for e in evidences]),
+            ("group_id", [g.group_id for g in groups]),
+            ("relation_id", [r.relation_id for r in relations]),
+            ("classification pair", [(c.from_snapshot, c.to_snapshot) for c in classifications]),
+        ):
+            if len(set(keys)) != len(keys):
+                raise InvestigationReportError(f"duplicate {label} in claim report")
         if self.recovery is not None and not isinstance(self.recovery, RecoverySummary):
             raise InvestigationReportError("recovery must be a RecoverySummary or None")
 
@@ -942,11 +934,10 @@ class ClaimReport:
         gs = {k: _check_count(f"group_summary.{k}", self.group_summary[k]) for k in sorted(GROUP_SUMMARY_KEYS)}
         object.__setattr__(self, "group_summary", gs)
         role_counts = {role: sum(1 for g in groups if g.role == role) for role in GROUP_ROLES}
+        articles = sum(len(g.snapshot_ids) for g in groups)
         expected_gs = {
-            "article_count": sum(len(g.snapshot_ids) for g in groups),
-            "independent_group_count": role_counts["corroborating"],
-            "origin_group_count": len(groups),
-            "same_origin_copy_count": sum(len(g.snapshot_ids) for g in groups) - len(groups),
+            "article_count": articles, "independent_group_count": role_counts["corroborating"],
+            "origin_group_count": len(groups), "same_origin_copy_count": articles - len(groups),
             "contradicting_group_count": role_counts["contradicting"],
             "unknown_group_count": role_counts["unknown"],
         }
@@ -984,18 +975,12 @@ class ClaimReport:
         # Fail-closed conclusion gates (shared by builder and deserialization).
         if not self.has_sourced_evidence and (self.conclusion.is_settled or self.conclusion.is_affirmative):
             raise InvestigationReportError(f"claim {self.claim_id} has no linked sourced evidence and cannot settle")
-        if self.status == "verified" and (
-            self.evidence_level not in {"E3", "E4"} or gs["contradicting_group_count"] != 0
-        ):
+        if self.status == "verified" and (self.evidence_level not in {"E3", "E4"} or gs["contradicting_group_count"] != 0):
             raise InvestigationReportError("verified claim requires linked E3/E4 and zero contradicting groups")
         if self.status == "corroborated" and (
-            _LEVEL_RANK.get(self.evidence_level, -1) < 2
-            or gs["independent_group_count"] < 2
-            or gs["contradicting_group_count"] != 0
+            _LEVEL_RANK.get(self.evidence_level, -1) < 2 or gs["independent_group_count"] < 2 or gs["contradicting_group_count"] != 0
         ):
-            raise InvestigationReportError(
-                "corroborated claim requires linked E2+, >=2 independent origin groups, and zero contradicting groups"
-            )
+            raise InvestigationReportError("corroborated claim requires linked E2+, >=2 independent origin groups, and zero contradicting groups")
         if (not self.has_sourced_evidence or not self.conclusion.is_settled) and not unknowns:
             raise InvestigationReportError(f"claim {self.claim_id} requires at least one explicit unknown item")
 
@@ -1175,17 +1160,17 @@ class InvestigationReportDocument:
         snap_ids = [t.snapshot_id for t in timeline]
         if len(set(snap_ids)) != len(snap_ids):
             raise InvestigationReportError("duplicate snapshot_id in timeline")
-        if [t.sort_key for t in timeline] != sorted(t.sort_key for t in timeline):
-            raise InvestigationReportError("timeline must be sorted by (captured_at, archived_at, retrieved_at, snapshot_id)")
-        if [g.group_id for g in groups] != sorted(g.group_id for g in groups) or len({g.group_id for g in groups}) != len(groups):
-            raise InvestigationReportError("groups must have unique group_ids sorted by group_id")
-        for rels in (explicit, effective):
-            if [r.relation_id for r in rels] != sorted(r.relation_id for r in rels) or len({r.relation_id for r in rels}) != len(rels):
-                raise InvestigationReportError("relations must have unique relation_ids sorted by relation_id")
-        if [ (c.from_snapshot, c.to_snapshot) for c in self.classifications ] != sorted(
-            (c.from_snapshot, c.to_snapshot) for c in self.classifications
+        for label, keys in (
+            ("timeline must be sorted by (captured_at, archived_at, retrieved_at, snapshot_id)", [t.sort_key for t in timeline]),
+            ("groups must have unique group_ids sorted by group_id", [g.group_id for g in groups]),
+            ("classifications must be sorted by (from_snapshot, to_snapshot)", [(c.from_snapshot, c.to_snapshot) for c in self.classifications]),
         ):
-            raise InvestigationReportError("classifications must be sorted by (from_snapshot, to_snapshot)")
+            if keys != sorted(keys) or (label.startswith("groups") and len(set(keys)) != len(keys)):
+                raise InvestigationReportError(label)
+        for rels in (explicit, effective):
+            rids = [r.relation_id for r in rels]
+            if rids != sorted(rids) or len(set(rids)) != len(rids):
+                raise InvestigationReportError("relations must have unique relation_ids sorted by relation_id")
         if list(self.unknowns) != sorted(self.unknowns, key=lambda u: (u.claim_id, UNKNOWN_REASONS.index(u.reason), u.detail)):
             raise InvestigationReportError("unknowns must be sorted by (claim_id, reason, detail)")
         if any(u.claim_id not in set(claim_ids) for u in self.unknowns):
