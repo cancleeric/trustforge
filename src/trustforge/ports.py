@@ -20,7 +20,7 @@ import math
 import os
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from agent_platform_kit.ports import (
     AgentRuntime,
@@ -40,8 +40,19 @@ from agent_platform_kit.ports import (
     RuntimeSession,
     RuntimeToolCall,
     RuntimeTraceEvent,
+    SourceConnector,
+    SourceRequest,
+    SourceResult,
     TraceLevel,
     parse_json_text,
+)
+from agent_platform_kit.security import (
+    DecisionAction,
+    PolicyDecision,
+    PolicyRequest,
+    SecurityDecisionProvider,
+    evaluate_security_decision,
+    redact_policy_context,
 )
 
 # Backward-compatible alias: the generic runtime contract lives in agent_platform_kit.
@@ -75,6 +86,19 @@ class LLMProvider(Protocol):
 
         Returns one of: 'entailment', 'contradiction', 'neutral'.
         """
+        ...
+
+
+@runtime_checkable
+class StanceClassifier(Protocol):
+    """Application-owned semantic stance port (#1447).
+
+    Stance vocabulary ('entailment' | 'contradiction' | 'neutral') is a
+    TrustForge domain concern and intentionally stays out of ``agent_platform_kit``.
+    """
+
+    def classify_stance(self, claim_a: str, claim_b: str) -> str:
+        """Classify the semantic relationship between two claims."""
         ...
 
 
@@ -116,6 +140,29 @@ class SourceProvider(Protocol):
         ...
 
 
+class SourceProviderConnectorAdapter:
+    """Adapt the app's coin/Document ``SourceProvider`` to kit ``SourceConnector``.
+
+    The product selector travels in ``SourceRequest.parameters['coin']`` and the
+    raw Document dicts are wrapped in ``SourceResult.records`` (#1447).
+    """
+
+    def __init__(self, provider: SourceProvider) -> None:
+        self._provider = provider
+
+    def fetch(self, request: SourceRequest) -> SourceResult:
+        coin = str(request.parameters.get("coin", ""))
+        documents = self._provider.fetch(request.query, coin)
+        if request.limit is not None:
+            documents = documents[: max(0, request.limit)]
+        return SourceResult(records=documents, metadata={"coin": coin})
+
+
+def as_source_connector(provider: SourceProvider) -> SourceConnector:
+    """Expose an application ``SourceProvider`` through the generic kit envelope."""
+    return SourceProviderConnectorAdapter(provider)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Port: Observability Provider
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -151,107 +198,11 @@ class BudgetProvider(Protocol):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Port: Security Decision Provider
+# Port: Security Decision Provider (re-exported from agent_platform_kit.security)
 # ═══════════════════════════════════════════════════════════════════════════════
-
-DecisionAction = Literal["allow", "deny"]
-
-
-@dataclass(frozen=True)
-class PolicyRequest:
-    """Provider-neutral authorization request.
-
-    This port carries only generic subject/action/resource/context facts. Web,
-    API, role, route, and header rules belong in application adapters.
-    """
-
-    subject: str
-    action: str
-    resource: str
-    context: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class PolicyDecision:
-    """Provider-neutral authorization decision."""
-
-    action: DecisionAction
-    reason: str
-    evidence: dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def allowed(self) -> bool:
-        """True when the decision explicitly allows the request."""
-        return self.action == "allow"
-
-
-@runtime_checkable
-class SecurityDecisionProvider(Protocol):
-    """Minimal provider-neutral authorization/security decision contract."""
-
-    provider_id: str
-
-    def evaluate(self, request: PolicyRequest) -> PolicyDecision:
-        """Evaluate one authorization request."""
-        ...
-
-
-_SENSITIVE_POLICY_KEYS = frozenset({
-    "api_key",
-    "authorization",
-    "cookie",
-    "credential",
-    "credentials",
-    "password",
-    "secret",
-    "session",
-    "token",
-})
-
-
-def _redact_policy_value(value: Any) -> Any:
-    if isinstance(value, dict):
-        return redact_policy_context(value)
-    if isinstance(value, list):
-        return [_redact_policy_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_policy_value(item) for item in value)
-    return value
-
-
-def redact_policy_context(context: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy safe for security-decision logs."""
-    redacted: dict[str, Any] = {}
-    for key, value in context.items():
-        if key.lower() in _SENSITIVE_POLICY_KEYS:
-            redacted[key] = "<redacted>"
-        else:
-            redacted[key] = _redact_policy_value(value)
-    return redacted
-
-
-def evaluate_security_decision(
-    provider: SecurityDecisionProvider,
-    request: PolicyRequest,
-) -> PolicyDecision:
-    """Evaluate a policy adapter with fail-closed error handling."""
-    try:
-        decision = provider.evaluate(request)
-    except Exception as exc:
-        return PolicyDecision(
-            action="deny",
-            reason=f"policy evaluation failed: {type(exc).__name__}",
-            evidence={
-                "provider": provider.provider_id,
-                "context": redact_policy_context(request.context),
-            },
-        )
-
-    return PolicyDecision(
-        action=decision.action,
-        reason=decision.reason,
-        evidence=redact_policy_context(decision.evidence),
-    )
+# DecisionAction / PolicyRequest / PolicyDecision / SecurityDecisionProvider /
+# evaluate_security_decision / redact_policy_context live in the kit (#1447);
+# product-specific Web/API/role rules remain in trustforge adapters.
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

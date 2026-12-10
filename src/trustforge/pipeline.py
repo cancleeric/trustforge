@@ -74,7 +74,7 @@ class _ProviderClient:
             model_id=getattr(self._provider, "last_model", None),
         )
 
-    def extract_claims_with_llm(self, docs, log=None):
+    def extract_claims_with_llm(self, docs, log=None, *, mode=None, question=None):
         from .trust.scoring import extract_claims
 
         self.last_claim_extraction_model_invoked = False

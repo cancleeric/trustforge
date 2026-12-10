@@ -481,9 +481,9 @@ OrchestratorClient: TypeAlias = OrchestratorClientLike | ModelProvider | LLMProv
 class _ModelProviderClientBridge(OrchestratorClientLike):
     """Expose a ``ModelProvider`` through the legacy orchestrator client surface.
 
-    Claim extraction and stance classification remain on the legacy bridge until
-    Phase 3 (#1447) decouples their domain contracts; narrative/review/direction
-    completions go directly through ``ModelProvider``.
+    Claim extraction and stance classification intentionally stay on the
+    application-owned bridge (#1447); narrative/review/direction completions go
+    directly through the generic ``ModelProvider``.
     """
 
     def __init__(self, model_provider: ModelProvider) -> None:

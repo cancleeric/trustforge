@@ -1,6 +1,6 @@
 """agent-platform-kit 通用 ports（runtime-checkable Protocols）。
 
-全部為**無 domain type** 的通用介面，消費者（trustforge-app 等 composition root）
+全部為**無 domain type** 的通用介面，消費者（app composition root）
 注入具體實作。
 
 Phase 2（#1446）將模型呼叫與 agent 執行環境拆成兩個獨立邊界：
@@ -9,6 +9,9 @@ Phase 2（#1446）將模型呼叫與 agent 執行環境拆成兩個獨立邊界�
 - `AgentRuntime`：agent 執行環境（`start_session` / `start_run`（含 tool calls）/
   `cancel_run` / `trace`，另提供 `open_session` / `run` / `invoke_tool` / `emit_trace`
   便利方法）。
+
+Phase 3（#1447）：`SourceConnector` 改用通用 `SourceRequest` / `SourceResult`
+envelope；產品專屬查詢參數與文件 schema 由 app 層 adapter 轉譯。
 """
 from __future__ import annotations
 
@@ -370,11 +373,33 @@ class CacheStore(Protocol):
     def set(self, key: str, value: bytes, *, ttl_seconds: float | None = None) -> None: ...
 
 
+@dataclass(frozen=True)
+class SourceRequest:
+    """Generic source fetch request envelope.
+
+    Product-specific selectors (e.g. asset/topic/tenant identifiers) travel in
+    ``parameters`` as opaque values owned by the consuming application.
+    """
+
+    query: str
+    parameters: Mapping[str, Any] = field(default_factory=dict)
+    limit: int | None = None
+
+
+@dataclass(frozen=True)
+class SourceResult:
+    """Generic source fetch result envelope with opaque raw records."""
+
+    records: list[Mapping[str, Any]] = field(default_factory=list)
+    source_id: str = ""
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
 @runtime_checkable
 class SourceConnector(Protocol):
-    """Generic data-source connector returning raw records interpreted by the consumer."""
+    """Generic data-source connector using a request/result envelope."""
 
-    def fetch(self, query: str) -> list[Mapping[str, Any]]: ...
+    def fetch(self, request: SourceRequest) -> SourceResult: ...
 
 
 @runtime_checkable

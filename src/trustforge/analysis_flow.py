@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import fcntl
 import hashlib
+import inspect
 import itertools
 import json
 import logging
@@ -57,6 +58,7 @@ from .formal_run_idempotency import (
 from .ingestion.base import collect
 from .ingestion.cache import doc_from_dict, doc_to_dict
 from .ledger import append_run
+from .ports import resolve_providers
 from .report_lineage import attach_report_lineage, extract_evidence_ids
 from .schema import COIN_POOL, QuestionType, iso_utc
 from .trust.scoring import build_stance_fn
@@ -289,6 +291,46 @@ def _db_path(path: str | Path | None = None) -> Path:
             raise ValueError("TRUSTFORGE_SHARED_ANALYSIS_DB_PATH must be absolute")
         return candidate
     return Path(__file__).resolve().parents[2] / "out" / "trustforge.sqlite3"
+
+
+def _bedrock_client_factory(*, offline: bool, stance_offline: bool | None = None):
+    """Compatibility seam honoring ``analysis_flow.BedrockClient`` test patches."""
+    target = BedrockClient
+    try:
+        params = inspect.signature(target).parameters.values()
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        names = {p.name for p in params}
+    except (TypeError, ValueError):
+        accepts_kwargs, names = True, set()
+    kwargs: dict[str, Any] = {}
+    if accepts_kwargs or "offline" in names:
+        kwargs["offline"] = offline
+    if stance_offline is not None and (accepts_kwargs or "stance_offline" in names):
+        kwargs["stance_offline"] = stance_offline
+    return target(**kwargs)
+
+
+def _resolve_analysis_client(*, offline: bool):
+    """Resolve the stage client via ``resolve_providers()`` (#1447).
+
+    Preserves the exact Bedrock/offline/AgentCore client surface previously
+    constructed inline, without hard-constructing ``BedrockClient`` here.
+    """
+    from .pipeline import _ProviderClient
+    from .ports import BedrockLLMAdapter
+
+    providers = resolve_providers(
+        offline=offline,
+        default_llm="bedrock",
+        bedrock_client_factory=_bedrock_client_factory,
+    )
+    llm = providers.llm
+    if isinstance(llm, BedrockLLMAdapter):
+        client = llm.client
+        client.offline = offline
+        client.stance_offline = offline
+        return client
+    return _ProviderClient(llm, offline=offline, stance_offline=offline)
 
 
 @contextmanager
@@ -2245,7 +2287,7 @@ class AnalysisFlow:
             try:
                 narration_log = ExecutionLog(run_id=f"ma-{snapshot_id}")
                 with _bedrock_live_attempt(narration_log) as live:
-                    client = BedrockClient(offline=not live)
+                    client = _resolve_analysis_client(offline=not live)
                     narration = narrate_synthesis(report, client, narration_log)
             except Exception:
                 narration = narration_fallback(report)
@@ -3324,7 +3366,7 @@ class AnalysisFlow:
                 params={"tool_id": "bedrock-claim-extraction"},
                 summary="Bedrock blocked by Agent OS tool gate; forcing offline",
             )
-            client = BedrockClient(offline=True)
+            client = _resolve_analysis_client(offline=True)
             package["client"] = client
             package["claims"] = client.extract_claims_with_llm(
                 package["docs"], log=log, mode=job["mode"], question=job["question"]
@@ -3416,7 +3458,7 @@ class AnalysisFlow:
                 ) is not None,
                 on_accounted=self._formal_accounting_callback(job),
             ) as live:
-                client = BedrockClient(offline=not live)
+                client = _resolve_analysis_client(offline=not live)
                 package["client"] = client
                 if live:
                     invocation_id = self._agos_begin_tool(

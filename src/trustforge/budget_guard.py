@@ -34,9 +34,36 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from agent_platform_kit.budget import PricingAdapter, PricingQuote, PricingRequest, ProviderPricing
+
 from . import admin_config
 from .budget_counter import BudgetBackendError, DynamoDBBudgetCounter
-from .ledger import PRICING, Ledger, get_ledger
+from .ledger import PRICING, Ledger, estimate_cost, get_ledger
+
+
+class BedrockPricingAdapter:
+    """Application-owned pricing adapter backed by TrustForge's Bedrock ledger."""
+
+    provider_id = "bedrock"
+
+    def estimate_cost_usd(
+        self, model_id: str | None, input_tokens: int, output_tokens: int
+    ) -> float:
+        return estimate_cost(model_id, input_tokens, output_tokens)
+
+    def quote(self, request: PricingRequest) -> PricingQuote:
+        return PricingQuote(
+            provider_id=self.provider_id,
+            sku=request.sku,
+            cost_usd=self.estimate_cost_usd(
+                request.sku, int(request.input_units), int(request.output_units)
+            ),
+        )
+
+
+def default_pricing_adapter() -> PricingAdapter | ProviderPricing:
+    """Return the Bedrock pricing adapter kept in the app layer (#1447)."""
+    return BedrockPricingAdapter()
 
 
 class _UnifiedBudgetLease(float):
