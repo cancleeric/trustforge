@@ -388,12 +388,12 @@ _COMPARISON_NEGATIONS = (
     "do not compare", "don't compare", "dont compare", "no need to compare", "never",
 )
 _COMPARISON_ADVERB_RE = re.compile(r"比[較较](?:看好|偏好|適合|适合|喜歡|喜欢|傾向|倾向|像|接近)")
-_EXPLICIT_COMPARE_REQUEST_RE = re.compile(r"(?:請|请|幫我|帮我|請問|请问|please)\s*(?:對|对)?\s*比")
+_EXPLICIT_COMPARE_REQUEST_RE = re.compile(r"(?:請|请|幫我|帮我|請問|请问|please)\s*(?:對|对)?\s*(?:比|對照|对照)")
 _COMPARISON_META_RE = re.compile(
-    r"(?:為什麼|为什么|為何|为何)[^。？?，,；;：:]*比|(?:這句話|这句话|是什麼意思|是什么意思)"
-    r"|what does .*\bmean\b|why .*\bcompare\b"
+    r"(?:為什麼|为什么|為何|为何)[^。？?，,；;：:]*(?:比|對照|对照|對比|对比|差異|差异|背離|背离)"
+    r"|(?:這句話|这句话|是什麼意思|是什么意思)|what does .*\bmean\b|why .*\bcompare\b"
 )
-_NEWS_TOKENS = ("新聞", "新闻", "news")
+_NEWS_TOKENS = ("新聞", "新闻", "消息", "news")
 _SOCIAL_TOKENS = ("社群", "社交", "社区", "social", "sentiment", "情緒", "情绪", "輿情", "舆情")
 _MARKET_TARGET_TOKENS: dict[str, tuple[str, ...]] = {
     "price": (
@@ -405,7 +405,7 @@ _MARKET_TARGET_TOKENS: dict[str, tuple[str, ...]] = {
     "onchain": ("鏈上", "链上", "on-chain", "on chain", "onchain"),
     "news": (*_NEWS_TOKENS, "資訊", "资讯"),
     "social": (*_SOCIAL_TOKENS, "討論熱度", "讨论热度", "輿論", "舆论"),
-    "regulatory": ("監管", "监管", "regulatory", "合規", "合规", "compliance"),
+    "regulatory": ("監管", "监管", "regulatory", "合規", "合规", "compliance", "法規", "法规"),
 }
 # Non-market-target modifiers that still disqualify the formal dual-asset plan.
 _DUAL_ASSET_EXCLUSION_TOKENS = (
@@ -413,13 +413,13 @@ _DUAL_ASSET_EXCLUSION_TOKENS = (
     "時效", "时效", "新鮮", "新鲜", "資料年齡", "资料年龄", "freshness", "recency",
     "風險", "风险", "risk",
 )
-_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 _UNICODE_PUNCT_TABLE = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2013": "-", "\u2014": "-", "’": "'", "‘": "'"})
 
 
 def _normalize_question(question: str) -> str:
-    normalized = _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", question)).translate(_UNICODE_PUNCT_TABLE)
-    normalized = re.sub(r"\s+", " ", normalized)
+    stripped = "".join(ch for ch in unicodedata.normalize("NFKC", question) if unicodedata.category(ch) != "Cf")
+    normalized = _CJK_SPACE_RE.sub("", re.sub(r"\s+", " ", stripped.translate(_UNICODE_PUNCT_TABLE)))
     for pattern, replacement in (
         (r"比\s*較", "比較"), (r"比\s*较", "比较"),
         (r"對\s*比", "對比"), (r"对\s*比", "对比"),

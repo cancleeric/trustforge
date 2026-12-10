@@ -102,7 +102,9 @@ class _ProviderClient:
             return "neutral"
         try:
             result = self._provider.classify_stance(claim_a, claim_b)
-            self.last_stance_failed = bool(getattr(self._provider, "last_stance_failed", False))
+            self.last_stance_failed = self.last_stance_failed or bool(
+                getattr(self._provider, "last_stance_failed", False)
+            )
             return result
         except Exception:
             self.last_stance_failed = True
@@ -398,6 +400,8 @@ def run(coin: str, query: str, qtype: QuestionType,
             "pipeline.budget.pre_reserved",
             params={
                 "online_admitted": _online_admitted,
+                "narrative_online": not llm_offline,
+                "stance_online": not stance_offline,
                 "accounting_authority": accounting_authority or "formal",
             },
             summary="Parent orchestrator owns budget reservation for this run",

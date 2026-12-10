@@ -463,7 +463,8 @@ class BedrockClient:
         預算配額硬化：兩者預設相同（見 `__init__`），只有 `pipeline.run()`
         在「敘事離線但 online-stance 開關生效」時才會讓兩者不同值。
         """
-        self.last_stance_failed = False
+        # Sticky within the current harvest window: once any online stance call
+        # fails without usage, keep the flag set until orchestrator harvest clears it.
         if self.stance_offline or not self.config.stance_model_id:
             return "neutral"
         try:

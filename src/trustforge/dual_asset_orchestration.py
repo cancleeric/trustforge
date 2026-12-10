@@ -34,10 +34,10 @@ from .dual_asset_budget import (
     BudgetGuardDualAdmission, ChildBudgetLease, DualAssetAdmissionPort, DualBudgetAdmission,
 )
 from .dual_asset_idempotency import (
-    DualAssetIdempotencyConflict, DualAssetIdempotencyError, DualAssetIdempotencyStore,
-    DualAssetIdempotencyUnavailable, DualAssetIdentity, DualAssetInProgressError,
-    DualAssetStaleFencingError, IdempotencyDecision, InMemoryDualAssetIdempotencyStore,
-    JsonDualAssetIdempotencyStore,
+    MIN_LEASE_SECONDS, DualAssetIdempotencyConflict, DualAssetIdempotencyError,
+    DualAssetIdempotencyStore, DualAssetIdempotencyUnavailable, DualAssetIdentity,
+    DualAssetInProgressError, DualAssetStaleFencingError, IdempotencyDecision,
+    InMemoryDualAssetIdempotencyStore, JsonDualAssetIdempotencyStore,
 )
 from .execlog import ExecutionLog
 from .formal_run_idempotency import normalize_locale
@@ -187,13 +187,9 @@ class ChildRunnerPort(Protocol):
 class PipelineChildRunner:
     """Default DB-free child runner invoking ``pipeline.run`` with parent-held budget.
 
-    - Passes ``pre_reserved=True`` (no double reservation/self-squeeze) and
-      ``accounting_authority="formal"`` (single accounting authority).
-    - Uses a single-asset query and a unique per-attempt ``run_scope_id`` so
-      ``claim_id`` values are never reused across runs.
-    - Rejects unsupported ``time_window`` fail-closed; threads ``locale``.
-    - Reports ``actual_cost_usd=None`` whenever an online call lacks a verifiable
-      usage receipt or durable ledger commit.
+    Uses ``pre_reserved=True`` and ``accounting_authority="formal"`` (no double
+    reservation/billing), a single-asset query, per-attempt ``run_scope_id``,
+    fail-closed ``time_window`` rejection, and ``actual_cost_usd=None`` on uncertain spend.
     """
 
     def __init__(
@@ -208,7 +204,11 @@ class PipelineChildRunner:
         self._data_dir = data_dir
         self._data_mode = data_mode
         self._llm_mode = llm_mode
-        self._wants_online = (not offline and data_mode != "sample") and llm_mode in (None, "bedrock")
+        resolved_llm = llm_mode if llm_mode is not None else ("off" if offline else "bedrock")
+        resolved_data = data_mode if data_mode is not None else ("sample" if offline else "live")
+        self._wants_online = resolved_llm == "bedrock" or (
+            resolved_data == "live" and resolved_llm == "off" and budget_guard.online_stance_requested()
+        )
 
     def run_child(self, request: ChildAnalysisRequest) -> ChildAnalysisResult:
         from .pipeline import run
@@ -271,7 +271,9 @@ class PipelineChildRunner:
         pre_reserved_events = [
             event["params"] for event in log.events if event.get("tool") == "pipeline.budget.pre_reserved"
         ]
-        online_admitted = bool(pre_reserved_events and pre_reserved_events[-1].get("online_admitted"))
+        pre = pre_reserved_events[-1] if pre_reserved_events else {}
+        online_admitted = bool(pre.get("online_admitted"))
+        narrative_online = bool(pre.get("narrative_online", online_admitted))
         degraded_reason = ""
         if self._wants_online and not online_admitted:
             # Admitted online but cap/kill-switch forced pure offline: honest partial.
@@ -286,6 +288,7 @@ class PipelineChildRunner:
             )
 
         llm_cost_events = [e for e in log.events if e.get("tool") == "llm.cost"]
+        metered_calls = [e for e in llm_cost_events if e.get("params", {}).get("model") not in (None, "offline")]
         cost = round(sum(float(e.get("params", {}).get("cost_usd", 0.0) or 0.0) for e in llm_cost_events), 6)
         limits = list(getattr(report, "limits", ()) or ())
         bedrock_events = [e.get("params", {}) for e in log.events if e.get("tool") == "bedrock.complete"]
@@ -301,14 +304,18 @@ class PipelineChildRunner:
         step4_index = next((i for i, e in enumerate(log.events) if e.get("tool") == "pipeline.step4.start"), None)
         step4_costed = step4_index is None or any(e.get("tool") == "llm.cost" for e in log.events[step4_index + 1 :])
         residual_uncertain = step1_failed or stance_failed or step4_failed or not step4_costed
-        no_verifiable_spend = (
-            not online_admitted or cost <= 0 or narrative_failed or ledger_state["persisted"] is False
+        # Legitimate $0: online-stance-only admission with zero real online calls and
+        # no failure flags is deterministic zero spend, not missing usage.
+        stance_only_zero = online_admitted and not narrative_online and not metered_calls and not residual_uncertain and ledger_state["persisted"] is not False
+        no_verifiable_spend = ledger_state["persisted"] is False or (
+            online_admitted and not stance_only_zero
+            and ((narrative_online and (cost <= 0 or not metered_calls or narrative_failed)) or (bool(metered_calls) and cost <= 0))
         )
         if online_admitted and no_verifiable_spend:
             status, actual_cost, usage_uncertain, reason = "failed", None, True, "live_usage_uncertain"
         else:
             actual_cost = cost if online_admitted else 0.0
-            usage_uncertain = bool(online_admitted and residual_uncertain)
+            usage_uncertain = bool(online_admitted and not stance_only_zero and residual_uncertain)
             reason = (
                 "partial_stage_usage_uncertain" if usage_uncertain
                 else ("insufficient_evidence" if status != "answered" else "")
@@ -433,16 +440,10 @@ class LLMSynthesisAdapter:
     """
 
     def __init__(
-        self,
-        complete: Callable[[str, str], Any],
-        *,
-        max_claims_per_side: int = 12,
-        max_prompt_chars: int = 12_000,
-        cap_exceeded: Callable[[], bool] | None = None,
-        reserve_budget: Callable[[], Any] | None = None,
-        release_budget: Callable[[Any], None] | None = None,
-        settle_budget: Callable[[Any, float], bool] | None = None,
-        priced_check: Callable[[], bool] | None = None,
+        self, complete: Callable[[str, str], Any], *, max_claims_per_side: int = 12,
+        max_prompt_chars: int = 12_000, cap_exceeded: Callable[[], bool] | None = None,
+        reserve_budget: Callable[[], Any] | None = None, release_budget: Callable[[Any], None] | None = None,
+        settle_budget: Callable[[Any, float], bool] | None = None, priced_check: Callable[[], bool] | None = None,
     ) -> None:
         if max_claims_per_side < 1 or max_prompt_chars < 512:
             raise ValueError("LLM synthesis bounds are too small")
@@ -507,12 +508,7 @@ class LLMSynthesisAdapter:
             authoritative = getattr(raw, "cost_usd", None)
             if authoritative is None:
                 authoritative = getattr(self._complete, "last_cost_usd", None)
-            if isinstance(raw, str):
-                text = raw
-            elif isinstance(raw, Mapping):
-                text = json.dumps(raw, ensure_ascii=False)
-            else:
-                text = str(getattr(raw, "text", ""))
+            text = raw if isinstance(raw, str) else (json.dumps(raw, ensure_ascii=False) if isinstance(raw, Mapping) else str(getattr(raw, "text", "")))
             estimated = estimate_cost(model_id, input_tokens, output_tokens) if budget_guard.model_is_priced(model_id) else 0.0
             auth_cost = float(authoritative) if authoritative is not None else 0.0
             if not math.isfinite(auth_cost) or auth_cost < 0:
@@ -524,34 +520,37 @@ class LLMSynthesisAdapter:
                 raise SynthesisBudgetUnavailable("synthesis_usage_uncertain")
             if context.log is not None:
                 context.log.record_llm_cost(model_id, input_tokens, output_tokens, cost)
-            persisted = append_run(
-                {
-                    "ts": iso_utc(time.time()),
-                    "question_type": "comparison_synthesis",
-                    "coin": f"{context.asset_a}-{context.asset_b}",
-                    "offline": False,
-                    "calls": [
-                        {
-                            "model": model_id,
-                            "tokens_in": input_tokens,
-                            "tokens_out": output_tokens,
-                            "cost_usd": cost,
-                        }
-                    ],
-                    "total_cost_usd": cost,
-                    "accounting_authority": "formal",
-                }
-            )
+            persisted = append_run({
+                "ts": iso_utc(time.time()), "question_type": "comparison_synthesis",
+                "coin": f"{context.asset_a}-{context.asset_b}", "offline": False,
+                "calls": [{"model": model_id, "tokens_in": input_tokens, "tokens_out": output_tokens, "cost_usd": cost}],
+                "total_cost_usd": cost, "accounting_authority": "formal",
+            })
+            if cost > conservative_cost:
+                # Overrun: keep the durable formal ledger receipt for actual cost, hold the
+                # full reservation uncertain, and record the excess against the daily cap.
+                budget_guard.record_unledgered_spend(round(cost - conservative_cost, 6))
+                budget_guard.mark_reservation_accounting_uncertain(reservation)
+                if context.log is not None:
+                    context.log.record(
+                        "llm.accounting_uncertain",
+                        params={"outcome": "failed", "reason": "synthesis_cost_overrun", "cost_usd": cost, "reserved_cost_usd": conservative_cost},
+                        summary="Synthesis cost exceeded reservation; retained capacity for reconciliation",
+                    )
+                raise SynthesisBudgetUnavailable("synthesis_cost_overrun")
             if not persisted and cost > 0:
                 budget_guard.record_unledgered_spend(cost)
             if not self._settle(reservation, cost):
-                if budget_guard.reservation_is_durable_shared(reservation):
+                if budget_guard.reservation_is_durable_shared(reservation) or budget_guard.budget_reservation_backend() == "dynamodb":
+                    budget_guard.record_unledgered_spend(conservative_cost)
                     budget_guard.mark_reservation_accounting_uncertain(reservation)
                 else:
                     self._release(reservation)
             if not persisted and cost > 0:
                 raise SynthesisBudgetUnavailable("synthesis_ledger_persistence_failed")
         except Exception as exc:
+            if str(exc) == "synthesis_cost_overrun":
+                raise
             if not isinstance(exc, SynthesisBudgetUnavailable) or str(exc) != "synthesis_ledger_persistence_failed":
                 budget_guard.record_unledgered_spend(conservative_cost)
                 budget_guard.mark_reservation_accounting_uncertain(reservation)
@@ -836,25 +835,17 @@ class DualAssetComparisonResult:
                 if len(json.dumps(item, ensure_ascii=False)) > 4 * 1024 * 1024:
                     raise ValueError("stored child result exceeds embedded size limit")
                 cost = item.get("actual_cost_usd")
-                children.append(
-                    ChildAnalysisResult(
-                        child_job_id=item["child_job_id"],
-                        side=item["side"],
-                        asset=item["asset"],
-                        status=item["status"],
-                        run_id=item.get("run_id", ""),
-                        execution_log_id=item.get("execution_log_id", ""),
-                        claims=tuple(PublishedClaim(**c) for c in item.get("claims", ())),
-                        conclusion=item.get("conclusion", ""),
-                        reason=item.get("reason", ""),
-                        actual_cost_usd=None if cost is None else float(cost),
-                        confidence=float(item.get("confidence", 0.0)),
-                        report=item.get("report"),
-                        execution_log_events=tuple(item.get("execution_log_events", ())),
-                        usage_uncertain=bool(item.get("usage_uncertain", False)),
-                        degraded_reason=item.get("degraded_reason", ""),
-                    )
-                )
+                children.append(ChildAnalysisResult(
+                    child_job_id=item["child_job_id"], side=item["side"], asset=item["asset"], status=item["status"],
+                    run_id=item.get("run_id", ""), execution_log_id=item.get("execution_log_id", ""),
+                    claims=tuple(PublishedClaim(**c) for c in item.get("claims", ())),
+                    conclusion=item.get("conclusion", ""), reason=item.get("reason", ""),
+                    actual_cost_usd=None if cost is None else float(cost),
+                    confidence=float(item.get("confidence", 0.0)), report=item.get("report"),
+                    execution_log_events=tuple(item.get("execution_log_events", ())),
+                    usage_uncertain=bool(item.get("usage_uncertain", False)),
+                    degraded_reason=item.get("degraded_reason", ""),
+                ))
         child_a, child_b = children
         raw_synthesis = payload.get("synthesis")
         synthesis: BoundSynthesis | None = None
@@ -863,14 +854,8 @@ class DualAssetComparisonResult:
                 raise EvidenceBindingError("stored synthesis requires both child results")
             proposal = {
                 "conclusion": raw_synthesis["conclusion"],
-                "findings": [
-                    {
-                        "statement": f["statement"],
-                        "a_claim_ids": list(f.get("a_claim_ids", ())),
-                        "b_claim_ids": list(f.get("b_claim_ids", ())),
-                    }
-                    for f in raw_synthesis.get("findings", ())
-                ],
+                "findings": [{"statement": f["statement"], "a_claim_ids": list(f.get("a_claim_ids", ())),
+                              "b_claim_ids": list(f.get("b_claim_ids", ()))} for f in raw_synthesis.get("findings", ())],
             }
             synthesis = bind_synthesis_proposal(proposal, child_a=child_a, child_b=child_b)
             if (
@@ -922,27 +907,26 @@ class DualAssetComparisonResult:
             and stored_summary.reason in {"duplicate_cross_side_claim_ids", "synthesis_evidence_binding_failed"}
             else ""
         )
+        incomplete_reason = (
+            stored_summary.reason
+            if synthesis is None and stored_summary is not None and stored_summary.status == "insufficient_data"
+            and stored_summary.reason in {"residual_usage_uncertain", "synthesis_cost_overrun"}
+            else "child_not_answered"
+        )
         recomputed = evaluate_answer_coverage(
             AnalysisIntent(assets=("BTC", "ETH"), operations=(), deliverables=("asset_report_a", "asset_report_b", "comparison_summary")),
-            _coverage_results_map(child_a, child_b, synthesis, summary_failure_reason=summary_failure),
+            _coverage_results_map(child_a, child_b, synthesis, summary_failure_reason=summary_failure, summary_incomplete_reason=incomplete_reason),
         )
         shape = lambda items: [(i.deliverable, i.status, i.evidence_claim_ids) for i in items]
         if recomputed.status != coverage.status or shape(recomputed.items) != shape(coverage.items):
             raise ValueError("stored coverage does not match recomputed child/synthesis coverage")
         return cls(
-            parent_job_id=payload["parent_job_id"],
-            child_job_ids=child_job_ids,
-            run_ids=run_ids,
+            parent_job_id=payload["parent_job_id"], child_job_ids=child_job_ids, run_ids=run_ids,
             execution_log_id=payload["execution_log_id"],
             child_execution_log_ids=dict(payload.get("child_execution_log_ids", {})),
-            status=status,
-            coverage=coverage,
-            children=(child_a, child_b),
-            synthesis=synthesis,
-            limits=tuple(payload.get("limits", ())),
-            parent_log_events=tuple(payload.get("execution_log", ())),
-            replayed=bool(payload.get("replayed", False)),
-            log=None,
+            status=status, coverage=coverage, children=(child_a, child_b), synthesis=synthesis,
+            limits=tuple(payload.get("limits", ())), parent_log_events=tuple(payload.get("execution_log", ())),
+            replayed=bool(payload.get("replayed", False)), log=None,
         )
 
 
@@ -997,23 +981,27 @@ def default_dual_asset_idempotency_path() -> Path:
 @contextmanager
 def _lease_heartbeat(
     store: DualAssetIdempotencyStore, identity: DualAssetIdentity, lease_seconds: float
-) -> Iterator[None]:
-    """Renew the owner lease in the background during slow child/synthesis calls."""
+) -> Iterator[threading.Event]:
+    """Renew the owner lease in the background; retry transient errors, stop on fencing loss."""
     stop = threading.Event()
+    lost_fencing = threading.Event()
     interval = max(0.02, lease_seconds / 3.0)
 
     def _beat() -> None:
         while not stop.wait(interval):
             try:
                 store.renew(identity=identity, lease_seconds=lease_seconds)
-            except Exception:
-                _log.warning("[dual_asset] lease heartbeat stopped (fenced or unavailable)", exc_info=True)
+            except DualAssetStaleFencingError:
+                lost_fencing.set()
+                _log.warning("[dual_asset] lease heartbeat lost fencing; stopped")
                 return
+            except Exception:
+                _log.warning("[dual_asset] transient lease heartbeat error; retrying next tick", exc_info=True)
 
     worker = threading.Thread(target=_beat, name=f"dual-lease-{identity.attempt_id[:8]}", daemon=True)
     worker.start()
     try:
-        yield
+        yield lost_fencing
     finally:
         stop.set()
         worker.join(timeout=max(1.0, interval * 2))
@@ -1073,8 +1061,8 @@ class DualAssetOrchestrator:
         self._synthesizer = synthesizer or DeterministicSynthesisPort()
         self._idempotency = idempotency_store or _default_idempotency_store()
         self._cost_per_child_usd = cost_per_child_usd
-        if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, (int, float)) or not math.isfinite(lease_seconds) or lease_seconds <= 0:
-            raise ValueError("lease_seconds must be a positive finite number")
+        if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, (int, float)) or not math.isfinite(lease_seconds) or lease_seconds < MIN_LEASE_SECONDS:
+            raise ValueError(f"lease_seconds must be a finite number >= {MIN_LEASE_SECONDS}")
         self._lease_seconds = float(lease_seconds)
 
     def _child_cost(self) -> Decimal:
@@ -1235,21 +1223,17 @@ class DualAssetOrchestrator:
             self._idempotency.renew(identity=identity, lease_seconds=self._lease_seconds)
             lease = lease_by_child[child_job_id]
             request = ChildAnalysisRequest(
-                parent_job_id=identity.parent_job_id,
-                child_job_id=child_job_id,
-                operation_id=operation_id,
-                side=side,
-                asset=asset,
-                question=question,
+                parent_job_id=identity.parent_job_id, child_job_id=child_job_id, operation_id=operation_id,
+                side=side, asset=asset, question=question,
                 idempotency_key=f"{idempotency_key}:{identity.attempt_id}:{side}",
-                time_window=intent.time_window,
-                locale=locale,
-                attempt_id=identity.attempt_id,
+                time_window=intent.time_window, locale=locale, attempt_id=identity.attempt_id,
             )
             child: ChildAnalysisResult | None = None
             try:
-                with _lease_heartbeat(self._idempotency, identity, self._lease_seconds):
+                with _lease_heartbeat(self._idempotency, identity, self._lease_seconds) as lost:
                     child = self._child_runner.run_child(request)
+                if lost.is_set():
+                    raise DualAssetStaleFencingError("lease lost during child execution")
                 if (
                     child.child_job_id != child_job_id
                     or child.side != side
@@ -1309,6 +1293,7 @@ class DualAssetOrchestrator:
                 limits.append(child.degraded_reason)
         synthesis: BoundSynthesis | None = None
         summary_failure_reason = ""
+        summary_incomplete_reason = "residual_usage_uncertain" if residual_uncertain else "child_not_answered"
         both_answered = (
             child_a is not None and child_b is not None
             and child_a.status == "answered" and child_b.status == "answered"
@@ -1331,12 +1316,19 @@ class DualAssetOrchestrator:
             )
         elif both_answered:
             self._idempotency.renew(identity=identity, lease_seconds=self._lease_seconds)
+            events_before = len(parent_log.events)
             synthesis = self._run_synthesis(
                 parent_log, identity=identity, question=question,
                 child_a=child_a, child_b=child_b, limits=limits,
             )
             if synthesis is None:
                 summary_failure_reason = "synthesis_evidence_binding_failed"
+            elif any(
+                e.get("tool") == "llm.accounting_uncertain" and e.get("params", {}).get("reason") == "synthesis_cost_overrun"
+                for e in parent_log.events[events_before:]
+            ):
+                summary_incomplete_reason = "synthesis_cost_overrun"
+                synthesis = None
         else:
             parent_log.record(
                 "dual_asset.synthesis.skipped",
@@ -1346,7 +1338,7 @@ class DualAssetOrchestrator:
 
         results_map = _coverage_results_map(
             child_a, child_b, synthesis, summary_failure_reason=summary_failure_reason,
-            summary_incomplete_reason="residual_usage_uncertain" if residual_uncertain and both_answered else "child_not_answered",
+            summary_incomplete_reason=summary_incomplete_reason,
         )
         result = self._build_result(
             intent=intent, identity=identity, parent_log=parent_log,
@@ -1362,8 +1354,10 @@ class DualAssetOrchestrator:
     ) -> BoundSynthesis | None:
         context = _synthesis_context(identity.parent_job_id, question, child_a, child_b, log=parent_log)
         try:
-            with _lease_heartbeat(self._idempotency, identity, self._lease_seconds):
+            with _lease_heartbeat(self._idempotency, identity, self._lease_seconds) as lost:
                 proposal = self._synthesizer.propose_synthesis(context)
+            if lost.is_set():
+                raise DualAssetStaleFencingError("lease lost during synthesis")
             dropped = dropped_authority_fields(proposal)
             if dropped:
                 parent_log.record(
@@ -1378,6 +1372,7 @@ class DualAssetOrchestrator:
                 "daily_cap_exceeded": "本次比較未使用線上模型綜合（今日 Bedrock 預算已達上限），已改用確定性證據綁定綜合。",
                 "budget_unavailable": "本次比較未使用線上模型綜合（今日 Bedrock 預算已達上限），已改用確定性證據綁定綜合。",
                 "unpriced_model": "本次比較未使用線上模型綜合（所設定的線上模型尚未登記計價），已改用確定性證據綁定綜合。",
+                "synthesis_cost_overrun": "本次比較線上模型綜合成本超出預留上限，已保留預算額度待對帳，不宣稱完整比較。",
             }
             note = notes.get(reason, "本次比較線上模型綜合未放行（用量或記帳不確定），已改用確定性證據綁定綜合。")
             if note not in limits:

@@ -127,14 +127,17 @@ def _derive_identity(
     )
 
 
+MIN_LEASE_SECONDS = 0.1
+
+
 def _validate_lease(lease_seconds: float) -> float:
     if (
         isinstance(lease_seconds, bool)
         or not isinstance(lease_seconds, (int, float))
         or not math.isfinite(lease_seconds)
-        or lease_seconds <= 0
+        or lease_seconds < MIN_LEASE_SECONDS
     ):
-        raise ValueError("lease_seconds must be a positive finite number")
+        raise ValueError(f"lease_seconds must be a finite number >= {MIN_LEASE_SECONDS}")
     return float(lease_seconds)
 
 
@@ -274,8 +277,8 @@ class JsonDualAssetIdempotencyStore:
         clock: Callable[[], float] = time.time,
         max_bytes: int = 16 * 1024 * 1024,
     ) -> None:
-        if isinstance(max_bytes, bool) or max_bytes < 1024:
-            raise ValueError("max_bytes must be an integer >= 1024")
+        if type(max_bytes) is not int or max_bytes < 1024:
+            raise ValueError("max_bytes must be an int >= 1024")
         self._max_bytes = max_bytes
         try:
             raw = Path(path)

@@ -237,30 +237,41 @@ class BudgetGuardDualAdmission:
             residual = max(Decimal("0"), lease.reserved_cost - amount) if usage_uncertain else Decimal("0")
             if lease.shared:
                 authority = self._shared_authority()
+                # With an uncertain residual on a durable shared authority, settle at the
+                # conservative upper bound atomically so the residual survives restarts
+                # (rather than relying on process-local _UNLEDGERED_SPEND).
+                settle_amount = lease.reserved_cost if residual > 0 else amount
                 try:
-                    ok = authority.settle(lease.token, amount)
+                    ok = authority.settle(lease.token, settle_amount)
                 except Exception:
                     ok = False
                 if ok is True:
                     if residual > 0:
-                        # Settle verifiable spend in the formal authority while retaining
-                        # the unverifiable tail conservatively via unledgered spend.
-                        budget_guard.record_unledgered_spend(float(residual))
+                        _log.warning(
+                            "[dual_asset] conservatively settled %s at upper bound %s (known=%s, residual=%s)",
+                            lease.reservation_id, settle_amount, amount, residual,
+                        )
                         return "settled_with_residual"
                     return "settled"
                 authority.mark_uncertain(lease.token)
                 return "uncertain"
 
+            is_dynamo = budget_guard.budget_reservation_backend() == "dynamodb"
             if budget_guard.settle_request_budget(lease.token, actual_cost_usd):
                 if residual > 0:
+                    if is_dynamo or budget_guard.reservation_is_durable_shared(lease.token):
+                        budget_guard.mark_reservation_accounting_uncertain(lease.token)
+                        return "uncertain"
                     budget_guard.record_unledgered_spend(float(residual))
                     return "settled_with_residual"
                 return "settled"
+            if is_dynamo:
+                # Never release a shared DynamoDB counter on failed/uncertain settlement.
+                budget_guard.record_unledgered_spend(float(lease.reserved_cost))
+                budget_guard.mark_reservation_accounting_uncertain(lease.token)
+                return "uncertain"
             if residual > 0:
                 budget_guard.record_unledgered_spend(float(lease.reserved_cost))
-                if budget_guard.reservation_is_durable_shared(lease.token):
-                    budget_guard.mark_reservation_accounting_uncertain(lease.token)
-                    return "uncertain"
             budget_guard.release_request_budget(lease.token)
             return "released"
         except Exception:

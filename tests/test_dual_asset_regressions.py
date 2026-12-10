@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 import time
+from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -93,6 +94,14 @@ def _run(orch, key="k1", q="比較 BTC 與 ETH"):
     return orch.compile_and_run(q, ["BTC", "ETH"], idempotency_key=key, caller_scope="reg")
 
 
+def _digest(q="比較 BTC 與 ETH"):
+    import hashlib
+    return hashlib.sha256(json.dumps(
+        {"assets": ["BTC", "ETH"], "question": q, "time_window": None, "locale": "zh-Hant"},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+
+
 # PENDING-1 / PENDING-4: cross-instance fencing, TTL recovery, safe files, replay checks
 def test_json_store_single_owner_fencing_and_ttl_takeover(tmp_path):
     now = [100.0]
@@ -105,14 +114,10 @@ def test_json_store_single_owner_fencing_and_ttl_takeover(tmp_path):
     assert d1.kind == "owner" and d2.kind == "in_progress"
     assert stat.S_IMODE(os.stat(path.with_name("idem.json.lock")).st_mode) == 0o600
     assert stat.S_IMODE(os.stat(path.parent).st_mode) == 0o700
-
     now[0] += 31.0
     d3 = s2.acquire(scope="s", idempotency_key="k", request_digest="d", lease_seconds=30)
-    assert d3.kind == "owner" and d3.identity.fencing_token == 2
-    assert d3.identity.attempt_id != d1.identity.attempt_id
-
-    orch = DualAssetOrchestrator(child_runner=_Runner(), admission=_Admission(), idempotency_store=s1)
-    result = orch.compile_and_run("比較 BTC 與 ETH", ["BTC", "ETH"], idempotency_key="k2", caller_scope="s")
+    assert d3.kind == "owner" and d3.identity.fencing_token == 2 and d3.identity.attempt_id != d1.identity.attempt_id
+    result = _run(DualAssetOrchestrator(child_runner=_Runner(), admission=_Admission(), idempotency_store=s1), key="k2")
     with pytest.raises(DualAssetStaleFencingError):
         s1.complete(identity=d1.identity, result=result)
     s2.complete(identity=d3.identity, result=result)
@@ -156,17 +161,12 @@ def test_takeover_run_scope_produces_fresh_claim_ids(tmp_path):
                 raise asyncio.CancelledError("simulated owner crash after child A")
             return result
 
-    crashing_orch = DualAssetOrchestrator(
-        child_runner=CrashOnB(), admission=_Admission(), idempotency_store=store, lease_seconds=60,
-    )
+    crashing_orch = DualAssetOrchestrator(child_runner=CrashOnB(), admission=_Admission(), idempotency_store=store, lease_seconds=60)
     with pytest.raises(asyncio.CancelledError):
         _run(crashing_orch, key="same-takeover")
     first_claims = set(crashed_children[0].claim_ids)
-
     now[0] += 61.0
-    recovered_orch = DualAssetOrchestrator(
-        child_runner=real, admission=_Admission(), idempotency_store=store, lease_seconds=60,
-    )
+    recovered_orch = DualAssetOrchestrator(child_runner=real, admission=_Admission(), idempotency_store=store, lease_seconds=60)
     second = _run(recovered_orch, key="same-takeover")
     assert second.status == "complete"
     assert crashed_children[0].run_id not in second.run_ids
@@ -468,26 +468,23 @@ def test_lease_b_timeout_marks_b_uncertain_and_releases_a():
 
 
 # PENDING-7: compiler vocabulary, negation/meta, variants, OverflowError, recursive keys
-@pytest.mark.parametrize("q", [
-    "比較 BTC 與 ETH 的情緒", "比較 BTC 與 ETH 舆情", "比較 BTC 與 ETH 社交",
-    "Compare BTC and ETH sentiment", "比較 BTC 與 ETH 走勢", "比較 BTC 與 ETH 币价",
-    "比較 BTC 與 ETH 漲跌", "比較 BTC 與 ETH 市值", "比較 BTC 與 ETH 技術面",
-    "比較 BTC 與 ETH 基本面", "Compare BTC and ETH market cap", "Compare BTC and ETH valuation",
-    "Compare BTC and ETH returns", "比較 BTC 與 ETH on chain", "比較 BTC 與 ETH 链上",
-    "比較 BTC 與 ETH 监管", "比較 BTC 與 ETH 新闻", "比較 BTC 與 ETH 操弄風險", "比較 BTC 與 ETH 時效",
-    "不要比較 BTC 與 ETH", "別比較 BTC 與 ETH", "do not compare BTC and ETH",
-    "為什麼大家喜歡比較 BTC 與 ETH", "比較 BTC 與 ETH 這句話是什麼意思",
-])
-def test_excluded_vertical_negation_and_meta_questions(q):
-    assert compile_analysis_intent(q, ["BTC", "ETH"]).matched_official_template != "dual_asset_comparison"
+def test_excluded_vertical_negation_and_meta_questions():
+    excluded = [
+        "比較 BTC 與 ETH 的情緒", "比較 BTC 與 ETH 舆情", "比較 BTC 與 ETH 社交", "Compare BTC and ETH sentiment",
+        "比較 BTC 與 ETH 走勢", "比較 BTC 與 ETH 币价", "比較 BTC 與 ETH 漲跌", "比較 BTC 與 ETH 市值",
+        "比較 BTC 與 ETH 技術面", "比較 BTC 與 ETH 基本面", "Compare BTC and ETH market cap",
+        "Compare BTC and ETH valuation", "Compare BTC and ETH returns", "比較 BTC 與 ETH on chain",
+        "比較 BTC 與 ETH 链上", "比較 BTC 與 ETH 监管", "比較 BTC 與 ETH 新闻", "比較 BTC 與 ETH 操弄風險",
+        "比較 BTC 與 ETH 時效", "不要比較 BTC 與 ETH", "別比較 BTC 與 ETH", "do not compare BTC and ETH",
+        "為什麼大家喜歡比較 BTC 與 ETH", "比較 BTC 與 ETH 這句話是什麼意思",
+    ]
+    for q in excluded:
+        assert compile_analysis_intent(q, ["BTC", "ETH"]).matched_official_template != "dual_asset_comparison", q
 
 
-@pytest.mark.parametrize("q", [
-    "對比 BTC 與 ETH", "對照 BTC 與 ETH", "BTC vs ETH", "BTC versus ETH",
-    "比较 BTC 与 ETH", "比 較 BTC 與 ETH", "Ｃｏｍｐａｒｅ ＢＴＣ ｖｓ ＥＴＨ",
-])
-def test_comparison_variants_and_nfkc(q):
-    assert compile_analysis_intent(q, ["BTC", "ETH"]).matched_official_template == "dual_asset_comparison"
+def test_comparison_variants_and_nfkc():
+    for q in ("對比 BTC 與 ETH", "對照 BTC 與 ETH", "BTC vs ETH", "BTC versus ETH", "比较 BTC 与 ETH", "比 較 BTC 與 ETH", "Ｃｏｍｐａｒｅ ＢＴＣ ｖｓ ＥＴＨ"):
+        assert compile_analysis_intent(q, ["BTC", "ETH"]).matched_official_template == "dual_asset_comparison", q
 
 
 def test_legacy_pipeline_run_preserves_strict_run_agent_pipeline_signature(monkeypatch):
@@ -535,30 +532,19 @@ def test_real_authority_crash_takeover_uses_fresh_attempt_reservations(tmp_path)
             self.a_result = _child(req)
             return self.a_result
 
-    crashed = CrashB()
-    orch1 = DualAssetOrchestrator(
-        child_runner=crashed, cost_per_child_usd=0.2, lease_seconds=30, idempotency_store=store,
-        admission=BudgetGuardDualAdmission(authority=auth, cap_fn=lambda: 1.0, spent_fn=lambda: 0.0),
-    )
+    admission = lambda: BudgetGuardDualAdmission(authority=auth, cap_fn=lambda: 1.0, spent_fn=lambda: 0.0)
+    orch1 = DualAssetOrchestrator(child_runner=CrashB(), cost_per_child_usd=0.2, lease_seconds=30, idempotency_store=store, admission=admission())
     with pytest.raises(asyncio.CancelledError):
         _run(orch1, key="real-takeover")
     now[0] += 31.0
     runner2 = _Runner()
-    orch2 = DualAssetOrchestrator(
-        child_runner=runner2, cost_per_child_usd=0.2, lease_seconds=30, idempotency_store=store,
-        admission=BudgetGuardDualAdmission(authority=auth, cap_fn=lambda: 1.0, spent_fn=lambda: 0.0),
-    )
+    orch2 = DualAssetOrchestrator(child_runner=runner2, cost_per_child_usd=0.2, lease_seconds=30, idempotency_store=store, admission=admission())
     second = _run(orch2, key="real-takeover")
     assert second.status == "complete" and len(runner2.calls) == 2
     with sqlite3.connect(tmp_path / "b.db") as db:
         states = sorted(r[0] for r in db.execute("SELECT state FROM formal_budget_reservation"))
     assert states == ["reserved_uncertain", "settled", "settled", "settled"]
-    import hashlib
-    digest = hashlib.sha256(json.dumps(
-        {"assets": ["BTC", "ETH"], "question": "比較 BTC 與 ETH", "time_window": None, "locale": "zh-Hant"},
-        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-    ).encode()).hexdigest()
-    stale = store.acquire(scope="reg", idempotency_key="real-takeover", request_digest=digest)
+    stale = store.acquire(scope="reg", idempotency_key="real-takeover", request_digest=_digest())
     assert stale.kind == "replay" and stale.result.run_ids == second.run_ids
 
 
@@ -566,18 +552,12 @@ def test_background_heartbeat_prevents_slow_child_and_synthesis_takeover(tmp_pat
     path = tmp_path / "idem.json"
     auth = SqliteFormalBudgetAuthority(tmp_path / "b.db", environment="test")
 
-    import hashlib
-    digest = hashlib.sha256(json.dumps(
-        {"assets": ["BTC", "ETH"], "question": "比較 BTC 與 ETH", "time_window": None, "locale": "zh-Hant"},
-        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-    ).encode()).hexdigest()
-
     class SlowRunner:
         def run_child(self, req):
             if req.side == "a":
                 time.sleep(0.35)
                 other = JsonDualAssetIdempotencyStore(path)
-                assert other.acquire(scope="reg", idempotency_key="slow", request_digest=digest).kind == "in_progress"
+                assert other.acquire(scope="reg", idempotency_key="slow", request_digest=_digest()).kind == "in_progress"
             return _child(req)
 
     class SlowSynth:
@@ -624,7 +604,13 @@ def test_step4_timeout_keeps_paid_answered_report_and_retains_residual(tmp_path,
     assert result.children[0].usage_uncertain is True
     with sqlite3.connect(tmp_path / "b.db") as db:
         assert db.execute("SELECT count(*) FROM formal_budget_reservation WHERE state='settled'").fetchone()[0] == 2
-    assert budget_guard._UNLEDGERED_SPEND.total() > 0
+        assert float(db.execute("SELECT spent_total FROM formal_budget_day").fetchone()[0]) == pytest.approx(0.04)
+    # Simulate process restart: a fresh authority instance still sees the retained residual.
+    restarted_auth = SqliteFormalBudgetAuthority(tmp_path / "b.db", environment="test")
+    assert restarted_auth.reserve(
+        reservation_id="br_after_restart", spent=Decimal("0"), cost=Decimal("0.97"),
+        cap=Decimal("1.0"), now=datetime.now(timezone.utc),
+    ) is None
 
 
 def test_step1_stance_zero_cost_online_fail_closed_and_bedrock_flags(monkeypatch):
@@ -721,7 +707,7 @@ def test_default_path_replay_shape_claim_bounds_and_run_consistency(tmp_path, mo
 
 
 def test_compiler_unicode_normalization_and_r2_semantic_edges():
-    for ok_q in ("比\u200b較 BTC 與 ETH", "為什麼 BTC 與 ETH 會背離，請比較兩者", "比　較 BTC 與 ETH"):
+    for ok_q in ("比\u200b較 BTC 與 ETH", "為什麼 BTC 與 ETH 會背離，請比較兩者", "比　較 BTC 與 ETH", "比\u2060較\u00ad BTC 與 ETH"):
         assert compile_analysis_intent(ok_q, ["BTC", "ETH"]).matched_official_template == "dual_asset_comparison"
     excluded = [
         "比較 BTC 與 ETH 技術分析", "比較 BTC 與 ETH 合規", "比較 BTC 與 ETH 資訊", "比較 BTC 與 ETH 討論熱度",
@@ -730,6 +716,105 @@ def test_compiler_unicode_normalization_and_r2_semantic_edges():
         "Compare BTC and ETH risk", "請勿比較 BTC 與 ETH", "请勿比较 BTC 与 ETH", "禁止比較 BTC 與 ETH",
         "不可比較 BTC 與 ETH", "不准比較 BTC 與 ETH", "never compare BTC and ETH", "don’t compare BTC and ETH",
         "Compare BTC and ETH on\u2011chain", "我比較看好 BTC 與 ETH", "BTC 比較適合持有嗎", "比較偏好 ETH",
+        "比較 BTC 與 ETH 鏈 上", "比較 BTC 與 ETH 法規", "比較 BTC 與 ETH 消息", "為什麼大家喜歡對照 BTC 與 ETH？",
     ]
     for q in excluded:
         assert compile_analysis_intent(q, ["BTC", "ETH"]).matched_official_template != "dual_asset_comparison", q
+
+
+# R3-PENDING-1: sticky stance failure flag across later successes
+def test_sticky_stance_failure_survives_later_success_and_blocks_complete(tmp_path, monkeypatch):
+    cfg = BedrockConfig(model_id="apac.anthropic.claude-haiku-4-5", stance_model_id="apac.anthropic.claude-haiku-4-5")
+    client = BedrockClient(cfg, offline=False)
+    outcomes = [TimeoutError("pair-1"), "entailment"]
+    def stance_impl(a, b):
+        item = outcomes.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+    monkeypatch.setattr(client, "_classify_stance_impl", stance_impl)
+    assert client.classify_stance("a", "b") == "neutral" and client.last_stance_failed is True
+    assert client.classify_stance("c", "d") == "entailment" and client.last_stance_failed is True
+    from trustforge.pipeline import _ProviderClient
+    bridge = _ProviderClient(client, offline=False, stance_offline=False)
+    outcomes[:] = [TimeoutError("p1"), "entailment"]
+    assert bridge.classify_stance("a", "b") == "neutral" and bridge.last_stance_failed is True
+    assert bridge.classify_stance("c", "d") == "entailment" and bridge.last_stance_failed is True
+    client2 = _online_providers(monkeypatch, lambda s, p: LLMResult(text="敘述", input_tokens=100, output_tokens=50, model_id="apac.anthropic.claude-haiku-4-5"))
+    calls = [0]
+    def flaky_stance(a, b):
+        calls[0] += 1
+        if calls[0] == 1:
+            client2.last_stance_failed = True
+        return "neutral"
+    monkeypatch.setattr(client2, "classify_stance", flaky_stance)
+    real_collect = pipeline.collect
+    monkeypatch.setattr(pipeline, "collect", lambda q, *, coin, offline, data_dir=None, _failed=None: real_collect(q, coin=coin, offline=True, data_dir=data_dir, _failed=_failed))
+    res = _run(DualAssetOrchestrator(child_runner=PipelineChildRunner(offline=False, data_mode="live", llm_mode="bedrock"), admission=_Admission()))
+    assert any(e["tool"] == "llm.usage_uncertain" for c in res.children for e in c.execution_log_events)
+    assert res.status == "partial" and not res.is_complete
+
+
+# R3-PENDING-2: synthesis overrun durable cap accounting & legacy DynamoDB no-release
+def test_synthesis_overrun_and_legacy_dynamo_settle_failure_never_release(monkeypatch):
+    monkeypatch.setattr(budget_guard, "narrative_model_priced", lambda: True)
+    unledgered, uncertain = [], []
+    monkeypatch.setattr(budget_guard, "record_unledgered_spend", lambda amt: unledgered.append(round(amt, 6)))
+    monkeypatch.setattr(budget_guard, "mark_reservation_accounting_uncertain", lambda tok: uncertain.append(tok))
+    def pricey(s, p):
+        pricey.last_cost_usd = 0.20
+        return json.dumps({"conclusion": "c", "findings": [{"statement": "s", "a_claim_ids": ["clm1:a"], "b_claim_ids": ["clm1:b"]}]})
+    pricey.last_cost_usd = None
+    adapter = LLMSynthesisAdapter(pricey, cap_exceeded=lambda: False, reserve_budget=lambda: 0.05, settle_budget=lambda t, c: False)
+    res = _run(DualAssetOrchestrator(child_runner=_Runner(), admission=_Admission(), synthesizer=adapter))
+    assert res.status == "partial" and not res.is_complete
+    assert unledgered == [0.15] and uncertain == [0.05] and any("超出預留上限" in n for n in res.limits)
+
+    released = []
+    monkeypatch.setattr(budget_guard, "budget_reservation_backend", lambda: "dynamodb")
+    monkeypatch.setattr(budget_guard, "settle_request_budget", lambda t, c: False)
+    monkeypatch.setattr(budget_guard, "release_request_budget", lambda t, **kw: released.append(t))
+    out = BudgetGuardDualAdmission(authority=None).settle_child(ChildBudgetLease("br-d", 0.1, False, Decimal("0.1")), actual_cost_usd=0.05, usage_uncertain=True)
+    assert out == "uncertain" and released == []
+
+
+# R3-PENDING-4: sample+Bedrock degrade & legitimate $0 stance-only cache hits
+def test_sample_bedrock_degrade_and_legitimate_stance_only_zero(monkeypatch, tmp_path):
+    monkeypatch.setattr(pipeline, "daily_cap_exceeded", lambda: True)
+    sample_orch = DualAssetOrchestrator(child_runner=PipelineChildRunner(offline=False, data_mode="sample", llm_mode="bedrock"), admission=_Admission())
+    res = _run(sample_orch, key="sample-cap")
+    assert res.status == "partial" and any("降級為離線分析" in n for n in res.limits)
+
+    _online_providers(monkeypatch, lambda s, p: (_ for _ in ()).throw(AssertionError("no paid call expected")))
+    monkeypatch.setattr(pipeline, "online_stance_requested", lambda: True)
+    monkeypatch.setattr(pipeline, "daily_cap_exceeded", lambda: False)
+    real_collect = pipeline.collect
+    monkeypatch.setattr(pipeline, "collect", lambda q, *, coin, offline, data_dir=None, _failed=None: real_collect(q, coin=coin, offline=True, data_dir=data_dir, _failed=_failed))
+    zero_orch = DualAssetOrchestrator(child_runner=PipelineChildRunner(offline=False, data_mode="live", llm_mode="off"), admission=_Admission())
+    zero = _run(zero_orch, key="stance-zero")
+    assert zero.status == "complete" and zero.children[0].actual_cost_usd == 0.0 and zero.children[0].usage_uncertain is False
+
+
+# R3-PENDING-3 + R3-LOW-3: heartbeat transient retry & strict max_bytes type
+def test_heartbeat_retries_transient_renew_error(tmp_path):
+    from trustforge.dual_asset_idempotency import InMemoryDualAssetIdempotencyStore
+    class FlakyRenewStore(InMemoryDualAssetIdempotencyStore):
+        def __init__(self):
+            super().__init__()
+            self.renew_calls = 0
+        def renew(self, *, identity, lease_seconds=300.0, now=None):
+            self.renew_calls += 1
+            if self.renew_calls == 2:  # first background heartbeat tick fails; next tick retries
+                raise RuntimeError("transient renew failure")
+            return super().renew(identity=identity, lease_seconds=lease_seconds, now=now)
+    store = FlakyRenewStore()
+    class SlowRunner:
+        def run_child(self, req):
+            if req.side == "a":
+                time.sleep(0.15)
+            return _child(req)
+    res = _run(DualAssetOrchestrator(child_runner=SlowRunner(), admission=_Admission(), idempotency_store=store, lease_seconds=0.12))
+    assert res.status == "complete" and store.renew_calls >= 2
+    for bad in (1024.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            JsonDualAssetIdempotencyStore(tmp_path / "mb.json", max_bytes=bad)
