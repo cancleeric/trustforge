@@ -71,6 +71,11 @@ class InvestigationReportError(InvestigationContractError):
     """An I5 report input, scope, or derived invariant is invalid."""
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise InvestigationReportError(message)
+
+
 # ---------------------------------------------------------------------------
 # Pure validators and symmetric canonical codec (offline; no clock / IO)
 # ---------------------------------------------------------------------------
@@ -79,76 +84,67 @@ class InvestigationReportError(InvestigationContractError):
 def _check_id(name: str, value: Any, *, allow_empty: bool = False) -> str:
     if allow_empty and value == "":
         return ""
-    if not isinstance(value, str) or not (1 <= len(value) <= 128):
-        raise InvestigationReportError(f"{name} must be a 1-128 char id, got {value!r}")
-    if not (value[0].isascii() and value[0].isalnum()):
-        raise InvestigationReportError(f"{name} must start with an ASCII alphanumeric, got {value!r}")
-    if any(not (ch.isascii() and (ch.isalnum() or ch in "._-")) for ch in value):
-        raise InvestigationReportError(f"{name} contains invalid id characters: {value!r}")
-    return value
+    _require(isinstance(value, str) and 1 <= len(value) <= 128, f"{name} must be a 1-128 char id, got {value!r}")
+    _require(value[0].isascii() and value[0].isalnum(), f"{name} must start with an ASCII alphanumeric, got {value!r}")
+    _require(
+        all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in value),
+        f"{name} contains invalid id characters: {value!r}",
+    )
+    return str(value)
 
 
 def _check_iso(name: str, value: Any, *, allow_empty: bool = False) -> str:
     if allow_empty and value == "":
         return ""
-    if not isinstance(value, str) or len(value) != 20:
-        raise InvestigationReportError(f"{name} must use YYYY-MM-DDTHH:MM:SSZ, got {value!r}")
+    _require(isinstance(value, str) and len(value) == 20, f"{name} must use YYYY-MM-DDTHH:MM:SSZ, got {value!r}")
     digits = value[:4] + value[5:7] + value[8:10] + value[11:13] + value[14:16] + value[17:19]
-    if not (
+    _require(
         digits.isascii() and digits.isdigit() and value[4] == "-" and value[7] == "-"
-        and value[10] == "T" and value[13] == ":" and value[16] == ":" and value[19] == "Z"
-    ):
-        raise InvestigationReportError(f"{name} must use YYYY-MM-DDTHH:MM:SSZ, got {value!r}")
+        and value[10] == "T" and value[13] == ":" and value[16] == ":" and value[19] == "Z",
+        f"{name} must use YYYY-MM-DDTHH:MM:SSZ, got {value!r}",
+    )
     try:
         datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError as exc:
         raise InvestigationReportError(f"{name} must be a valid ISO-8601 UTC string (YYYY-MM-DDTHH:MM:SSZ), got {value!r}") from exc
-    return value
+    return str(value)
 
 
 def _check_text(name: str, value: Any, *, allow_empty: bool = False) -> str:
-    if not isinstance(value, str) or (not allow_empty and not value.strip()):
-        raise InvestigationReportError(f"{name} must be a non-empty string")
+    _require(isinstance(value, str) and (allow_empty or bool(value.strip())), f"{name} must be a non-empty string")
     try:
         encoded = value.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise InvestigationReportError(f"{name} contains unpaired surrogates") from exc
-    if len(encoded) > _MAX_TEXT:
-        raise InvestigationReportError(f"{name} exceeds {_MAX_TEXT} bytes")
-    return value
+    _require(len(encoded) <= _MAX_TEXT, f"{name} exceeds {_MAX_TEXT} bytes")
+    return str(value)
 
 
 def _check_choice(name: str, value: Any, allowed: Iterable[str], *, allow_empty: bool = False) -> str:
     options = tuple(allowed)
     if allow_empty and value == "":
         return ""
-    if not isinstance(value, str) or value not in options:
-        raise InvestigationReportError(f"{name} must be one of {options}, got {value!r}")
-    return value
+    _require(isinstance(value, str) and value in options, f"{name} must be one of {options}, got {value!r}")
+    return str(value)
 
 
 def _check_count(name: str, value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise InvestigationReportError(f"{name} must be a non-negative integer, got {value!r}")
-    return value
+    _require(not isinstance(value, bool) and isinstance(value, int) and value >= 0, f"{name} must be a non-negative integer, got {value!r}")
+    return int(value)
 
 
 def _check_http_status(name: str, value: Any) -> int | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or not (100 <= value <= 599):
-        raise InvestigationReportError(f"{name} must be None or an integer in 100..599")
-    return value
+    _require(not isinstance(value, bool) and isinstance(value, int) and 100 <= value <= 599, f"{name} must be None or an integer in 100..599")
+    return int(value)
 
 
 def _check_sequence(name: str, value: Any, item_type: type) -> tuple[Any, ...]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
-        raise InvestigationReportError(f"{name} must be a sequence of {item_type.__name__}")
-    if len(value) > _MAX_COLLECTION_ITEMS:
-        raise InvestigationReportError(f"{name} exceeds {_MAX_COLLECTION_ITEMS} items")
+    _require(not isinstance(value, (str, bytes)) and isinstance(value, (list, tuple)), f"{name} must be a sequence of {item_type.__name__}")
+    _require(len(value) <= _MAX_COLLECTION_ITEMS, f"{name} exceeds {_MAX_COLLECTION_ITEMS} items")
     for item in value:
-        if not isinstance(item, item_type):
-            raise InvestigationReportError(f"{name} entries must be {item_type.__name__}, got {type(item).__name__}")
+        _require(isinstance(item, item_type), f"{name} entries must be {item_type.__name__}, got {type(item).__name__}")
     return tuple(value)
 
 
@@ -156,8 +152,7 @@ def _canon_seq(name: str, value: Any, check: Callable[[str, Any], Any]) -> tuple
     items = _check_sequence(name, value, str)
     for item in items:
         check(f"{name} entry", item)
-    if len(set(items)) != len(items):
-        raise InvestigationReportError(f"{name} contains duplicates")
+    _require(len(set(items)) == len(items), f"{name} contains duplicates")
     return tuple(sorted(items))
 
 
@@ -166,18 +161,17 @@ def _canon_ids(name: str, value: Any, *, allow_empty: bool = False) -> tuple[str
 
 
 def _strict_fields(cls_name: str, data: Mapping[str, Any], expected: frozenset[str]) -> None:
-    if not isinstance(data, Mapping):
-        raise InvestigationReportError(f"{cls_name} payload must be a JSON object")
+    _require(isinstance(data, Mapping), f"{cls_name} payload must be a JSON object")
     unknown = set(data) - expected
-    if unknown:
-        raise InvestigationReportError(f"{cls_name}: unknown fields {sorted(unknown)}")
+    _require(not unknown, f"{cls_name}: unknown fields {sorted(unknown)}")
 
 
 def _require_object_list(cls_name: str, field_name: str, value: Any) -> list[Mapping[str, Any]]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
-        raise InvestigationReportError(f"{cls_name} field {field_name!r} must be a list of objects")
-    if len(value) > _MAX_COLLECTION_ITEMS or any(not isinstance(item, Mapping) for item in value):
-        raise InvestigationReportError(f"{cls_name} field {field_name!r} must be a list of objects")
+    _require(
+        not isinstance(value, (str, bytes)) and isinstance(value, (list, tuple))
+        and len(value) <= _MAX_COLLECTION_ITEMS and all(isinstance(item, Mapping) for item in value),
+        f"{cls_name} field {field_name!r} must be a list of objects",
+    )
     return list(value)
 
 
@@ -187,8 +181,7 @@ def _parse_list(data: Mapping[str, Any], field_name: str, parser: Callable[[Any]
 
 def _str_seq_field(data: Mapping[str, Any], name: str) -> tuple[str, ...]:
     raw = data.get(name, ())
-    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
-        raise InvestigationReportError(f"{name} must be a list of strings")
+    _require(not isinstance(raw, (str, bytes)) and isinstance(raw, (list, tuple)), f"{name} must be a list of strings")
     return tuple(raw)
 
 
@@ -208,28 +201,22 @@ def _reject_non_finite(value: str) -> Any:
 def _validate_report_json(value: Any, *, seen: set[int], nodes: list[int], depth: int) -> None:
     """I5 canonical budget (500k nodes / depth 24) matching the 4 MiB codec."""
     nodes[0] += 1
-    if nodes[0] > MAX_REPORT_NODES or depth > _MAX_DEPTH:
-        raise InvestigationReportError("report exceeds canonical structural limits")
+    _require(nodes[0] <= MAX_REPORT_NODES and depth <= _MAX_DEPTH, "report exceeds canonical structural limits")
     if isinstance(value, str):
         _check_text("report string", value, allow_empty=True)
     elif isinstance(value, bool) or value is None:
         return
     elif isinstance(value, int):
-        if abs(value) > _MAX_INTEGER:
-            raise InvestigationReportError("report integer exceeds range")
+        _require(abs(value) <= _MAX_INTEGER, "report integer exceeds range")
     elif isinstance(value, float):
-        if not (value == value and abs(value) != float("inf")):
-            raise InvestigationReportError("report number must be finite")
+        _require(value == value and abs(value) != float("inf"), "report number must be finite")
     elif isinstance(value, (Mapping, list, tuple)):
         marker = id(value)
-        if marker in seen:
-            raise InvestigationReportError("report canonical JSON cycle detected")
+        _require(marker not in seen, "report canonical JSON cycle detected")
         seen.add(marker)
-        if len(value) > _MAX_COLLECTION_ITEMS:
-            raise InvestigationReportError("report collection exceeds size limit")
+        _require(len(value) <= _MAX_COLLECTION_ITEMS, "report collection exceeds size limit")
         if isinstance(value, Mapping):
-            if any(not isinstance(k, str) for k in value):
-                raise InvestigationReportError("report object keys must be strings")
+            _require(all(isinstance(k, str) for k in value), "report object keys must be strings")
             for key, item in value.items():
                 _validate_report_json(key, seen=seen, nodes=nodes, depth=depth + 1)
                 _validate_report_json(item, seen=seen, nodes=nodes, depth=depth + 1)
@@ -244,13 +231,10 @@ def _validate_report_json(value: Any, *, seen: set[int], nodes: list[int], depth
 def _encode_canonical(value: Mapping[str, Any]) -> bytes:
     _validate_report_json(value, seen=set(), nodes=[0], depth=0)
     try:
-        encoded = json.dumps(
-            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-        ).encode("utf-8")
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, RecursionError, UnicodeEncodeError) as exc:
         raise InvestigationReportError(f"report canonical encode failed: {exc}") from exc
-    if len(encoded) > MAX_REPORT_PAYLOAD_BYTES:
-        raise InvestigationReportError(f"report exceeds {MAX_REPORT_PAYLOAD_BYTES}-byte canonical limit")
+    _require(len(encoded) <= MAX_REPORT_PAYLOAD_BYTES, f"report exceeds {MAX_REPORT_PAYLOAD_BYTES}-byte canonical limit")
     return encoded
 
 
@@ -364,32 +348,31 @@ class AttemptSummary:
         _check_choice("evidence_level", self.evidence_level, EVIDENCE_LEVELS, allow_empty=True)
         _check_http_status("http_status", self.http_status)
         _check_text("failure_reason", self.failure_reason, allow_empty=True)
-        if not isinstance(self.is_original_source, bool):
-            raise InvestigationReportError("is_original_source must be a bool")
+        _require(isinstance(self.is_original_source, bool), "is_original_source must be a bool")
         _check_text("detail", self.detail, allow_empty=True)
         _check_text("requested_url", self.requested_url, allow_empty=True)
         _check_iso("retrieved_at", self.retrieved_at, allow_empty=True)
         failures = _check_sequence("failures", self.failures, FailureSummary)
         object.__setattr__(self, "failures", failures)
-        if any(f.rung != self.rung for f in failures):
-            raise InvestigationReportError(f"attempt {self.rung} carries failure for another rung")
+        _require(all(f.rung == self.rung for f in failures), f"attempt {self.rung} carries failure for another rung")
 
     @classmethod
     def from_attempt(
         cls, attempt: RecoveryAttempt, fixture: SourceFixture | None = None
     ) -> "AttemptSummary":
         if fixture is not None:
-            if fixture.fixture_id != attempt.fixture_id:
-                raise InvestigationReportError("fixture_id mismatch between attempt and fixture")
-            if fixture.snapshot is None and attempt.snapshot_id:
-                raise InvestigationReportError("unresolved fixture must not enrich a snapshot attempt")
-            if fixture.snapshot is not None and (
-                fixture.snapshot.snapshot_id != attempt.snapshot_id
-                or fixture.category != RUNG_CATEGORIES[attempt.rung]
-            ):
-                raise InvestigationReportError(f"fixture {fixture.fixture_id} snapshot/category disagrees with attempt")
-            if fixture.availability != attempt.availability or fixture.http_status != attempt.http_status:
-                raise InvestigationReportError(f"fixture {fixture.fixture_id} availability/http_status disagrees with attempt")
+            _require(fixture.fixture_id == attempt.fixture_id, "fixture_id mismatch between attempt and fixture")
+            _require(not (fixture.snapshot is None and attempt.snapshot_id), "unresolved fixture must not enrich a snapshot attempt")
+            _require(
+                fixture.snapshot is None or (
+                    fixture.snapshot.snapshot_id == attempt.snapshot_id and fixture.category == RUNG_CATEGORIES[attempt.rung]
+                ),
+                f"fixture {fixture.fixture_id} snapshot/category disagrees with attempt",
+            )
+            _require(
+                fixture.availability == attempt.availability and fixture.http_status == attempt.http_status,
+                f"fixture {fixture.fixture_id} availability/http_status disagrees with attempt",
+            )
         return cls(
             rung=attempt.rung, outcome=attempt.outcome, availability=attempt.availability,
             retrieval_method=attempt.retrieval_method, fixture_id=attempt.fixture_id,
@@ -443,8 +426,7 @@ class RecoverySummary:
     def __post_init__(self) -> None:
         _check_choice("settled_rung", self.settled_rung, (*RECOVERY_RUNGS, REPRODUCTION_RUNG))
         _check_choice("evidence_level", self.evidence_level, EVIDENCE_LEVELS, allow_empty=True)
-        if not isinstance(self.is_original_source, bool):
-            raise InvestigationReportError("is_original_source must be a bool")
+        _require(isinstance(self.is_original_source, bool), "is_original_source must be a bool")
         urls = _check_sequence("target_urls", self.target_urls, str)
         for url in urls:
             _check_text("target_urls entry", url)
@@ -453,8 +435,7 @@ class RecoverySummary:
         failures = _check_sequence("failures", self.failures, FailureSummary)
         object.__setattr__(self, "attempts", attempts)
         object.__setattr__(self, "failures", failures)
-        if tuple(f for a in attempts for f in a.failures) != failures:
-            raise InvestigationReportError("recovery failures must equal flattened canonical attempt failures")
+        _require(tuple(f for a in attempts for f in a.failures) == failures, "recovery failures must equal flattened canonical attempt failures")
 
     @classmethod
     def from_result(
@@ -528,44 +509,39 @@ class EvidenceSummary:
         _check_id("evidence_id", self.evidence_id)
         _check_id("claim_id", self.claim_id)
         _check_choice("level", self.level, EVIDENCE_LEVELS)
-        if self.level_description != EVIDENCE_LEVEL_DESCRIPTIONS[self.level]:
-            raise InvestigationReportError(f"level_description does not match level {self.level!r}")
+        _require(self.level_description == EVIDENCE_LEVEL_DESCRIPTIONS[self.level], f"level_description does not match level {self.level!r}")
         _check_choice("independence", self.independence, SOURCE_INDEPENDENCE)
         _check_choice("stance", self.stance, STANCES)
         for name in ("is_linked", "is_sourced", "is_original_source"):
-            if not isinstance(getattr(self, name), bool):
-                raise InvestigationReportError(f"{name} must be a bool")
+            _require(isinstance(getattr(self, name), bool), f"{name} must be a bool")
         object.__setattr__(self, "snapshot_ids", _canon_ids("snapshot_ids", self.snapshot_ids))
         object.__setattr__(self, "group_ids", _canon_ids("group_ids", self.group_ids))
         roles = _check_sequence("group_roles", self.group_roles, str)
         for role in roles:
             _check_choice("group_roles entry", role, GROUP_ROLES)
-        if len(set(roles)) != len(roles):
-            raise InvestigationReportError("group_roles contains duplicates")
+        _require(len(set(roles)) == len(roles), "group_roles contains duplicates")
         object.__setattr__(self, "group_roles", tuple(sorted(roles)))
-        if self.is_sourced != bool(self.snapshot_ids):
-            raise InvestigationReportError("is_sourced must equal bool(snapshot_ids)")
-        if self.level == "E0" and self.snapshot_ids:
-            raise InvestigationReportError("E0 evidence must not cite snapshots")
-        if self.level != "E0" and not self.snapshot_ids:
-            raise InvestigationReportError(f"{self.level} evidence must cite at least one snapshot")
-        if self.level == "E2" and (
-            len(self.snapshot_ids) < 2 or self.independence != "independent"
-        ):
-            raise InvestigationReportError("E2 evidence requires >=2 unique snapshots and independence='independent'")
-        if self.reproduced_from and not _SHA256.match(self.reproduced_from):
-            raise InvestigationReportError("reproduced_from must match sha256:<64 hex>")
-        if self.level == "E4" and (not _SHA256.match(self.reproduced_from) or not self.note.strip()):
-            raise InvestigationReportError("E4 evidence requires reproduced_from sha256 digest and method note")
-        if self.is_original_source and (self.level != "E3" or len(self.snapshot_ids) != 1):
-            raise InvestigationReportError("is_original_source=True requires standalone E3 evidence on one live snapshot")
-        if self.stance != _stance_for_roles(self.group_roles):
-            raise InvestigationReportError(f"stance {self.stance!r} does not match group_roles {self.group_roles!r}")
+        _require(self.is_sourced == bool(self.snapshot_ids), "is_sourced must equal bool(snapshot_ids)")
+        _require(not (self.level == "E0" and self.snapshot_ids), "E0 evidence must not cite snapshots")
+        _require(self.level == "E0" or bool(self.snapshot_ids), f"{self.level} evidence must cite at least one snapshot")
+        _require(
+            self.level != "E2" or (len(self.snapshot_ids) >= 2 and self.independence == "independent"),
+            "E2 evidence requires >=2 unique snapshots and independence='independent'",
+        )
+        _require(not self.reproduced_from or bool(_SHA256.match(self.reproduced_from)), "reproduced_from must match sha256:<64 hex>")
+        _require(
+            self.level != "E4" or (bool(_SHA256.match(self.reproduced_from)) and bool(self.note.strip())),
+            "E4 evidence requires reproduced_from sha256 digest and method note",
+        )
+        _require(
+            not self.is_original_source or (self.level == "E3" and len(self.snapshot_ids) == 1),
+            "is_original_source=True requires standalone E3 evidence on one live snapshot",
+        )
+        _require(self.stance == _stance_for_roles(self.group_roles), f"stance {self.stance!r} does not match group_roles {self.group_roles!r}")
         _check_text("note", self.note, allow_empty=True)
         attempts = tuple(sorted(_check_sequence("attempts", self.attempts, AttemptSummary), key=_attempt_sort_key))
         object.__setattr__(self, "attempts", attempts)
-        if any(a.evidence_id != self.evidence_id for a in attempts):
-            raise InvestigationReportError("evidence attempts must reference this evidence_id")
+        _require(all(a.evidence_id == self.evidence_id for a in attempts), "evidence attempts must reference this evidence_id")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -621,10 +597,8 @@ class GroupSummary:
             self, "canonical_urls",
             _canon_seq("canonical_urls", self.canonical_urls, lambda n, v: _check_text(n, v, allow_empty=True)),
         )
-        if not self.snapshot_ids:
-            raise InvestigationReportError("snapshot_ids must not be empty")
-        if self.anchor_snapshot_id not in self.snapshot_ids:
-            raise InvestigationReportError("anchor_snapshot_id must belong to snapshot_ids")
+        _require(bool(self.snapshot_ids), "snapshot_ids must not be empty")
+        _require(self.anchor_snapshot_id in self.snapshot_ids, "anchor_snapshot_id must belong to snapshot_ids")
         for kind in self.member_kinds:
             _check_choice("member_kinds entry", kind, RELATION_KINDS)
         _check_choice("role", self.role, GROUP_ROLES)
@@ -676,14 +650,11 @@ class ClaimConclusion:
         _check_choice("status", self.status, CLAIM_STATUSES)
         _check_text("headline", self.headline)
         _check_text("detail", self.detail)
-        if not isinstance(self.is_settled, bool) or not isinstance(self.is_affirmative, bool):
-            raise InvestigationReportError("is_settled and is_affirmative must be bools")
+        _require(isinstance(self.is_settled, bool) and isinstance(self.is_affirmative, bool), "is_settled and is_affirmative must be bools")
         settled = self.status in {"corroborated", "verified", "refuted"}
         affirmative = self.status in {"corroborated", "verified"}
-        if self.is_settled != settled or self.is_affirmative != affirmative:
-            raise InvestigationReportError("is_settled/is_affirmative must match the I1 claim status semantics")
-        if not affirmative and _AFFIRMATIVE_HEADLINE.match(self.headline):
-            raise InvestigationReportError("non-affirmative conclusion must not use an affirmative headline")
+        _require(self.is_settled == settled and self.is_affirmative == affirmative, "is_settled/is_affirmative must match the I1 claim status semantics")
+        _require(affirmative or not _AFFIRMATIVE_HEADLINE.match(self.headline), "non-affirmative conclusion must not use an affirmative headline")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -785,20 +756,20 @@ class SourceTimelineEntry:
         _check_iso("captured_at", self.captured_at)
         _check_iso("retrieved_at", self.retrieved_at)
         _check_iso("archived_at", self.archived_at, allow_empty=True)
-        if self.archived_at and (
-            self.archived_at > self.retrieved_at or self.archived_at > self.captured_at
-        ):
-            raise InvestigationReportError("archived_at must not be after captured_at/retrieved_at")
-        if not isinstance(self.content_hash, str) or not _SHA256.match(self.content_hash):
-            raise InvestigationReportError("content_hash must match sha256:<64 hex>")
+        _require(
+            not self.archived_at or (self.archived_at <= self.retrieved_at and self.archived_at <= self.captured_at),
+            "archived_at must not be after captured_at/retrieved_at",
+        )
+        _require(isinstance(self.content_hash, str) and bool(_SHA256.match(self.content_hash)), "content_hash must match sha256:<64 hex>")
         _check_choice("category", self.category, (*FIXTURE_CATEGORIES, "unknown"))
         _check_choice("availability", self.availability, TIMELINE_AVAILABILITY)
         _check_text("retrieval_method", self.retrieval_method, allow_empty=True)
         _check_http_status("http_status", self.http_status)
-        if not isinstance(self.is_original_source, bool):
-            raise InvestigationReportError("is_original_source must be a bool")
-        if self.is_original_source and self.category not in {"live_original", "unknown"}:
-            raise InvestigationReportError(f"is_original_source=True is incompatible with category {self.category!r}")
+        _require(isinstance(self.is_original_source, bool), "is_original_source must be a bool")
+        _require(
+            not self.is_original_source or self.category in {"live_original", "unknown"},
+            f"is_original_source=True is incompatible with category {self.category!r}",
+        )
         _check_text("excerpt", self.excerpt, allow_empty=True)
         object.__setattr__(self, "claim_ids", _canon_ids("claim_ids", self.claim_ids))
         object.__setattr__(self, "evidence_ids", _canon_ids("evidence_ids", self.evidence_ids))
@@ -905,17 +876,14 @@ class ClaimReport:
             ("relation_id", [r.relation_id for r in relations]),
             ("classification pair", [(c.from_snapshot, c.to_snapshot) for c in classifications]),
         ):
-            if len(set(keys)) != len(keys):
-                raise InvestigationReportError(f"duplicate {label} in claim report")
-        if self.recovery is not None and not isinstance(self.recovery, RecoverySummary):
-            raise InvestigationReportError("recovery must be a RecoverySummary or None")
-
-        if not isinstance(self.group_summary, Mapping) or len(self.group_summary) > 16:
-            raise InvestigationReportError("group_summary must be a bounded mapping of counts")
-        if any(not isinstance(k, str) or len(k.encode("utf-8")) > 64 for k in self.group_summary):
-            raise InvestigationReportError("group_summary keys must be strings <= 64 bytes")
-        if set(self.group_summary) != GROUP_SUMMARY_KEYS:
-            raise InvestigationReportError(f"group_summary must contain exactly {sorted(GROUP_SUMMARY_KEYS)}")
+            _require(len(set(keys)) == len(keys), f"duplicate {label} in claim report")
+        _require(self.recovery is None or isinstance(self.recovery, RecoverySummary), "recovery must be a RecoverySummary or None")
+        _require(isinstance(self.group_summary, Mapping) and len(self.group_summary) <= 16, "group_summary must be a bounded mapping of counts")
+        _require(
+            all(isinstance(k, str) and len(k.encode("utf-8")) <= 64 for k in self.group_summary),
+            "group_summary keys must be strings <= 64 bytes",
+        )
+        _require(set(self.group_summary) == GROUP_SUMMARY_KEYS, f"group_summary must contain exactly {sorted(GROUP_SUMMARY_KEYS)}")
         gs = {k: _check_count(f"group_summary.{k}", self.group_summary[k]) for k in sorted(GROUP_SUMMARY_KEYS)}
         object.__setattr__(self, "group_summary", gs)
         role_counts = {role: sum(1 for g in groups if g.role == role) for role in GROUP_ROLES}
@@ -923,51 +891,48 @@ class ClaimReport:
         expected_gs = {
             "article_count": articles, "independent_group_count": role_counts["corroborating"],
             "origin_group_count": len(groups), "same_origin_copy_count": articles - len(groups),
-            "contradicting_group_count": role_counts["contradicting"],
-            "unknown_group_count": role_counts["unknown"],
+            "contradicting_group_count": role_counts["contradicting"], "unknown_group_count": role_counts["unknown"],
         }
-        if gs != expected_gs:
-            raise InvestigationReportError("group_summary counts do not match claim groups")
-
-        if self.has_evidence != bool(evidences):
-            raise InvestigationReportError("has_evidence must equal bool(evidences)")
-        if self.has_sourced_evidence != any(e.is_sourced and e.is_linked for e in evidences):
-            raise InvestigationReportError("has_sourced_evidence must reflect linked sourced evidence")
-        if self.evidence_ids != tuple(e.evidence_id for e in evidences):
-            raise InvestigationReportError("evidence_ids must match owned evidences")
+        _require(gs == expected_gs, "group_summary counts do not match claim groups")
+        _require(self.has_evidence == bool(evidences), "has_evidence must equal bool(evidences)")
+        _require(self.has_sourced_evidence == any(e.is_sourced and e.is_linked for e in evidences), "has_sourced_evidence must reflect linked sourced evidence")
+        _require(self.evidence_ids == tuple(e.evidence_id for e in evidences), "evidence_ids must match owned evidences")
         linked = {e.evidence_id for e in evidences if e.is_linked}
-        if self.linked_evidence_ids != tuple(sorted(linked)):
-            raise InvestigationReportError("linked_evidence_ids must match is_linked evidence")
+        _require(self.linked_evidence_ids == tuple(sorted(linked)), "linked_evidence_ids must match is_linked evidence")
         for bucket, stance in (
             (self.supporting_evidence_ids, "supporting"),
             (self.contradicting_evidence_ids, "contradicting"),
             (self.unknown_evidence_ids, "unknown"),
         ):
-            if bucket != tuple(e.evidence_id for e in evidences if e.stance == stance):
-                raise InvestigationReportError(f"{stance}_evidence_ids does not match evidence stances")
-        expected_level = (
-            max((e.level for e in evidences if e.is_linked), key=lambda lvl: _LEVEL_RANK[lvl])
-            if linked else ""
-        )
-        if self.evidence_level != expected_level:
-            raise InvestigationReportError("evidence_level must equal highest linked evidence level")
+            _require(bucket == tuple(e.evidence_id for e in evidences if e.stance == stance), f"{stance}_evidence_ids does not match evidence stances")
+        expected_level = max((e.level for e in evidences if e.is_linked), key=lambda lvl: _LEVEL_RANK[lvl]) if linked else ""
+        _require(self.evidence_level == expected_level, "evidence_level must equal highest linked evidence level")
         cited = {sid for e in evidences for sid in e.snapshot_ids}
-        if set(self.snapshot_ids) != cited or set().union(*(set(g.snapshot_ids) for g in groups)) != cited:
-            raise InvestigationReportError("snapshot_ids and groups must cover all cited evidence snapshots")
-        if any(u.claim_id != self.claim_id for u in unknowns):
-            raise InvestigationReportError("unknown item belongs to a different claim")
+        _require(
+            set(self.snapshot_ids) == cited and set().union(*(set(g.snapshot_ids) for g in groups)) == cited,
+            "snapshot_ids and groups must cover all cited evidence snapshots",
+        )
+        _require(all(u.claim_id == self.claim_id for u in unknowns), "unknown item belongs to a different claim")
 
         # Fail-closed conclusion gates (shared by builder and deserialization).
-        if not self.has_sourced_evidence and (self.conclusion.is_settled or self.conclusion.is_affirmative):
-            raise InvestigationReportError(f"claim {self.claim_id} has no linked sourced evidence and cannot settle")
-        if self.status == "verified" and (self.evidence_level not in {"E3", "E4"} or gs["contradicting_group_count"] != 0):
-            raise InvestigationReportError("verified claim requires linked E3/E4 and zero contradicting groups")
-        if self.status == "corroborated" and (
-            _LEVEL_RANK.get(self.evidence_level, -1) < 2 or gs["independent_group_count"] < 2 or gs["contradicting_group_count"] != 0
-        ):
-            raise InvestigationReportError("corroborated claim requires linked E2+, >=2 independent origin groups, and zero contradicting groups")
-        if (not self.has_sourced_evidence or not self.conclusion.is_settled) and not unknowns:
-            raise InvestigationReportError(f"claim {self.claim_id} requires at least one explicit unknown item")
+        _require(
+            self.has_sourced_evidence or not (self.conclusion.is_settled or self.conclusion.is_affirmative),
+            f"claim {self.claim_id} has no linked sourced evidence and cannot settle",
+        )
+        _require(
+            self.status != "verified" or (self.evidence_level in {"E3", "E4"} and gs["contradicting_group_count"] == 0),
+            "verified claim requires linked E3/E4 and zero contradicting groups",
+        )
+        _require(
+            self.status != "corroborated" or (
+                _LEVEL_RANK.get(self.evidence_level, -1) >= 2 and gs["independent_group_count"] >= 2 and gs["contradicting_group_count"] == 0
+            ),
+            "corroborated claim requires linked E2+, >=2 independent origin groups, and zero contradicting groups",
+        )
+        _require(
+            self.has_sourced_evidence and self.conclusion.is_settled or bool(unknowns),
+            f"claim {self.claim_id} requires at least one explicit unknown item",
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1132,46 +1097,43 @@ class InvestigationReportDocument:
         object.__setattr__(self, "artifact_digests", tuple(sorted(digests)))
 
         claim_ids = [c.claim_id for c in claims]
-        if len(set(claim_ids)) != len(claim_ids) or claim_ids != sorted(claim_ids):
-            raise InvestigationReportError("claims must have unique claim_ids sorted by claim_id")
+        _require(len(set(claim_ids)) == len(claim_ids) and claim_ids == sorted(claim_ids), "claims must have unique claim_ids sorted by claim_id")
         snap_ids = [t.snapshot_id for t in timeline]
-        if len(set(snap_ids)) != len(snap_ids):
-            raise InvestigationReportError("duplicate snapshot_id in timeline")
+        _require(len(set(snap_ids)) == len(snap_ids), "duplicate snapshot_id in timeline")
         for label, keys in (
             ("timeline must be sorted by (captured_at, archived_at, retrieved_at, snapshot_id)", [t.sort_key for t in timeline]),
             ("groups must have unique group_ids sorted by group_id", [g.group_id for g in groups]),
             ("classifications must be sorted by (from_snapshot, to_snapshot)", [(c.from_snapshot, c.to_snapshot) for c in self.classifications]),
         ):
-            if keys != sorted(keys) or (label.startswith("groups") and len(set(keys)) != len(keys)):
-                raise InvestigationReportError(label)
+            _require(keys == sorted(keys) and (not label.startswith("groups") or len(set(keys)) == len(keys)), label)
         for rels in (explicit, effective):
             rids = [r.relation_id for r in rels]
-            if rids != sorted(rids) or len(set(rids)) != len(rids):
-                raise InvestigationReportError("relations must have unique relation_ids sorted by relation_id")
-        if list(self.unknowns) != sorted(self.unknowns, key=lambda u: (u.claim_id, UNKNOWN_REASONS.index(u.reason), u.detail)):
-            raise InvestigationReportError("unknowns must be sorted by (claim_id, reason, detail)")
-        if any(u.claim_id not in set(claim_ids) for u in self.unknowns):
-            raise InvestigationReportError("unknown item references unknown claim_id")
+            _require(rids == sorted(rids) and len(set(rids)) == len(rids), "relations must have unique relation_ids sorted by relation_id")
+        _require(
+            list(self.unknowns) == sorted(self.unknowns, key=lambda u: (u.claim_id, UNKNOWN_REASONS.index(u.reason), u.detail)),
+            "unknowns must be sorted by (claim_id, reason, detail)",
+        )
+        _require(all(u.claim_id in set(claim_ids) for u in self.unknowns), "unknown item references unknown claim_id")
 
         counts = {status: sum(1 for c in claims if c.status == status) for status in CLAIM_STATUSES}
-        if (
-            self.summary.total_claims != len(claims)
-            or any(getattr(self.summary, status) != counts[status] for status in CLAIM_STATUSES)
-            or self.summary.evidence_count != sum(len(c.evidences) for c in claims)
-            or self.summary.snapshot_count != len(timeline)
-            or self.summary.total_unknowns != len(self.unknowns)
-            or self.summary.claims_with_unknowns != sum(1 for c in claims if c.unknowns)
-            or tuple(u for c in claims for u in c.unknowns) != self.unknowns
-        ):
-            raise InvestigationReportError("summary or flattened unknowns do not match claims/timeline")
+        _require(
+            self.summary.total_claims == len(claims)
+            and all(getattr(self.summary, status) == counts[status] for status in CLAIM_STATUSES)
+            and self.summary.evidence_count == sum(len(c.evidences) for c in claims)
+            and self.summary.snapshot_count == len(timeline)
+            and self.summary.total_unknowns == len(self.unknowns)
+            and self.summary.claims_with_unknowns == sum(1 for c in claims if c.unknowns)
+            and tuple(u for c in claims for u in c.unknowns) == self.unknowns,
+            "summary or flattened unknowns do not match claims/timeline",
+        )
         role_counts = {role: sum(1 for g in groups if g.role == role) for role in GROUP_ROLES}
-        if (
-            self.summary.origin_group_count != len(groups)
-            or self.summary.independent_group_count != role_counts["corroborating"]
-            or self.summary.contradicting_group_count != role_counts["contradicting"]
-            or self.summary.unknown_group_count != role_counts["unknown"]
-        ):
-            raise InvestigationReportError("summary group counts do not match report groups")
+        _require(
+            self.summary.origin_group_count == len(groups)
+            and self.summary.independent_group_count == role_counts["corroborating"]
+            and self.summary.contradicting_group_count == role_counts["contradicting"]
+            and self.summary.unknown_group_count == role_counts["unknown"],
+            "summary group counts do not match report groups",
+        )
         # Construction, from_dict, and to_canonical_bytes share one symmetric budget.
         _encode_canonical(self.to_dict())
 

@@ -73,6 +73,7 @@ from trustforge.investigation_report_models import (
     _LEVEL_RANK,
     _check_iso,
     _check_sequence,
+    _require,
     _stance_for_roles,
 )
 from trustforge.investigation_url import try_canonicalize_url
@@ -125,10 +126,11 @@ def _check_snapshot_match(
     snap: SourceSnapshot, report_snaps: Mapping[str, SourceSnapshot], *, label: str
 ) -> None:
     ref = report_snaps.get(snap.snapshot_id)
-    if ref is not None and (
-        snap.uri, snap.source_id, snap.content_hash, snap.kind, snap.captured_at
-    ) != (ref.uri, ref.source_id, ref.content_hash, ref.kind, ref.captured_at):
-        raise InvestigationReportError(f"{label} snapshot {snap.snapshot_id!r} disagrees with report snapshot")
+    _require(
+        ref is None or (snap.uri, snap.source_id, snap.content_hash, snap.kind, snap.captured_at)
+        == (ref.uri, ref.source_id, ref.content_hash, ref.kind, ref.captured_at),
+        f"{label} snapshot {snap.snapshot_id!r} disagrees with report snapshot",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -146,31 +148,24 @@ def _index_recovery(
     ev_map = {e.evidence_id: e for e in report.evidences}
     rel_map = {r.relation_id: r for r in report.relations}
     if isinstance(recovery, RecoveryBatchResult):
-        if recovery.request != report.request:
-            raise InvestigationReportError("recovery batch request does not match report request")
+        _require(recovery.request == report.request, "recovery batch request does not match report request")
         candidates = {r.claim.claim_id: r for r in recovery.results}
     elif isinstance(recovery, ClaimRecoveryResult):
-        if recovery.request is not None and recovery.request != report.request:
-            raise InvestigationReportError("recovery result request does not match report request")
+        _require(recovery.request is None or recovery.request == report.request, "recovery result request does not match report request")
         candidates = {recovery.claim.claim_id: recovery}
     else:
         raise InvestigationReportError("recovery must be a RecoveryBatchResult, ClaimRecoveryResult, or None")
 
     scoped = {cid: r for cid, r in candidates.items() if cid in claims_by_id}
     for cid, result in scoped.items():
-        if result.claim != claims_by_id[cid]:
-            raise InvestigationReportError(f"recovery result for claim {cid!r} does not match report claim")
-        if result.request is not None and result.request != report.request:
-            raise InvestigationReportError(f"recovery result for claim {cid!r} has mismatched request")
+        _require(result.claim == claims_by_id[cid], f"recovery result for claim {cid!r} does not match report claim")
+        _require(result.request is None or result.request == report.request, f"recovery result for claim {cid!r} has mismatched request")
         for ev in result.evidences:
-            if ev_map.get(ev.evidence_id, ev) != ev:
-                raise InvestigationReportError(f"recovery evidence {ev.evidence_id!r} disagrees with report")
+            _require(ev_map.get(ev.evidence_id, ev) == ev, f"recovery evidence {ev.evidence_id!r} disagrees with report")
     for snap in recovery.snapshots:
-        if snap_map.get(snap.snapshot_id, snap) != snap:
-            raise InvestigationReportError(f"recovery snapshot {snap.snapshot_id!r} disagrees with report")
+        _require(snap_map.get(snap.snapshot_id, snap) == snap, f"recovery snapshot {snap.snapshot_id!r} disagrees with report")
     for rel in recovery.relations:
-        if rel_map.get(rel.relation_id, rel) != rel:
-            raise InvestigationReportError(f"recovery relation {rel.relation_id!r} disagrees with report")
+        _require(rel_map.get(rel.relation_id, rel) == rel, f"recovery relation {rel.relation_id!r} disagrees with report")
     return scoped
 
 
@@ -187,14 +182,12 @@ def bridge_recovery_relations(
     For every I3 E2 pair lacking an edge, I4 must not classify the pair as
     same-origin or contradicting — otherwise this fails closed.
     """
-    if not isinstance(report, InvestigationReport):
-        raise InvestigationReportError("report must be an InvestigationReport")
+    _require(isinstance(report, InvestigationReport), "report must be an InvestigationReport")
     rec_by_claim = _index_recovery(report, recovery)
     snap_map = {s.snapshot_id: s for s in report.snapshots}
     desc_map: dict[str, SourceDescriptor] = {}
     for d in descriptors:
-        if not isinstance(d, SourceDescriptor) or d.snapshot_id in desc_map:
-            raise InvestigationReportError("descriptors must be unique SourceDescriptor entries")
+        _require(isinstance(d, SourceDescriptor) and d.snapshot_id not in desc_map, "descriptors must be unique SourceDescriptor entries")
         _check_snapshot_match(d.snapshot, snap_map, label="descriptor")
         desc_map[d.snapshot_id] = _as_cached(d)
     if not rec_by_claim:
@@ -244,24 +237,58 @@ def bridge_recovery_relations(
 # ---------------------------------------------------------------------------
 
 
+def _bare_hard_components(
+    snaps: Mapping[str, SourceSnapshot], relations: Sequence[SourceRelation]
+) -> dict[str, str]:
+    """Full-set bare I4 Phase A hard-origin union-find (source_id, URL, hash, explicit lineage)."""
+    parent = {sid: sid for sid in snaps}
+
+    def find(node: str) -> str:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(a: str, b: str) -> None:
+        if (ra := find(a)) != (rb := find(b)):
+            parent[max(ra, rb)] = min(ra, rb)
+
+    buckets: list[dict[str, str]] = [{}, {}, {}]
+    for sid in sorted(snaps):
+        s = snaps[sid]
+        for bucket, key in zip(buckets, (s.source_id, next(iter(_cached_url_keys(s.uri, "")), ""), s.content_hash)):
+            if key:
+                union(sid, bucket.setdefault(key, sid))
+    for r in relations:
+        if r.relation in {"same_source_group", "derives_from"} or r.independence == "same_entity":
+            union(r.from_snapshot, r.to_snapshot)
+    return {sid: find(sid) for sid in snaps}
+
+
 def _expected_bare_roles(
     groups: Sequence[SourceGroup],
     group_of: Mapping[str, str],
-    relations: Sequence[SourceRelation],
+    comp_to_gid: Mapping[str, str],
+    hard_comp: Mapping[str, str],
+    scoped_relations: Sequence[SourceRelation],
+    all_relations: Sequence[SourceRelation],
     anchor_gid: str,
 ) -> dict[str, str]:
-    """Mirror I4 analyze_sources' bare-snapshot BFS and dispute resolution."""
+    """Mirror I4 analyze_sources' bare-snapshot BFS and full-set contradiction mapping."""
     adj: dict[str, set[str]] = {g.group_id: set() for g in groups}
-    contra: set[frozenset[str]] = set()
-    for r in relations:
+    for r in scoped_relations:
         gl, gr = group_of[r.from_snapshot], group_of[r.to_snapshot]
-        if gl == gr:
-            continue
-        if r.relation == "contradicts":
-            contra.add(frozenset((gl, gr)))
-        elif r.relation == "corroborates" and r.independence == "independent":
+        if gl != gr and r.relation == "corroborates" and r.independence == "independent":
             adj[gl].add(gr)
             adj[gr].add(gl)
+    contra: set[frozenset[str]] = set()
+    for r in all_relations:
+        if r.relation != "contradicts":
+            continue
+        cl = comp_to_gid.get(hard_comp[r.from_snapshot])
+        cr = comp_to_gid.get(hard_comp[r.to_snapshot])
+        if cl is not None and cr is not None and cl != cr:
+            contra.add(frozenset((cl, cr)))
     reachable, stack = {anchor_gid}, [anchor_gid]
     while stack:
         for nxt in adj[stack.pop()]:
@@ -272,11 +299,10 @@ def _expected_bare_roles(
     tainted = {g for pair in contra if pair <= candidates for g in pair}
     corrob = candidates - tainted
     spillover = {g for pair in contra if pair & corrob for g in pair} - corrob
-    roles = {
-        gid: "corroborating" if gid in corrob else "contradicting" if gid in tainted or gid in spillover else "unknown"
-        for gid in adj
+    return {
+        g.group_id: "corroborating" if g.group_id in corrob else "contradicting" if g.group_id in tainted or g.group_id in spillover else "unknown"
+        for g in groups
     }
-    return {g.group_id: roles[g.group_id] for g in groups}
 
 
 def _report_anchor_gid(
@@ -300,63 +326,79 @@ def _validate_analysis_scope(
     *,
     label: str,
     required_relations: Sequence[SourceRelation] = (),
+    all_relations: Sequence[SourceRelation] = (),
     report_groups: Sequence[SourceGroup] = (),
     anchor_sid: str | None = None,
     expected: RelationAnalysis | None = None,
     snapshot_map: Mapping[str, SourceSnapshot] | None = None,
 ) -> None:
-    if not isinstance(analysis, RelationAnalysis):
-        raise InvestigationReportError(f"{label} must be a RelationAnalysis")
+    _require(isinstance(analysis, RelationAnalysis), f"{label} must be a RelationAnalysis")
     covered = {sid for group in analysis.groups for sid in group.snapshot_ids}
-    if covered != expected_sids or analysis.article_count != len(expected_sids):
-        raise InvestigationReportError(
-            f"{label} snapshot scope mismatch: covers {len(covered)} snapshots, expected {len(expected_sids)} "
-            "(claim-scoped analyses must use analyze_report(report, claim_id=...))"
-        )
+    _require(
+        covered == expected_sids and analysis.article_count == len(expected_sids),
+        f"{label} snapshot scope mismatch: covers {len(covered)} snapshots, expected {len(expected_sids)} "
+        "(claim-scoped analyses must use analyze_report(report, claim_id=...))",
+    )
     group_of = {sid: g.group_id for g in analysis.groups for sid in g.snapshot_ids}
+    effective = analysis.effective_relations()
+    for rel in effective:
+        _require(
+            rel.from_snapshot in expected_sids and rel.to_snapshot in expected_sids,
+            f"{label} relation {rel.relation_id} has out-of-scope endpoint",
+        )
+    if report_groups:
+        expected_partition = {frozenset(s for s in g.snapshot_ids if s in expected_sids) for g in report_groups} - {frozenset()}
+        _require(
+            {frozenset(g.snapshot_ids) for g in analysis.groups} == expected_partition,
+            f"{label} origin partition does not equal report-wide groups intersected with claim scope",
+        )
+    if expected is not None:
+        _require(
+            (tuple(analysis.groups), tuple(analysis.classifications), tuple(effective))
+            == (tuple(expected.groups), tuple(expected.classifications), tuple(expected.effective_relations())),
+            f"{label} groups/roles, classifications, or relations disagree with I4 analysis",
+        )
+        return
+
     req_keys = {(r.from_snapshot, r.to_snapshot, r.relation, r.independence) for r in required_relations}
     edge_keys: set[tuple[str, str, str, str]] = set()
-    for rel in analysis.effective_relations():
-        if rel.from_snapshot not in expected_sids or rel.to_snapshot not in expected_sids:
-            raise InvestigationReportError(f"{label} relation {rel.relation_id} has out-of-scope endpoint")
+    for rel in effective:
         key = (rel.from_snapshot, rel.to_snapshot, rel.relation, rel.independence)
         edge_keys.add(key)
         if rel.relation_id.startswith("auto-origin-"):
-            if rel.relation != "same_source_group" or rel.independence != "same_entity" or group_of[rel.from_snapshot] != group_of[rel.to_snapshot]:
-                raise InvestigationReportError(f"{label} invalid auto-origin relation {rel.relation_id}")
-        elif key not in req_keys:
-            raise InvestigationReportError(f"{label} stale or undeclared explicit relation {rel.relation_id}")
+            _require(
+                rel.relation == "same_source_group" and rel.independence == "same_entity"
+                and group_of[rel.from_snapshot] == group_of[rel.to_snapshot],
+                f"{label} invalid auto-origin relation {rel.relation_id}",
+            )
+        else:
+            _require(key in req_keys, f"{label} stale or undeclared explicit relation {rel.relation_id}")
     for req in required_relations:
-        if (req.from_snapshot, req.to_snapshot, req.relation, req.independence) not in edge_keys:
-            raise InvestigationReportError(
-                f"{label} missing in-scope report relation {req.relation_id}; recompute over "
-                "bridge_recovery_relations(report, recovery) or omit to auto-compute"
-            )
-    if report_groups:
-        expected_partition = {
-            frozenset(sid for sid in g.snapshot_ids if sid in expected_sids) for g in report_groups
-        } - {frozenset()}
-        if {frozenset(g.snapshot_ids) for g in analysis.groups} != expected_partition:
-            raise InvestigationReportError(
-                f"{label} origin partition does not equal report-wide groups intersected with claim scope"
-            )
-    if expected is not None:
-        # Descriptors carry soft-quote/declaration semantics: recompute I4 once and
-        # require exact groups (including role/anchor) and classifications.
-        if tuple(analysis.groups) != tuple(expected.groups) or (
-            tuple(analysis.classifications) != tuple(expected.classifications)
-        ):
-            raise InvestigationReportError(f"{label} groups/roles or classifications disagree with I4 analysis")
-        return
-    if analysis.groups:
-        gid = (
-            group_of[anchor_sid] if anchor_sid is not None
-            else _report_anchor_gid(analysis, snapshot_map or {}, tuple(required_relations))
+        _require(
+            (req.from_snapshot, req.to_snapshot, req.relation, req.independence) in edge_keys,
+            f"{label} missing in-scope report relation {req.relation_id}; recompute over "
+            "bridge_recovery_relations(report, recovery) or omit to auto-compute",
         )
-        assert gid is not None
-        expected_roles = _expected_bare_roles(analysis.groups, group_of, required_relations, gid)
-        if {g.group_id: g.role for g in analysis.groups} != expected_roles:
-            raise InvestigationReportError(f"{label} group roles disagree with bare-snapshot I4 derivation")
+    full_rels = tuple(all_relations) if all_relations else tuple(required_relations)
+    hard_comp = _bare_hard_components(snapshot_map or {}, full_rels)
+    comp_to_gid: dict[str, str] = {}
+    for sid, gid in group_of.items():
+        comp = hard_comp[sid]
+        _require(comp not in comp_to_gid or comp_to_gid[comp] == gid, f"{label} splits hard-origin component of {sid}")
+        comp_to_gid[comp] = gid
+    for r in full_rels:
+        cl, cr = comp_to_gid.get(hard_comp[r.from_snapshot]), comp_to_gid.get(hard_comp[r.to_snapshot])
+        _require(
+            not (cl is not None and cl == cr and (
+                r.relation == "contradicts" or (r.relation == "corroborates" and r.independence == "independent")
+            )),
+            f"{label} same-origin group carries {r.relation} edge {r.relation_id}",
+        )
+    if analysis.groups:
+        anchor_gid = group_of[anchor_sid] if anchor_sid is not None else _report_anchor_gid(analysis, snapshot_map or {}, full_rels)
+        assert anchor_gid is not None
+        expected_roles = _expected_bare_roles(analysis.groups, group_of, comp_to_gid, hard_comp, required_relations, full_rels, anchor_gid)
+        _require({g.group_id: g.role for g in analysis.groups} == expected_roles, f"{label} group roles disagree with bare-snapshot I4 derivation")
 
 
 def _derive_conclusion(
@@ -545,27 +587,21 @@ def build_investigation_report(
     fixture_by_id: dict[str, SourceFixture] = {}
     fixture_by_sid: dict[str, SourceFixture] = {}
     for fx in fixture_items:
-        if fx.fixture_id in fixture_by_id:
-            raise InvestigationReportError(f"duplicate fixture_id {fx.fixture_id!r}")
+        _require(fx.fixture_id not in fixture_by_id, f"duplicate fixture_id {fx.fixture_id!r}")
         fixture_by_id[fx.fixture_id] = fx
         if fx.snapshot is not None:
             sid = fx.snapshot.snapshot_id
-            if sid in fixture_by_sid:
-                raise InvestigationReportError(f"duplicate fixture snapshot_id {sid!r}")
+            _require(sid not in fixture_by_sid, f"duplicate fixture snapshot_id {sid!r}")
             _check_snapshot_match(fx.snapshot, report_snaps, label=f"fixture {fx.fixture_id}")
-            if sid in report_snaps and fx.retrieved_at != report_snaps[sid].captured_at:
-                raise InvestigationReportError(f"fixture {fx.fixture_id} retrieved_at disagrees with snapshot captured_at")
+            _require(sid not in report_snaps or fx.retrieved_at == report_snaps[sid].captured_at, f"fixture {fx.fixture_id} retrieved_at disagrees with snapshot captured_at")
             fixture_by_sid[sid] = fx
 
-    if isinstance(descriptors, (str, bytes)):
-        raise InvestigationReportError("descriptors must be an iterable of SourceDescriptor")
+    _require(not isinstance(descriptors, (str, bytes)), "descriptors must be an iterable of SourceDescriptor")
     descriptor_by_sid: dict[str, SourceDescriptor] = {}
     for descriptor in descriptors:
-        if not isinstance(descriptor, SourceDescriptor):
-            raise InvestigationReportError("descriptors entries must be SourceDescriptor")
+        _require(isinstance(descriptor, SourceDescriptor), "descriptors entries must be SourceDescriptor")
         sid = descriptor.snapshot_id
-        if sid in descriptor_by_sid:
-            raise InvestigationReportError(f"duplicate descriptor {sid!r}")
+        _require(sid not in descriptor_by_sid, f"duplicate descriptor {sid!r}")
         _check_snapshot_match(descriptor.snapshot, report_snaps, label="descriptor")
         descriptor_by_sid[sid] = _as_cached(descriptor)
     for sid, fx in fixture_by_sid.items():
@@ -577,8 +613,7 @@ def build_investigation_report(
         existing = descriptor_by_sid[sid]
         for field_name in ("archived_at", "canonical_url", "category"):
             left, right = getattr(existing, field_name), getattr(fx, field_name)
-            if left and right and left != right:
-                raise InvestigationReportError(f"descriptor and fixture disagree on {field_name} for {sid}")
+            _require(not (left and right and left != right), f"descriptor and fixture disagree on {field_name} for {sid}")
 
     # Bridge I3 E2 independent groups before running/validating I4 analyses.
     report = bridge_recovery_relations(report, recovery, descriptors=descriptor_by_sid.values())
@@ -590,6 +625,7 @@ def build_investigation_report(
     else:
         _validate_analysis_scope(
             relations, all_sids, label="relations", required_relations=report.relations,
+            all_relations=report.relations,
             expected=_analyze(report, descriptors=desc_values) if desc_values else None,
             snapshot_map=report_snaps,
         )
@@ -621,8 +657,9 @@ def build_investigation_report(
             _validate_analysis_scope(
                 claim_analysis, cited_sids, label=f"claim_relations[{cid!r}]",
                 required_relations=tuple(r for r in report.relations if r.from_snapshot in cited_sids and r.to_snapshot in cited_sids),
-                report_groups=report_analysis.groups, anchor_sid=anchor_sid,
+                all_relations=report.relations, report_groups=report_analysis.groups, anchor_sid=anchor_sid,
                 expected=_analyze(report, claim_id=cid, descriptors=desc_values) if desc_values else None,
+                snapshot_map=report_snaps,
             )
         else:
             claim_analysis = _analyze(report, claim_id=cid, descriptors=desc_values)
@@ -644,70 +681,53 @@ def build_investigation_report(
                 # Only the standalone E3 evidence linked by the live attempt is
                 # the original source — never an E2/E4 item citing the same sid.
                 is_original = any(
-                    a.is_original_source and a.evidence_id == ev.evidence_id
-                    and a.snapshot_id in ev.snapshot_ids for a in cr.attempts
+                    a.is_original_source and a.evidence_id == ev.evidence_id and a.snapshot_id in ev.snapshot_ids for a in cr.attempts
                 )
             else:
                 sid0 = ev.snapshot_ids[0] if len(ev.snapshot_ids) == 1 else ""
-                cat0 = (
-                    fixture_by_sid[sid0].category if sid0 in fixture_by_sid
-                    else descriptor_by_sid[sid0].category if sid0 in descriptor_by_sid else ""
-                )
+                cat0 = fixture_by_sid[sid0].category if sid0 in fixture_by_sid else descriptor_by_sid[sid0].category if sid0 in descriptor_by_sid else ""
                 is_original = ev.level == "E3" and cat0 == "live_original"
-            evidences.append(
-                EvidenceSummary(
-                    evidence_id=ev.evidence_id, claim_id=cid, level=ev.level,
-                    level_description=EVIDENCE_LEVEL_DESCRIPTIONS[ev.level],
-                    independence=ev.independence, stance=_stance_for_roles(roles),
-                    is_linked=ev.evidence_id in linked_ids, is_sourced=bool(ev.snapshot_ids),
-                    is_original_source=is_original, snapshot_ids=ev.snapshot_ids,
-                    group_ids=tuple(g.group_id for g in ev_groups), group_roles=roles,
-                    reproduced_from=ev.reproduced_from, note=ev.note,
-                    attempts=tuple(a for a in attempt_summaries if a.evidence_id == ev.evidence_id),
-                )
-            )
+            evidences.append(EvidenceSummary(
+                evidence_id=ev.evidence_id, claim_id=cid, level=ev.level,
+                level_description=EVIDENCE_LEVEL_DESCRIPTIONS[ev.level],
+                independence=ev.independence, stance=_stance_for_roles(roles),
+                is_linked=ev.evidence_id in linked_ids, is_sourced=bool(ev.snapshot_ids),
+                is_original_source=is_original, snapshot_ids=ev.snapshot_ids,
+                group_ids=tuple(g.group_id for g in ev_groups), group_roles=roles,
+                reproduced_from=ev.reproduced_from, note=ev.note,
+                attempts=tuple(a for a in attempt_summaries if a.evidence_id == ev.evidence_id),
+            ))
 
         eids_by_gid = _group_eids(claim_analysis.groups, {sid: g.group_id for sid, g in group_by_sid.items()}, evidences)
         groups = tuple(
             GroupSummary(
-                group_id=g.group_id, anchor_snapshot_id=g.anchor_snapshot_id,
-                snapshot_ids=g.snapshot_ids, canonical_urls=g.canonical_urls,
-                member_kinds=g.member_kinds, role=g.role, evidence_ids=eids_by_gid[g.group_id],
+                group_id=g.group_id, anchor_snapshot_id=g.anchor_snapshot_id, snapshot_ids=g.snapshot_ids,
+                canonical_urls=g.canonical_urls, member_kinds=g.member_kinds, role=g.role, evidence_ids=eids_by_gid[g.group_id],
             )
             for g in claim_analysis.groups
         )
         has_evidence = bool(evidences)
         has_sourced = any(e.is_sourced and e.is_linked for e in evidences)
-        max_linked = (
-            max((e.level for e in evidences if e.is_linked), key=lambda lvl: _LEVEL_RANK[lvl])
-            if linked_ids else ""
-        )
+        max_linked = max((e.level for e in evidences if e.is_linked), key=lambda lvl: _LEVEL_RANK[lvl]) if linked_ids else ""
         conclusion = _derive_conclusion(
-            claim.status, has_evidence=has_evidence, has_sourced_evidence=has_sourced,
-            max_linked_level=max_linked,
+            claim.status, has_evidence=has_evidence, has_sourced_evidence=has_sourced, max_linked_level=max_linked,
             independent_group_count=claim_analysis.independent_group_count,
             contradicting_group_count=claim_analysis.contradicting_group_count,
         )
         unknowns = _build_unknowns(cid, claim.status, evidences, claim_analysis, recovery_summary)
-        claim_reports.append(
-            ClaimReport(
-                claim_id=cid, text=claim.text, status=claim.status, conclusion=conclusion,
-                has_evidence=has_evidence, has_sourced_evidence=has_sourced,
-                evidence_level=max_linked, evidence_ids=tuple(e.evidence_id for e in evidences),
-                linked_evidence_ids=tuple(sorted(linked_ids)),
-                supporting_evidence_ids=tuple(e.evidence_id for e in evidences if e.stance == "supporting"),
-                contradicting_evidence_ids=tuple(e.evidence_id for e in evidences if e.stance == "contradicting"),
-                unknown_evidence_ids=tuple(e.evidence_id for e in evidences if e.stance == "unknown"),
-                evidences=tuple(evidences), groups=groups,
-                group_summary=claim_analysis.to_summary_dict(), snapshot_ids=tuple(sorted(cited_sids)),
-                relations=tuple(
-                    r for r in claim_analysis.effective_relations()
-                    if r.from_snapshot in cited_sids and r.to_snapshot in cited_sids
-                ),
-                classifications=claim_analysis.classifications,
-                recovery=recovery_summary, unknowns=unknowns,
-            )
-        )
+        claim_reports.append(ClaimReport(
+            claim_id=cid, text=claim.text, status=claim.status, conclusion=conclusion,
+            has_evidence=has_evidence, has_sourced_evidence=has_sourced,
+            evidence_level=max_linked, evidence_ids=tuple(e.evidence_id for e in evidences),
+            linked_evidence_ids=tuple(sorted(linked_ids)),
+            supporting_evidence_ids=tuple(e.evidence_id for e in evidences if e.stance == "supporting"),
+            contradicting_evidence_ids=tuple(e.evidence_id for e in evidences if e.stance == "contradicting"),
+            unknown_evidence_ids=tuple(e.evidence_id for e in evidences if e.stance == "unknown"),
+            evidences=tuple(evidences), groups=groups,
+            group_summary=claim_analysis.to_summary_dict(), snapshot_ids=tuple(sorted(cited_sids)),
+            relations=tuple(r for r in claim_analysis.effective_relations() if r.from_snapshot in cited_sids and r.to_snapshot in cited_sids),
+            classifications=claim_analysis.classifications, recovery=recovery_summary, unknowns=unknowns,
+        ))
 
     # -- Source timeline (reverse-indexed claim/evidence lookups) -----------
     i5_claims = tuple(claim_reports)
@@ -762,9 +782,8 @@ def build_investigation_report(
             report_eids_by_gid.setdefault(gid, set()).add(ev.evidence_id)
     report_groups = tuple(
         GroupSummary(
-            group_id=g.group_id, anchor_snapshot_id=g.anchor_snapshot_id,
-            snapshot_ids=g.snapshot_ids, canonical_urls=g.canonical_urls,
-            member_kinds=g.member_kinds, role=g.role,
+            group_id=g.group_id, anchor_snapshot_id=g.anchor_snapshot_id, snapshot_ids=g.snapshot_ids,
+            canonical_urls=g.canonical_urls, member_kinds=g.member_kinds, role=g.role,
             evidence_ids=tuple(sorted(report_eids_by_gid.get(g.group_id, ()))),
         )
         for g in report_analysis.groups
@@ -772,18 +791,15 @@ def build_investigation_report(
     role_counts = {role: sum(1 for g in report_groups if g.role == role) for role in GROUP_ROLES}
     all_unknowns = tuple(u for c in i5_claims for u in c.unknowns)
     summary = ReportSummary(
-        total_claims=i1_summary.total_claims, verified=i1_summary.verified,
-        corroborated=i1_summary.corroborated, refuted=i1_summary.refuted,
-        unresolved=i1_summary.unresolved, unverified=i1_summary.unverified,
+        total_claims=i1_summary.total_claims, verified=i1_summary.verified, corroborated=i1_summary.corroborated,
+        refuted=i1_summary.refuted, unresolved=i1_summary.unresolved, unverified=i1_summary.unverified,
         affirmative_conclusions=i1_summary.verified + i1_summary.corroborated,
         claims_with_unknowns=sum(1 for c in i5_claims if c.unknowns),
         total_unknowns=len(all_unknowns), evidence_count=len(report.evidences),
         snapshot_count=len(timeline), article_count=report_analysis.article_count,
-        independent_group_count=role_counts["corroborating"],
-        origin_group_count=len(report_groups),
+        independent_group_count=role_counts["corroborating"], origin_group_count=len(report_groups),
         same_origin_copy_count=report_analysis.same_origin_copy_count,
-        contradicting_group_count=role_counts["contradicting"],
-        unknown_group_count=role_counts["unknown"],
+        contradicting_group_count=role_counts["contradicting"], unknown_group_count=role_counts["unknown"],
     )
     return InvestigationReportDocument(
         report_id=report.report_id, investigation_id=report.investigation_id,

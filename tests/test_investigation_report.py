@@ -403,39 +403,26 @@ def test_precomputed_report_and_claim_analyses_match_auto_computed() -> None:
     batch = _golden_batch(bundle)
     report = batch.to_report(report_id=REPORT_ID, generated_at=AS_OF)
     descs = [SourceDescriptor.from_fixture(f) for f in bundle.fixtures if f.snapshot is not None]
-    claim_rels = {
-        c.claim_id: analyze_report(report, claim_id=c.claim_id, descriptors=descs)
-        for c in report.claims
-    }
+    claim_rels = {c.claim_id: analyze_report(report, claim_id=c.claim_id, descriptors=descs) for c in report.claims}
     doc = build_investigation_report(
-        report, as_of=AS_OF, recovery=batch,
+        report, as_of=AS_OF, recovery=batch, fixtures=bundle.fixtures,
         relations=analyze_report(report, descriptors=descs), claim_relations=claim_rels,
-        fixtures=bundle.fixtures,
     )
     assert doc.to_canonical_bytes() == _golden_document().to_canonical_bytes()
 
 
 def test_single_claim_recovery_result_accepted() -> None:
-    batch = _golden_batch()
-    single = next(r for r in batch.results if r.claim.claim_id == "c-thin")
-    report = single.to_report(report_id="rep-single", generated_at=AS_OF)
-    doc = build_investigation_report(report, as_of=AS_OF, recovery=single)
-    assert doc.claims[0].recovery is not None
-    assert doc.claims[0].recovery.settled_rung == "secondary_quote"
+    single = next(r for r in _golden_batch().results if r.claim.claim_id == "c-thin")
+    doc = build_investigation_report(single.to_report(report_id="rep-single", generated_at=AS_OF), as_of=AS_OF, recovery=single)
+    assert doc.claims[0].recovery is not None and doc.claims[0].recovery.settled_rung == "secondary_quote"
     assert doc.claims[0].unknowns[0].reason == "insufficient_evidence"
 
 
 def test_refuted_claim_is_settled_but_not_affirmative() -> None:
-    snap = SourceSnapshot(
-        snapshot_id="snap-r", source_id="src-r", uri="https://r.fixture.invalid/x",
-        captured_at="2026-10-02T09:00:00Z", content_hash=sha256_digest(b"r"),
-    )
-    claim = Claim(claim_id="c-ref", investigation_id="inv-ref", text="False statement", status="refuted", evidence_ids=("ev-r",))
-    ev = Evidence(evidence_id="ev-r", claim_id="c-ref", level="E1", snapshot_ids=("snap-r",))
-    report = InvestigationReport(
-        report_id="rep-ref", investigation_id="inv-ref", request=_request(),
-        claims=(claim,), evidences=(ev,), snapshots=(snap,), generated_at=AS_OF,
-    )
+    snap = SourceSnapshot("snap-r", "src-r", "https://r.fixture.invalid/x", "2026-10-02T09:00:00Z", sha256_digest(b"r"))
+    claim = Claim("c-ref", "inv-ref", "False statement", "refuted", ("ev-r",))
+    ev = Evidence("ev-r", "c-ref", "E1", snapshot_ids=("snap-r",))
+    report = InvestigationReport("rep-ref", "inv-ref", _request(), (claim,), (ev,), (snap,), generated_at=AS_OF)
     doc = build_investigation_report(report, as_of=AS_OF)
     assert doc.claims[0].conclusion.is_settled is True and doc.claims[0].conclusion.is_affirmative is False
     assert doc.summary.affirmative_conclusions == 0
@@ -457,7 +444,6 @@ def test_empty_report_renders_valid_json_and_markdown() -> None:
 
 def test_input_order_permutations_produce_byte_identical_output() -> None:
     bundle = _golden_bundle()
-    batch = _golden_batch(bundle)
     rng = random.Random(1462)
     expected = _golden_document().to_canonical_bytes()
     for _ in range(5):
@@ -465,8 +451,7 @@ def test_input_order_permutations_produce_byte_identical_output() -> None:
         rng.shuffle(claims)
         rng.shuffle(fixtures)
         rng.shuffle(relations)
-        perm_bundle = replace(bundle, fixtures=tuple(fixtures), relations=tuple(relations))
-        perm_batch = _golden_batch(perm_bundle, claims=claims)
+        perm_batch = _golden_batch(replace(bundle, fixtures=tuple(fixtures), relations=tuple(relations)), claims=claims)
         assert perm_batch.results[0].claim.claim_id == claims[0].claim_id
         doc = build_report_from_recovery(perm_batch, report_id=REPORT_ID, as_of=AS_OF, fixtures=fixtures)
         assert doc.to_canonical_bytes() == expected
@@ -514,10 +499,7 @@ def test_scope_mismatched_precomputed_analyses_rejected() -> None:
 def test_recovery_mismatch_and_fixture_descriptor_conflict_rejected() -> None:
     bundle = _golden_bundle()
     batch = _golden_batch(bundle)
-    other_report = InvestigationReport(
-        report_id="rep-x", investigation_id="inv-i5-golden",
-        request=replace(_request(), request_id="req-other"), generated_at=AS_OF,
-    )
+    other_report = InvestigationReport("rep-x", "inv-i5-golden", replace(_request(), request_id="req-other"), generated_at=AS_OF)
     with pytest.raises(InvestigationReportError, match="request does not match"):
         build_investigation_report(other_report, as_of=AS_OF, recovery=batch)
 
@@ -538,14 +520,9 @@ def test_recovery_mismatch_and_fixture_descriptor_conflict_rejected() -> None:
     "2026-10-02T13:00:00", "2026-10-02T13:00:00+08:00", "２０２６-10-02T13:00:00Z",
 ])
 def test_invalid_as_of_rejected(bad_ts: str) -> None:
+    report = InvestigationReport("rep-ts", "inv-ts", _request(), generated_at=AS_OF)
     with pytest.raises(InvestigationReportError, match="YYYY-MM-DDTHH:MM:SSZ"):
-        build_investigation_report(
-            InvestigationReport(
-                report_id="rep-ts", investigation_id="inv-ts", request=_request(),
-                generated_at=AS_OF,
-            ),
-            as_of=bad_ts,
-        )
+        build_investigation_report(report, as_of=bad_ts)
 
 
 def test_dto_gates_block_unsourced_settled_or_missing_unknowns() -> None:
@@ -727,7 +704,6 @@ def test_deserialization_enforces_affirmative_group_thresholds_and_headlines() -
     live["group_summary"].update(independent_group_count=0, contradicting_group_count=1)
     with pytest.raises(InvestigationReportError, match="verified claim requires linked E3/E4 and zero contradicting"):
         InvestigationReportDocument.from_dict(verified)
-
     for headline in ("Verified", "  corroborated by one outlet"):
         spoof = json.loads(json.dumps(base))
         next(c for c in spoof["claims"] if c["claim_id"] == "c-thin")["conclusion"].update(headline=headline)
@@ -758,14 +734,14 @@ def test_evidence_e2_e4_and_group_summary_key_gates() -> None:
                     reproduced_from="sha256:bad", note="method")
 
     base = _golden_document().to_dict()
-    missing_key = json.loads(json.dumps(base))
-    del next(c for c in missing_key["claims"] if c["claim_id"] == "c-thin")["group_summary"]["unknown_group_count"]
-    with pytest.raises(InvestigationReportError, match="group_summary must contain exactly"):
-        InvestigationReportDocument.from_dict(missing_key)
-    bad_count = json.loads(json.dumps(base))
-    next(c for c in bad_count["claims"] if c["claim_id"] == "c-thin")["group_summary"]["article_count"] = 9
-    with pytest.raises(InvestigationReportError, match="do not match claim groups"):
-        InvestigationReportDocument.from_dict(bad_count)
+    for match, mutate in (
+        ("group_summary must contain exactly", lambda c: c["group_summary"].pop("unknown_group_count")),
+        ("do not match claim groups", lambda c: c["group_summary"].update(article_count=9)),
+    ):
+        data = json.loads(json.dumps(base))
+        mutate(next(c for c in data["claims"] if c["claim_id"] == "c-thin"))
+        with pytest.raises(InvestigationReportError, match=match):
+            InvestigationReportDocument.from_dict(data)
 
 
 def test_markdown_injection_neutralized_across_cells_headlines_and_failures() -> None:
@@ -782,14 +758,10 @@ def test_markdown_injection_neutralized_across_cells_headlines_and_failures() ->
     )
     single = next(r for r in batch.results if r.claim.claim_id == "c-thin")
     bad_reason = "http_404`\n<!-- injected -->"
-    fail_attempt = replace(
-        single.attempts[0], failure_reason=bad_reason,
-        failures=(replace(single.attempts[0].failures[0], failure_reason=bad_reason),),
-    )
+    fail_attempt = replace(single.attempts[0], failure_reason=bad_reason, failures=(replace(single.attempts[0].failures[0], failure_reason=bad_reason),))
     tampered = replace(
         single, request=report.request, evidences=(tampered_ev,),
-        claim=next(c for c in report.claims if c.claim_id == "c-thin"),
-        attempts=(fail_attempt, *single.attempts[1:]),
+        claim=next(c for c in report.claims if c.claim_id == "c-thin"), attempts=(fail_attempt, *single.attempts[1:]),
     )
     md = build_investigation_report(report, as_of=AS_OF, recovery=tampered, fixtures=bundle.fixtures).to_markdown()
     assert "<script>" not in md and "&lt;script&gt;" in md
@@ -899,7 +871,7 @@ def test_precomputed_analysis_role_tampering_rejected_with_and_without_descripto
         )
 
     with_descs = analyze_report(report, claim_id="c-contra", descriptors=descs)
-    with pytest.raises(InvestigationReportError, match="groups/roles or classifications disagree"):
+    with pytest.raises(InvestigationReportError, match="groups/roles, classifications, or relations disagree"):
         build_investigation_report(report, as_of=AS_OF, descriptors=descs, claim_relations={"c-contra": _forge(with_descs, "contradicting", "corroborating")})
     bare = analyze_report(report, claim_id="c-contra")
     with pytest.raises(InvestigationReportError, match="group roles disagree with bare-snapshot I4 derivation"):
@@ -950,17 +922,68 @@ def test_stale_bare_precomputed_analysis_after_withdrawing_corroborates_rejected
     old_report = _golden_batch().to_report(report_id=REPORT_ID, generated_at=AS_OF)
     stale_claim, stale_full = analyze_report(old_report, claim_id="c-corrob"), analyze_report(old_report)
     new_report = replace(old_report, relations=tuple(r for r in old_report.relations if r.relation_id != "rel-qb-qc"))
-
     with pytest.raises(InvestigationReportError):
         build_investigation_report(new_report, as_of=AS_OF)
     for kwargs in ({"claim_relations": {"c-corrob": stale_claim}}, {"relations": stale_full}):
         with pytest.raises(InvestigationReportError, match="stale or undeclared explicit relation rel-qb-qc"):
             build_investigation_report(new_report, as_of=AS_OF, **kwargs)  # type: ignore[arg-type]
-
     stripped = replace(stale_claim, relations=tuple(r for r in stale_claim.relations if r.relation_id != "rel-qb-qc"))
     with pytest.raises(InvestigationReportError, match="group roles disagree with bare-snapshot I4 derivation"):
         build_investigation_report(new_report, as_of=AS_OF, claim_relations={"c-corrob": stripped})
 
     auto = build_investigation_report(old_report, as_of=AS_OF)
     pre = build_investigation_report(old_report, as_of=AS_OF, relations=stale_full, claim_relations={"c-corrob": stale_claim})
+    assert pre.to_canonical_bytes() == auto.to_canonical_bytes()
+
+
+def test_bare_precomputed_split_same_hash_component_rejected() -> None:
+    digest = sha256_digest(b"<html>identical syndicated bytes</html>")
+    snaps = tuple(SourceSnapshot(f"s-{i}", f"src-{i}", f"https://s{i}.fixture.invalid/x", "2026-10-02T09:00:00Z", digest) for i in (1, 2))
+    rel = SourceRelation("rel-s1-s2", "s-1", "s-2", "corroborates", "independent")
+    report = InvestigationReport(
+        "rep-hash", "inv-hash", _request(), (Claim("c-hash", "inv-hash", "copied claim", "corroborated", ("ev-hash",)),),
+        (Evidence("ev-hash", "c-hash", "E2", snapshot_ids=("s-1", "s-2"), independence="independent"),), snaps, (rel,), generated_at=AS_OF,
+    )
+    split = RelationAnalysis(
+        article_count=2, independent_group_count=2, contradicting_group_count=0, unknown_group_count=0, same_origin_copy_count=0,
+        groups=tuple(SourceGroup(f"grp-s{i}", f"s-{i}", (f"s-{i}",), (), (), role="corroborating") for i in (1, 2)), relations=(rel,),
+    )
+    with pytest.raises(InvestigationReportError):
+        build_investigation_report(report, as_of=AS_OF)
+    with pytest.raises(InvestigationReportError, match="splits hard-origin component"):
+        build_investigation_report(report, as_of=AS_OF, relations=split, claim_relations={"c-hash": split})
+    merged = replace(split, groups=(replace(split.groups[0], snapshot_ids=("s-1", "s-2")),), independent_group_count=1, same_origin_copy_count=1)
+    with pytest.raises(InvestigationReportError, match="same-origin group carries corroborates"):
+        build_investigation_report(report, as_of=AS_OF, relations=merged, claim_relations={"c-hash": merged})
+
+
+def test_bare_precomputed_uncited_same_origin_contradiction_matches_auto() -> None:
+    bundle = _golden_bundle()
+    pair = _snap("snap-b-alias", "src-press-b", "secondary", "2026-10-02T10:20:00Z", "Mirror capture of outlet B.", "https://alias.fixture.invalid/b")
+    fixtures = (*bundle.fixtures, _captured("fx-b-alias", "secondary_quotation", "secondary_quote", "available", "E1", pair, "2026-10-02T10:20:00Z"))
+    rels = (*bundle.relations, SourceRelation("rel-alias-contra", "snap-b-alias", "snap-quote-c", "contradicts", "independent"))
+    kwargs = _recover_kwargs()
+    kwargs["target_urls_by_claim"] = {**kwargs["target_urls_by_claim"], "c-alias": (QB_URL, QC_URL, "https://alias.fixture.invalid/b")}
+    report = recover_request(
+        _request(), [*_claims(), Claim("c-alias", "inv-i5-golden", "Readiness cross-check")], bundle=replace(bundle, fixtures=fixtures, relations=rels), **kwargs,
+    ).to_report(report_id=REPORT_ID, generated_at=AS_OF)
+    auto = build_investigation_report(report, as_of=AS_OF)
+    pre = build_investigation_report(report, as_of=AS_OF, relations=analyze_report(report), claim_relations={"c-alias": analyze_report(report, claim_id="c-alias")})
+    assert pre.to_canonical_bytes() == auto.to_canonical_bytes()
+    assert _claims_by_id(auto)["c-alias"].group_summary["contradicting_group_count"] == 1
+
+
+def test_descriptor_declared_contradiction_precomputed_accepted() -> None:
+    bundle = _golden_bundle()
+    report = _golden_batch(bundle).to_report(report_id=REPORT_ID, generated_at=AS_OF)
+    descs = tuple(
+        SourceDescriptor.from_fixture(f).with_declaration(kind="contradiction", target="snap-nov")
+        if f.fixture_id == "fx-idx" else SourceDescriptor.from_fixture(f) for f in bundle.fixtures if f.snapshot is not None
+    )
+    auto = build_investigation_report(report, as_of=AS_OF, descriptors=descs)
+    pre = build_investigation_report(
+        report, as_of=AS_OF, descriptors=descs, relations=analyze_report(report, descriptors=descs),
+        claim_relations={"c-contra": analyze_report(report, claim_id="c-contra", descriptors=descs)},
+    )
+    assert any(r.relation_id.startswith("rel-i4-") for r in _claims_by_id(pre)["c-contra"].relations)
     assert pre.to_canonical_bytes() == auto.to_canonical_bytes()
