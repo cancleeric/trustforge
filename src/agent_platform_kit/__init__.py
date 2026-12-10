@@ -6,6 +6,9 @@ Phase 2（#1446）：分離 `ModelProvider`（complete / structured_output / usa
 `resolve_providers()` 組裝注入。
 Phase 3（#1447）：通用 event log、skill/policy catalog 注入、upgrade state machine、
 quota reservation 與 security decision contract；產品語意全部留在 app 層注入。
+Phase 6（#1444）：獨立於 app 版號的 kit semver、相容窗口判定與 contract surface 版本
+（`VERSION` / `__version__` / `CONTRACT_MAJOR` / `parse_semver` /
+`is_version_compatible` / `is_contract_compatible`）。
 
 邊界鐵則（由 tests/test_import_boundaries.py 強制）：
 - 本套件**不得** import 任何消費者 core 或 app 套件。
@@ -14,6 +17,14 @@ quota reservation 與 security decision contract；產品語意全部留在 app 
 """
 from __future__ import annotations
 
+from ._version import (
+    CONTRACT_MAJOR,
+    VERSION,
+    __version__,
+    is_contract_compatible,
+    is_version_compatible,
+    parse_semver,
+)
 from .budget import (
     BudgetGuard,
     FakeQuotaReservationProvider,
@@ -110,6 +121,7 @@ __all__ = [
     "BaseAgentRuntime",
     "BaseModelProvider",
     "BudgetGuard",
+    "CONTRACT_MAJOR",
     "CacheStore",
     "CatalogPolicyResolver",
     "CatalogSkillRegistry",
@@ -169,12 +181,17 @@ __all__ = [
     "TraceLevel",
     "UnpricedModelError",
     "UpgradeTransition",
+    "VERSION",
+    "__version__",
     "activation_transition",
     "coerce_policy_field",
     "compile_typed_policy",
     "decision_transition",
     "evaluate_security_decision",
+    "is_contract_compatible",
+    "is_version_compatible",
     "parse_json_text",
+    "parse_semver",
     "record_to_dict",
     "redact_policy_context",
     "redact_secrets",
