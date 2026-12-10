@@ -32,14 +32,19 @@ COMPATIBILITY_WINDOW_MINORS = 1
 
 CONTRACT_SURFACE_SCHEMA = "agent-platform-kit/contract-surface/v1"
 
-_SEMVER_PATTERN = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_SEMVER_PATTERN = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$",
+    re.ASCII,
+)
 
 
 def parse_semver(value: str) -> tuple[int, int, int]:
     """Parse a strict ``MAJOR.MINOR.PATCH`` semantic version.
 
-    Leading zeros, ``v`` prefixes, pre-release/build suffixes, and non-string
-    inputs are rejected with ``ValueError`` so dependency specs fail closed.
+    Surrounding whitespace is stripped (``.strip()``) before matching. Internal
+    whitespace, leading zeros, ``v`` prefixes, pre-release suffixes, build
+    metadata (``+...``), non-ASCII digits, and non-string inputs are rejected
+    with ``ValueError`` so dependency specs fail closed.
     """
     if not isinstance(value, str):
         raise ValueError(

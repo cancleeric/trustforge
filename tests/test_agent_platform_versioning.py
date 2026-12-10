@@ -21,10 +21,16 @@ import subprocess
 import sys
 import textwrap
 import typing
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+try:  # Python 3.14+ PEP 649 lazy annotations
+    import annotationlib
+except ImportError:  # pragma: no cover - Python 3.11-3.13
+    annotationlib = None  # type: ignore[assignment]
 
 import agent_platform_kit as kit
 from agent_platform_kit import _version
@@ -41,6 +47,7 @@ from trustforge import skills as app_skills
 from trustforge import upgrade_control, upgrade_state_machine
 from trustforge.composition_root import AppContext
 from trustforge.policy import compiler as policy_compiler
+from trustforge_core import contracts as core_contracts
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_PATH = ROOT / "tests" / "fixtures" / "agent_platform" / "kit_contract_surface_v1.json"
@@ -66,6 +73,11 @@ def _annotation_str(annotation: Any) -> str | None:
 def _json_value(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
+    if isinstance(value, Mapping):
+        return {
+            str(key): _json_value(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
     if isinstance(value, tuple):
         return [_json_value(item) for item in value]
     if isinstance(value, (set, frozenset)):
@@ -81,7 +93,11 @@ def _describe_signature(fn: Any) -> dict[str, Any]:
             "name": param.name,
             "kind": param.kind.name,
             "type": _annotation_str(param.annotation),
-            "required": param.default is inspect.Parameter.empty,
+            "required": (
+                param.default is inspect.Parameter.empty
+                and param.kind
+                not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            ),
         }
         if param.default is not inspect.Parameter.empty:
             item["default"] = _json_value(param.default)
@@ -104,7 +120,12 @@ def _describe_field(field: dataclasses.Field) -> dict[str, Any]:
         item["default"] = _json_value(field.default)
     if field.default_factory is not dataclasses.MISSING:
         factory = field.default_factory
-        item["default_factory"] = f"{factory.__module__}.{factory.__qualname__}"
+        qualname = getattr(factory, "__qualname__", None)
+        if qualname is not None:
+            module = getattr(factory, "__module__", "")
+            item["default_factory"] = f"{module}.{qualname}" if module else qualname
+        else:
+            item["default_factory"] = repr(factory)
     return item
 
 
@@ -120,6 +141,7 @@ def _describe_class(obj: type) -> dict[str, Any]:
         "kind": kind,
         "module": obj.__module__,
         "bases": [f"{b.__module__}.{b.__qualname__}" for b in obj.__bases__],
+        "own_init": "__init__" in obj.__dict__,
     }
     if getattr(obj, "_is_protocol", False):
         entry["protocol"] = True
@@ -128,7 +150,10 @@ def _describe_class(obj: type) -> dict[str, Any]:
         entry["frozen"] = bool(obj.__dataclass_params__.frozen)
         entry["fields"] = [_describe_field(f) for f in dataclasses.fields(obj)]
 
-    annotations = obj.__dict__.get("__annotations__", {})
+    if annotationlib is not None:
+        annotations = inspect.get_annotations(obj, format=annotationlib.Format.FORWARDREF)
+    else:
+        annotations = inspect.get_annotations(obj, eval_str=False)
     if annotations:
         entry["annotations"] = {
             key: _annotation_str(value) for key, value in sorted(annotations.items())
@@ -149,6 +174,7 @@ def _describe_class(obj: type) -> dict[str, Any]:
             members[name] = {
                 "kind": "property",
                 "type": _annotation_str(inspect.signature(raw.fget).return_annotation),
+                "writable": raw.fset is not None,
             }
         elif isinstance(raw, (staticmethod, classmethod)):
             members[name] = {
@@ -237,6 +263,10 @@ def _is_signature_breaking(old: dict[str, Any], new: dict[str, Any]) -> bool:
     new_pos = [p["name"] for p in new["params"] if p["kind"] in _POSITIONAL_KINDS]
     if new_pos[: len(old_pos)] != old_pos:
         return True
+    old_has_var_pos = any(p["kind"] == "VAR_POSITIONAL" for p in old["params"])
+    if old_has_var_pos and len(new_pos) > len(old_pos):
+        # Inserting before *args silently rebinds existing *args values.
+        return True
     for param in new["params"]:
         if param["name"] in old_params:
             continue
@@ -271,6 +301,18 @@ def _is_symbol_breaking(old: dict[str, Any], new: dict[str, Any]) -> bool:
     new_ann = new.get("annotations", {})
     if any(new_ann.get(k) != v for k, v in old_ann.items()):
         return True
+    if old.get("protocol") and (set(new_ann) - set(old_ann)):
+        # New Protocol attribute annotations break existing structural implementers.
+        return True
+    if not old.get("own_init", True) and new.get("own_init", True):
+        new_init = new.get("members", {}).get("__init__")
+        if new_init is not None and any(
+            p["required"]
+            for p in new_init["signature"]["params"]
+            if p["name"] != "self"
+        ):
+            # Adding a required __init__ arg breaks zero-arg construction.
+            return True
     old_attrs = old.get("attributes", {})
     new_attrs = new.get("attributes", {})
     if any(new_attrs.get(k, object()) != v for k, v in old_attrs.items()):
@@ -318,12 +360,24 @@ def _is_symbol_breaking(old: dict[str, Any], new: dict[str, Any]) -> bool:
         nm = new_members[name]
         if member["kind"] != nm["kind"]:
             return True
-        if member["kind"] == "property" and member["type"] != nm["type"]:
-            return True
-        if member["kind"] == "method" and _is_signature_breaking(
-            member["signature"], nm["signature"]
-        ):
-            return True
+        if member["kind"] == "property":
+            if member["type"] != nm["type"]:
+                return True
+            was_writable = member.get("writable", False)
+            is_writable = nm.get("writable", False)
+            if (was_writable and not is_writable) or (
+                old.get("protocol") and not was_writable and is_writable
+            ):
+                return True
+        if member["kind"] == "method":
+            if old.get("protocol"):
+                old_pnames = {p["name"] for p in member["signature"]["params"]}
+                new_pnames = {p["name"] for p in nm["signature"]["params"]}
+                if new_pnames - old_pnames:
+                    # New callers may pass the added arg to old implementations.
+                    return True
+            if _is_signature_breaking(member["signature"], nm["signature"]):
+                return True
     added = set(new_members) - set(old_members)
     if added and old.get("protocol"):
         # Adding a method to a structural Protocol breaks existing implementers.
@@ -356,6 +410,9 @@ def test_kit_version_is_independent_strict_semver_and_matches_contract_major():
     assert (major, minor, patch) == (1, 0, 0)
     assert major == kit.CONTRACT_MAJOR == 1
     assert _version.CONTRACT_SURFACE_SCHEMA == f"agent-platform-kit/contract-surface/v{major}"
+    assert kit.parse_semver is _version.parse_semver
+    assert kit.is_version_compatible is _version.is_version_compatible
+    assert kit.is_contract_compatible is _version.is_contract_compatible
     # The kit version module must not read or import any application version source.
     tree = (KIT_SRC / "_version.py").read_text(encoding="utf-8")
     assert "trustforge" not in tree
@@ -377,7 +434,23 @@ def test_parse_semver_valid(raw: str, expected: tuple[int, int, int]):
 
 @pytest.mark.parametrize(
     "raw",
-    ["", "1", "1.0", "01.0.0", "1.00.0", "v1.0.0", "1.0.0-alpha", "1.0.0+build", "1.0.0.0", None, 1.0],
+    [
+        "",
+        "1",
+        "1.0",
+        "01.0.0",
+        "1.00.0",
+        "v1.0.0",
+        "1.0.0-alpha",
+        "1.0.0+build",
+        "1.0.0.0",
+        "1. 0.0",
+        "1\u0660.0.0",  # Arabic-Indic zero
+        "1.0.\uff10",  # fullwidth zero
+        "\uff11.0.0",  # fullwidth one
+        None,
+        1.0,
+    ],
 )
 def test_parse_semver_rejects_malformed(raw: Any):
     with pytest.raises(ValueError, match="semantic version"):
@@ -523,6 +596,100 @@ def test_classify_surface_change_distinguishes_none_minor_and_major():
     assert classify_surface_change(base, constant_changed) == "major"
 
 
+def _mini_surface(**symbols: Any) -> dict[str, Any]:
+    return {
+        "exports": sorted(symbols),
+        "symbols": {name: _describe_symbol(obj) for name, obj in symbols.items()},
+    }
+
+
+def test_classify_surface_change_protocol_annotation_and_param_additions():
+    from typing import Protocol, runtime_checkable
+
+    @runtime_checkable
+    class ProviderV1(Protocol):
+        provider_id: str
+        def complete(self, prompt: str) -> str: ...
+
+    @runtime_checkable
+    class ProviderNewAttr(Protocol):
+        provider_id: str
+        timeout_sec: float
+        def complete(self, prompt: str) -> str: ...
+
+    @runtime_checkable
+    class ProviderNewKwarg(Protocol):
+        provider_id: str
+        def complete(self, prompt: str, *, trace_id: str | None = None) -> str: ...
+
+    assert classify_surface_change(_mini_surface(P=ProviderV1), _mini_surface(P=ProviderNewAttr)) == "major"
+    assert classify_surface_change(_mini_surface(P=ProviderV1), _mini_surface(P=ProviderNewKwarg)) == "major"
+
+    # Contrast: adding an optional kw-only arg to a concrete function is additive.
+    def fn_v1(prompt: str) -> str: return prompt
+    def fn_v2(prompt: str, *, trace_id: str | None = None) -> str: return prompt
+    assert classify_surface_change(_mini_surface(f=fn_v1), _mini_surface(f=fn_v2)) == "minor"
+
+    # Inserting a positional arg before *args silently rebinds existing *args values.
+    def var_v1(head: int, *rest: int) -> int: return head
+    def var_v2(head: int, extra: int = 0, *rest: int) -> int: return head
+    assert classify_surface_change(_mini_surface(f=var_v1), _mini_surface(f=var_v2)) == "major"
+
+
+def test_classify_surface_change_init_property_and_snapshot_robustness():
+    import functools
+
+    class RuntimeV1:
+        pass
+
+    class RuntimeRequiredInit:
+        def __init__(self, endpoint: str) -> None:
+            self.endpoint = endpoint
+
+    class RuntimeOptionalInit:
+        def __init__(self, endpoint: str = "") -> None:
+            self.endpoint = endpoint
+
+    assert classify_surface_change(_mini_surface(R=RuntimeV1), _mini_surface(R=RuntimeRequiredInit)) == "major"
+    assert classify_surface_change(_mini_surface(R=RuntimeV1), _mini_surface(R=RuntimeOptionalInit)) == "minor"
+
+    class BoxWritable:
+        @property
+        def value(self) -> int: return 1
+        @value.setter
+        def value(self, item: int) -> None: pass
+
+    class BoxReadOnly:
+        @property
+        def value(self) -> int: return 1
+
+    assert classify_surface_change(_mini_surface(B=BoxWritable), _mini_surface(B=BoxReadOnly)) == "major"
+    assert classify_surface_change(_mini_surface(B=BoxReadOnly), _mini_surface(B=BoxWritable)) == "minor"
+
+    # Classes without `from __future__ import annotations` (PEP 649 / plain) keep annotations.
+    # dont_inherit=True prevents this test module's future-annotations flag leaking into exec.
+    namespace: dict[str, Any] = {}
+    plain_code = compile(
+        "class Plain:\n    count: int\n    label: 'str'\n",
+        "<pep649-test>",
+        "exec",
+        dont_inherit=True,
+    )
+    exec(plain_code, namespace)
+    assert _describe_class(namespace["Plain"])["annotations"] == {"count": "int", "label": "str"}
+
+    # Mapping defaults are sorted recursively; partial default_factory never crashes.
+    assert _json_value({"b": 1, "a": {"d": 2, "c": 3}}) == {"a": {"c": 3, "d": 2}, "b": 1}
+    assert list(_json_value({"b": 1, "a": 2})) == ["a", "b"]
+
+    @dataclasses.dataclass
+    class WithPartial:
+        items: list = dataclasses.field(default_factory=functools.partial(list))
+
+    described = _describe_class(WithPartial)
+    assert described["fields"][0]["default_factory"] == "functools.partial(<class 'list'>)"
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # 3. Compatibility matrix: app re-export shims & runtime protocol parity
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -662,9 +829,18 @@ def test_app_reexport_shims_preserve_identity_and_signatures(
 
 
 def test_app_shim_all_declarations_do_not_shadow_kit_exports():
-    for module in (quota, upgrade_state_machine, execution_event_log):
-        for name in module.__all__:
-            assert hasattr(module, name)
+    for app_module, kit_module in (
+        (quota, kit_budget),
+        (upgrade_state_machine, kit_upgrade),
+        (execution_event_log, kit_events),
+    ):
+        assert app_module.__all__
+        for name in app_module.__all__:
+            assert hasattr(app_module, name)
+            if hasattr(kit_module, name):
+                assert getattr(app_module, name) is getattr(kit_module, name), (
+                    f"{app_module.__name__}.{name} shadows {kit_module.__name__}.{name}"
+                )
     assert ports.AgentRuntimeProvider is kit.AgentRuntime
     # Legacy app LLMProvider (complete(system, prompt) + classify_stance) intentionally
     # stays app-owned and distinct from the kit's Phase 1 text-only LLMProvider.
@@ -707,6 +883,68 @@ def test_compatibility_matrix_documented_in_runbook_matches_code():
         assert _version.is_version_compatible(required, actual) is expected
         row = f"| `{required}` | `{actual}` | {'Yes' if expected else 'No'} |"
         assert row in doc, f"runbook matrix missing or disagreeing row: {row}"
+    for app_module, kit_module, symbols in SHIM_MATRIX:
+        shim_row = f"| `{app_module.__name__}` | `{kit_module.__name__}` | {len(symbols)} |"
+        assert shim_row in doc, f"runbook shim count mismatch: {shim_row}"
+
+
+def test_core_kernel_contract_versions_reconciled_and_fail_closed():
+    # Authoritative core entry (trustforge_core.run_kernel) contract versions.
+    assert core_contracts.KERNEL_CONTRACT_VERSION == "2.2.0"
+    assert core_contracts.KERNEL_RESOLUTION_VERSION == "1.0.0"
+    core_contracts.require_supported_contract_version("2.2.0")
+    # The legacy trustforge.trust.kernel facade ("1.0.0") is NOT the core contract.
+    for bad in ("1.0.0", "2.1.0", "3.0.0", ""):
+        with pytest.raises(core_contracts.UnsupportedKernelContractVersion):
+            core_contracts.require_supported_contract_version(bad)
+
+    # The core version gate is verifiable in isolation without importing the app.
+    probe = textwrap.dedent(
+        """
+        import json
+        import sys
+
+        class _NoApp:
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == "trustforge" or fullname.startswith("trustforge."):
+                    raise ImportError(fullname)
+                return None
+
+        sys.meta_path.insert(0, _NoApp())
+        from trustforge_core import contracts
+
+        contracts.require_supported_contract_version(contracts.KERNEL_CONTRACT_VERSION)
+        try:
+            contracts.require_supported_contract_version("1.0.0")
+        except contracts.UnsupportedKernelContractVersion:
+            rejected = True
+        else:
+            rejected = False
+        assert rejected
+        print(json.dumps({
+            "kernel": contracts.KERNEL_CONTRACT_VERSION,
+            "resolution": contracts.KERNEL_RESOLUTION_VERSION,
+            "app_loaded": "trustforge" in sys.modules,
+        }))
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-P", "-c", probe],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(result.stdout) == {
+        "kernel": "2.2.0",
+        "resolution": "1.0.0",
+        "app_loaded": False,
+    }
+
+    doc = RUNBOOK_PATH.read_text(encoding="utf-8")
+    assert 'KERNEL_CONTRACT_VERSION = "2.2.0"' in doc
+    assert 'KERNEL_RESOLUTION_VERSION = "1.0.0"' in doc
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -733,10 +971,16 @@ def test_second_consumer_minimal_contract_runs_without_trustforge_or_core():
 
         from dataclasses import dataclass
         import agent_platform_kit as kit
-        from agent_platform_kit._version import is_contract_compatible, is_version_compatible
 
-        assert is_version_compatible("1.0.0")
-        assert is_contract_compatible(1)
+        assert kit.is_version_compatible("1.0.0")
+        assert kit.is_contract_compatible(1)
+
+        def _raises(exc_type, fn, *args, **kwargs):
+            try:
+                fn(*args, **kwargs)
+            except exc_type:
+                return True
+            return False
 
         @dataclass(frozen=True)
         class OpsPolicy:
@@ -754,12 +998,34 @@ def test_second_consumer_minimal_contract_runs_without_trustforge_or_core():
             guard=_guard,
         )
         assert compiled == OpsPolicy(max_items=3, enabled=True)
+        assert _raises(
+            ValueError,
+            kit.compile_typed_policy,
+            {"family": "ops", "approved": False, "policy": {"max_items": 3}},
+            schemas={"ops": OpsPolicy},
+            guard=_guard,
+        )
+        assert _raises(
+            ValueError,
+            kit.compile_typed_policy,
+            {"family": "ops", "approved": True, "policy": {"max_items": 3}},
+            schemas={"ops": OpsPolicy},
+        )
 
-        # 2. Skill catalog + registry (unknown skill fails closed to approval required).
-        catalog = kit.SkillCatalog([kit.SkillFamilySpec(name="ops", schema=OpsPolicy)])
-        skills = kit.CatalogSkillRegistry(catalog, {"channel.publish": "ops"})
+        # 2. Skill catalog validation + known/unknown approval requirements.
+        catalog = kit.SkillCatalog([
+            kit.SkillFamilySpec(name="ops", schema=OpsPolicy),
+            kit.SkillFamilySpec(name="ops_read", schema=OpsPolicy, requires_approval=False),
+        ])
+        catalog.validate_artifact({"family": "ops", "policy": {"max_items": 2}})
+        assert _raises(ValueError, catalog.validate_artifact, {"family": "ops", "policy": {"max_items": "two"}})
+        skills = kit.CatalogSkillRegistry(
+            catalog, {"channel.publish": "ops", "channel.read": "ops_read"}
+        )
         assert isinstance(skills, kit.SkillRegistry)
         assert skills.is_known("channel.publish") is True
+        assert skills.requires_approval("channel.publish") is True
+        assert skills.requires_approval("channel.read") is False
         assert skills.requires_approval("unknown.tool") is True
 
         # 3. Security gate (fail-closed on provider exception).
@@ -810,26 +1076,37 @@ def test_second_consumer_minimal_contract_runs_without_trustforge_or_core():
         # 6. Source connector envelope + generic execution event log + projector.
         class OpsSource:
             def fetch(self, request: kit.SourceRequest) -> kit.SourceResult:
-                return kit.SourceResult(records=[{"id": "m1", "q": request.query}], source_id="ops-inbox")
+                return kit.SourceResult(
+                    records=[{"id": "m1", "q": request.query, "limit": request.limit}],
+                    source_id="ops-inbox",
+                    metadata={"channel": request.parameters.get("channel", "")},
+                )
 
-        assert isinstance(OpsSource(), kit.SourceConnector)
+        source = OpsSource()
+        assert isinstance(source, kit.SourceConnector)
+        fetched = source.fetch(kit.SourceRequest(query="ops", parameters={"channel": "general"}, limit=1))
+        assert fetched.records == [{"id": "m1", "q": "ops", "limit": 1}]
+        assert fetched.source_id == "ops-inbox"
+        assert fetched.metadata == {"channel": "general"}
         log = kit.ExecutionEventLog(run_id=run.run_id, started_at="2026-12-10T00:00:00Z", budget_sec=30)
         log.append(ts="2026-12-10T00:00:01Z", elapsed_sec=1.0, tool="channel.publish", params={"token": "abc", "count": 3}, summary="ok")
         payload = json.loads(log.to_jsonl())
         assert payload["params"] == {"token": kit.REDACTED, "count": 3}
         assert set(payload) == {"ts", "elapsed_sec", "tool", "params", "summary"}
 
-        # 7. Upgrade lifecycle through activation and rollback.
+        # 7. Upgrade lifecycle through activation and rollback + illegal transitions.
         state = "draft"
         state = kit.review_transition("sandbox_ready").state
+        assert _raises(ValueError, kit.decision_transition, state, "approve")
         state = kit.sandbox_transition(state, True).state
         state = kit.decision_transition(state, "approve").state
+        assert _raises(ValueError, kit.rollback_transition, state)
         state = kit.activation_transition(state, True).state
         assert state == "activated"
         state = kit.rollback_transition(state).state
         assert state == "rolled_back"
 
-        # 8. Idempotency store port.
+        # 8. Idempotency store port (structural Protocol check; no kit base class).
         class MemoryIdempotency:
             def __init__(self): self._seen = set()
             def get(self, key: str): return b"1" if key in self._seen else None
@@ -865,78 +1142,220 @@ def test_second_consumer_minimal_contract_runs_without_trustforge_or_core():
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-def _resolve_agent_runtime_for_mode(mode: str, *, remote_runtime: kit.AgentRuntime | None = None):
-    """Reference composition-root switch: fail closed to in-app unless explicitly enabled."""
-    if mode == "brain_cloud" and remote_runtime is not None:
-        return ports.resolve_providers(runtime=remote_runtime, offline=True).runtime
-    # "in_app" / rollback / unknown mode → offline in-app composition root.
-    return ports.resolve_providers(offline=True).runtime
+def _resolve_agent_runtime_for_mode(
+    *,
+    explicit_runtime: kit.AgentRuntime | None = None,
+    brain_cloud_runtime: kit.AgentRuntime | None = None,
+    brain_cloud_healthy: bool = True,
+    kit_contract_major: int = kit.CONTRACT_MAJOR,
+    kernel_contract_version: str = core_contracts.KERNEL_CONTRACT_VERSION,
+    kernel_resolution_version: str = core_contracts.KERNEL_RESOLUTION_VERSION,
+) -> kit.AgentRuntime:
+    """Reference composition-root switch implementing runbook §4.2 precedence.
+
+    1. ``TRUSTFORGE_BRAIN_CLOUD_ROLLED_BACK=1`` forces in-app, overriding even
+       explicit remote injection.
+    2. Explicit runtime injection (``resolve_providers(runtime=...)``).
+    3. ``TRUSTFORGE_AGENT_RUNTIME_BACKEND=brain_cloud`` with matching kit
+       contract major, matching core kernel contract/resolution versions,
+       a configured runtime, and a passing health check.
+    4. Fail-closed in-app (offline ``NullAgentRuntime``).
+    """
+    in_app = ports.resolve_providers(offline=True).runtime
+    if os.environ.get("TRUSTFORGE_BRAIN_CLOUD_ROLLED_BACK", "").strip() == "1":
+        return in_app
+    if explicit_runtime is not None:
+        return explicit_runtime
+    backend = os.environ.get("TRUSTFORGE_AGENT_RUNTIME_BACKEND", "in_app").strip().lower()
+    if (
+        backend == "brain_cloud"
+        and brain_cloud_runtime is not None
+        and brain_cloud_healthy
+        and kit.is_contract_compatible(kit_contract_major)
+        and kernel_contract_version == core_contracts.KERNEL_CONTRACT_VERSION
+        and kernel_resolution_version == core_contracts.KERNEL_RESOLUTION_VERSION
+    ):
+        return brain_cloud_runtime
+    return in_app
 
 
-def test_rollback_from_remote_runtime_to_in_app_preserves_state_and_events(monkeypatch):
-    monkeypatch.delenv("TRUSTFORGE_AGENTCORE", raising=False)
-    monkeypatch.delenv("BEDROCK_MODEL_ID", raising=False)
+class _MemoryIdempotencyStore:
+    """Shared structural ``kit.IdempotencyStore`` with a side-effect audit log."""
 
-    # 1. Composition-root switch: unknown / invalid mode fails closed to in-app.
-    monkeypatch.setenv("TRUSTFORGE_RUNTIME_MODE", "unexpected-remote")
+    def __init__(self) -> None:
+        self._values: dict[str, bytes] = {}
+        self.side_effects: list[str] = []
+
+    def get(self, key: str) -> bytes | None:
+        return self._values.get(key)
+
+    def put_if_absent(self, key: str, value: bytes) -> bool:
+        if key in self._values:
+            return False
+        self._values[key] = value
+        return True
+
+
+@pytest.fixture
+def _clean_runtime_env(monkeypatch):
+    for key in (
+        "TRUSTFORGE_AGENTCORE",
+        "BEDROCK_MODEL_ID",
+        "TRUSTFORGE_BRAIN_CLOUD_ROLLED_BACK",
+        "TRUSTFORGE_AGENT_RUNTIME_BACKEND",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.mark.parametrize(
+    ("env", "kwargs", "expected"),
+    [
+        # Kill switch overrides explicit remote injection and env opt-in.
+        ({"TRUSTFORGE_BRAIN_CLOUD_ROLLED_BACK": "1"}, {"explicit_runtime": "remote"}, "in_app"),
+        (
+            {"TRUSTFORGE_BRAIN_CLOUD_ROLLED_BACK": "1", "TRUSTFORGE_AGENT_RUNTIME_BACKEND": "brain_cloud"},
+            {"brain_cloud_runtime": "remote"},
+            "in_app",
+        ),
+        # Explicit injection wins when kill switch is off.
+        ({}, {"explicit_runtime": "remote"}, "remote"),
+        # Env opt-in requires healthy remote + matching kit & kernel versions.
+        ({"TRUSTFORGE_AGENT_RUNTIME_BACKEND": "brain_cloud"}, {"brain_cloud_runtime": "remote"}, "remote"),
+        (
+            {"TRUSTFORGE_AGENT_RUNTIME_BACKEND": "brain_cloud"},
+            {"brain_cloud_runtime": "remote", "brain_cloud_healthy": False},
+            "in_app",
+        ),
+        (
+            {"TRUSTFORGE_AGENT_RUNTIME_BACKEND": "brain_cloud"},
+            {"brain_cloud_runtime": "remote", "kit_contract_major": 2},
+            "in_app",
+        ),
+        (
+            {"TRUSTFORGE_AGENT_RUNTIME_BACKEND": "brain_cloud"},
+            {"brain_cloud_runtime": "remote", "kernel_contract_version": "1.0.0"},
+            "in_app",
+        ),
+        (
+            {"TRUSTFORGE_AGENT_RUNTIME_BACKEND": "brain_cloud"},
+            {"brain_cloud_runtime": "remote", "kernel_resolution_version": "2.0.0"},
+            "in_app",
+        ),
+        ({"TRUSTFORGE_AGENT_RUNTIME_BACKEND": "brain_cloud"}, {"brain_cloud_runtime": None}, "in_app"),
+        # Unknown backend / default fails closed to in-app.
+        ({"TRUSTFORGE_AGENT_RUNTIME_BACKEND": "unexpected-remote"}, {"brain_cloud_runtime": "remote"}, "in_app"),
+        ({}, {"brain_cloud_runtime": "remote"}, "in_app"),
+    ],
+)
+def test_runtime_switch_precedence_and_fail_closed(
+    monkeypatch, _clean_runtime_env, env: dict[str, str], kwargs: dict[str, Any], expected: str
+):
+    monkeypatch.setenv("TRUSTFORGE_RUNTIME_MODE", "unexpected-mode")
     assert AppContext.from_env().mode == "offline"
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
     remote = ports.FakeAgentRuntimeProvider()
-    in_app = _resolve_agent_runtime_for_mode("unexpected-remote", remote_runtime=remote)
-    assert isinstance(in_app, kit.NullAgentRuntime)
-    assert isinstance(_resolve_agent_runtime_for_mode("in_app", remote_runtime=remote), kit.NullAgentRuntime)
-    assert _resolve_agent_runtime_for_mode("brain_cloud", remote_runtime=remote) is remote
+    resolved_kwargs = {
+        key: (remote if value == "remote" else value) for key, value in kwargs.items()
+    }
+    resolved = _resolve_agent_runtime_for_mode(**resolved_kwargs)
+    if expected == "remote":
+        assert resolved is remote
+    else:
+        assert isinstance(resolved, kit.NullAgentRuntime)
+        assert resolved is not remote
 
-    # 2. Canary run on remote runtime emits flat JSONL events and holds a quota reservation.
-    canary = _resolve_agent_runtime_for_mode("brain_cloud", remote_runtime=remote)
+
+def test_rollback_from_remote_runtime_to_in_app_preserves_state_and_events(
+    monkeypatch, _clean_runtime_env
+):
+    monkeypatch.setenv("TRUSTFORGE_AGENT_RUNTIME_BACKEND", "brain_cloud")
+    remote = ports.FakeAgentRuntimeProvider()
+    canary = _resolve_agent_runtime_for_mode(brain_cloud_runtime=remote)
+    assert canary is remote
+    guard = kit.InMemoryQuotaGuard(limit_micros=1_000_000)
+    idempotency = _MemoryIdempotencyStore()
+    assert isinstance(idempotency, kit.IdempotencyStore)
+
+    # 1. Reserve quota BEFORE start_run; gate side effects on the shared idempotency key.
+    settle_res_id = guard.reserve(400_000)
+    inflight_res_id = guard.reserve(500_000)
+    assert idempotency.put_if_absent("run-key-1", b"remote-started") is True
     session = canary.start_session({"run_scope": "canary-1"})
     run = canary.start_run(session, input={"prompt": "analyze"})
+    idempotency.side_effects.append("remote:run-key-1")
+
     log = kit.ExecutionEventLog(run_id=run.run_id, started_at="2026-12-10T01:00:00Z", budget_sec=60)
     log.append(
         ts="2026-12-10T01:00:01Z",
         elapsed_sec=1.25,
         tool="runtime.step",
-        params={"step": "collect", "authorization": "Bearer secret"},
+        params={"run_id": run.run_id, "step": "collect", "authorization": "Bearer secret"},
         summary="remote canary step",
     )
-    guard = kit.InMemoryQuotaGuard(limit_micros=1_000_000)
-    reservation_id = guard.reserve(500_000)
-    guard.mark_uncertain(reservation_id)
 
-    # 3. Rollback trigger: cancel/drain in-flight remote run, release uncertain quota,
-    #    flush events, and cut composition root back to in-app runtime.
+    # 2. Completed remote call settles within [0, reserved]; in-flight call becomes uncertain.
+    guard.mark_uncertain(settle_res_id)
+    guard.settle(settle_res_id, 300_000)
+    settled = guard.get(settle_res_id)
+    assert settled is not None and settled.state == "settled" and settled.settled_micros == 300_000
+    with pytest.raises(ValueError, match="invalid quota settlement"):
+        guard.settle(settle_res_id, 300_000)
+    guard.mark_uncertain(inflight_res_id)
+
+    # 3. Rollback trigger: kill switch overrides remote injection; cancel in-flight run,
+    #    release its uncertain reservation, and cut composition root back to in-app.
+    monkeypatch.setenv("TRUSTFORGE_BRAIN_CLOUD_ROLLED_BACK", "1")
     assert canary.cancel_run(run.run_id) is True
     assert remote.runs[run.run_id].status == "cancelled"
-    uncertain_res = guard.get(reservation_id)
+    uncertain_res = guard.get(inflight_res_id)
     assert uncertain_res is not None and uncertain_res.state == "uncertain"
     assert uncertain_res.can_settle(-1) is False
-    assert uncertain_res.can_settle(500_001) is False  # over-reservation blocked
-    guard.release(reservation_id)
-    assert guard.get(reservation_id).state == "released"
+    assert uncertain_res.can_settle(500_001) is False
+    guard.release(inflight_res_id)
+    assert guard.get(inflight_res_id).state == "released"
     with pytest.raises(ValueError, match="invalid quota settlement"):
-        guard.settle(reservation_id, 100)  # released reservation cannot be settled
+        guard.settle(inflight_res_id, 100)
 
-    rolled_back = _resolve_agent_runtime_for_mode("in_app", remote_runtime=remote)
+    rolled_back = _resolve_agent_runtime_for_mode(explicit_runtime=remote)
     assert isinstance(rolled_back, kit.NullAgentRuntime)
+
+    # 4. Replaying the original idempotency key must not duplicate remote side effects.
+    assert idempotency.put_if_absent("run-key-1", b"in-app-retry") is False
+    assert idempotency.get("run-key-1") == b"remote-started"
+
+    # 5. Resume remaining work on in-app runtime under a new step key with run lineage.
+    assert idempotency.put_if_absent("run-key-2", b"in-app-resumed") is True
     local_session = rolled_back.start_session({"run_scope": "canary-1", "resumed_from": run.run_id})
-    local_run = rolled_back.start_run(local_session, input={"prompt": "analyze"})
+    local_run = rolled_back.start_run(local_session, input={"prompt": "analyze", "resumed_from": run.run_id})
+    idempotency.side_effects.append("in-app:run-key-2")
     log.append(
         ts="2026-12-10T01:00:03Z",
         elapsed_sec=3.0,
         tool="runtime.step",
-        params={"step": "collect", "runtime": rolled_back.runtime_id},
+        params={
+            "run_id": local_run.run_id,
+            "resumed_from": run.run_id,
+            "step": "collect",
+            "runtime": rolled_back.runtime_id,
+        },
         summary="in-app resumed step",
     )
 
-    # 4. Post-rollback invariants: remote receives no new runs; JSONL schema is identical.
+    # 6. Post-rollback invariants: no duplicate effects, no new remote runs, identical JSONL schema.
+    assert idempotency.side_effects == ["remote:run-key-1", "in-app:run-key-2"]
     assert len(remote.runs) == 1
     events = [json.loads(line) for line in log.to_jsonl().splitlines()]
     assert len(events) == 2
     for event in events:
         assert set(event) == {"ts", "elapsed_sec", "tool", "params", "summary"}
+    assert events[0]["params"]["run_id"] == run.run_id
     assert events[0]["params"]["authorization"] == kit.REDACTED
+    assert events[1]["params"]["run_id"] == local_run.run_id
+    assert events[1]["params"]["resumed_from"] == run.run_id
     assert events[1]["params"]["runtime"] == "null"
 
-    # 5. Governance + security stay fail-closed across the cutover.
+    # 7. Governance + security stay fail-closed across the cutover.
     assert kit.rollback_transition("activated") == kit.UpgradeTransition(
         state="rolled_back", payload={"previous_state": "activated"}
     )
