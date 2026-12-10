@@ -64,9 +64,10 @@ CONTRACT_SURFACE_SCHEMA = "agent-platform-kit/contract-surface/v1"
 
 - **dataclass**：`frozen`、欄位名稱、型別註記、是否必填、`init`、`kw_only`、預設值與 `default_factory`（支援 `functools.partial` 等無 `__qualname__` 工廠）。
 - **Protocol / 類別 / 例外**：繼承基底、`runtime_checkable`、`own_init`（是否有自訂建構子）、
-  類別註記（以 `inspect.get_annotations(..., format=Format.FORWARDREF)` 相容 Python 3.14 PEP 649）、
-  類別屬性、`__init__` 與所有公共方法簽名（參數名稱、kind、型別、預設值、回傳型別）及
-  property 型別與 `writable`。
+  類別註記（以 `inspect.get_annotations(..., format=Format.FORWARDREF)` 相容 Python 3.14 PEP 649，
+  泛型／聯合／`Literal` 保留完整結構不塌縮）、類別屬性、`__init__` 與所有公共方法簽名
+  （含 `__call__` / `__enter__` / `__exit__` / `__iter__` / `__getitem__` 等公共協定 dunder 白名單；
+  參數名稱、kind、型別、預設值、回傳型別）及 property 型別與 `writable`。
 - **函式**：完整參數與回傳簽名（含向後相容保留的參數）。
 - **`Literal` 型別別名與常數**：完整取值集合；`Mapping` 預設值遞迴排序序列化。
 

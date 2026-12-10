@@ -60,6 +60,23 @@ KIT_SRC = ROOT / "src" / "agent_platform_kit"
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+_PUBLIC_PROTOCOL_DUNDERS = frozenset({
+    "__call__",
+    "__enter__",
+    "__exit__",
+    "__aenter__",
+    "__aexit__",
+    "__aiter__",
+    "__anext__",
+    "__iter__",
+    "__next__",
+    "__getitem__",
+    "__setitem__",
+    "__contains__",
+    "__len__",
+})
+
+
 def _annotation_str(annotation: Any) -> str | None:
     if annotation is inspect.Parameter.empty or annotation is inspect.Signature.empty:
         return None
@@ -67,7 +84,18 @@ def _annotation_str(annotation: Any) -> str | None:
         return annotation
     if annotation is type(None):
         return "None"
-    return getattr(annotation, "__name__", None) or str(annotation)
+    if isinstance(annotation, type):
+        if annotation.__module__ == "builtins":
+            return annotation.__name__
+        return f"{annotation.__module__}.{annotation.__qualname__}"
+    # GenericAlias, UnionType, Literal, ForwardRef, etc. must not collapse to __name__.
+    return str(annotation)
+
+
+def _get_signature(fn: Any) -> inspect.Signature:
+    if annotationlib is not None:
+        return inspect.signature(fn, annotation_format=annotationlib.Format.FORWARDREF)
+    return inspect.signature(fn, eval_str=False)
 
 
 def _json_value(value: Any) -> Any:
@@ -86,7 +114,7 @@ def _json_value(value: Any) -> Any:
 
 
 def _describe_signature(fn: Any) -> dict[str, Any]:
-    sig = inspect.signature(fn)
+    sig = _get_signature(fn)
     params: list[dict[str, Any]] = []
     for param in sig.parameters.values():
         item: dict[str, Any] = {
@@ -168,12 +196,12 @@ def _describe_class(obj: type) -> dict[str, Any]:
                 "signature": _describe_signature(raw),
             }
             continue
-        if name.startswith("_"):
+        if name.startswith("_") and name not in _PUBLIC_PROTOCOL_DUNDERS:
             continue
         if isinstance(raw, property):
             members[name] = {
                 "kind": "property",
-                "type": _annotation_str(inspect.signature(raw.fget).return_annotation),
+                "type": _annotation_str(_get_signature(raw.fget).return_annotation),
                 "writable": raw.fset is not None,
             }
         elif isinstance(raw, (staticmethod, classmethod)):
@@ -688,6 +716,94 @@ def test_classify_surface_change_init_property_and_snapshot_robustness():
 
     described = _describe_class(WithPartial)
     assert described["fields"][0]["default_factory"] == "functools.partial(<class 'list'>)"
+
+
+def test_classify_surface_change_non_future_generic_union_and_literal_annotations():
+    def _compile_fn(signature: str) -> Any:
+        code = compile(
+            f"from typing import Literal\n\ndef f({signature}):\n    return None\n",
+            "<pep649-fn>",
+            "exec",
+            dont_inherit=True,
+        )
+        ns: dict[str, Any] = {}
+        exec(code, ns)
+        return ns["f"]
+
+    base_fn = _compile_fn(
+        "items: list[int], mode: Literal['text', 'json'] = 'text', "
+        "count: int | None = None"
+    )
+    params = _describe_signature(base_fn)["params"]
+    assert params[0]["type"] == "list[int]"
+    assert "Literal" in params[1]["type"] and "text" in params[1]["type"] and "json" in params[1]["type"]
+    assert params[2]["type"] == "int | None"
+
+    variants = [
+        _compile_fn(
+            "items: list[str], mode: Literal['text', 'json'] = 'text', "
+            "count: int | None = None"
+        ),
+        _compile_fn(
+            "items: list[int], mode: Literal['text'] = 'text', "
+            "count: int | None = None"
+        ),
+        _compile_fn(
+            "items: list[int], mode: Literal['text', 'json'] = 'text', "
+            "count: str | None = None"
+        ),
+    ]
+    for variant in variants:
+        assert classify_surface_change(_mini_surface(f=base_fn), _mini_surface(f=variant)) == "major"
+
+    def _compile_box(item_type: str) -> type:
+        code = compile(
+            f"class Box:\n    items: list[{item_type}]\n",
+            "<pep649-box>",
+            "exec",
+            dont_inherit=True,
+        )
+        ns: dict[str, Any] = {}
+        exec(code, ns)
+        return ns["Box"]
+
+    assert _describe_class(_compile_box("int"))["annotations"] == {"items": "list[int]"}
+    assert classify_surface_change(
+        _mini_surface(Box=_compile_box("int")), _mini_surface(Box=_compile_box("str"))
+    ) == "major"
+
+
+def test_classify_surface_change_public_protocol_dunders():
+    from typing import Protocol, runtime_checkable
+
+    @runtime_checkable
+    class CallableV1(Protocol):
+        def run(self) -> str: ...
+
+    @runtime_checkable
+    class CallableV2(Protocol):
+        def run(self) -> str: ...
+        def __call__(self) -> str: ...
+
+    assert "__call__" in _describe_class(CallableV2)["members"]
+    assert classify_surface_change(_mini_surface(P=CallableV1), _mini_surface(P=CallableV2)) == "major"
+
+    class CtxV1:
+        def __enter__(self) -> "CtxV1": return self
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None: pass
+
+    class CtxV2:
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None: pass
+
+    assert "__enter__" in _describe_class(CtxV1)["members"]
+    assert classify_surface_change(_mini_surface(C=CtxV1), _mini_surface(C=CtxV2)) == "major"
+
+    # Existing kit contracts define none of these dunders directly: snapshot stays identical.
+    locked = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    assert extract_public_surface() == {
+        "exports": locked["exports"],
+        "symbols": locked["symbols"],
+    }
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
