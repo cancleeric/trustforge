@@ -63,7 +63,7 @@ A management review may conclude only one of:
 - `ready for controlled implementation planning`
 - `not ready`
 
-It must not state prohibited claims (`certified`, `compliant`, `conformant`, or effective) unless separately approved by the required reviewers with commit-bound evidence.
+It must not state certified, compliant, conformant, or effective unless separately approved by the required reviewers with commit-bound evidence.
 
 ## Management Review Record MR-2026-001 (readiness exercise, 2026-12-09)
 

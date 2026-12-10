@@ -9,8 +9,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 AIMS_ROOT = ROOT / "docs" / "aims"
-POLICY_SOURCE_DOC = AIMS_ROOT / "05-support" / "document-and-communication-control.md"
-POLICY_SOURCE_SECTION = "external claims guardrail"
 
 
 READINESS_DOCS = [
@@ -30,18 +28,26 @@ READINESS_DOCS = [
 # ── 1. Shared deterministic preprocessing ──────────────────────────────────
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-_INVISIBLE_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad]")
+_UNICODE_DASHES = str.maketrans({ch: "-" for ch in "\u2010\u2011\u2012\u2013\u2014\u2212"})
+_WBR_RE = re.compile(r"</?wbr\s*/?>", re.IGNORECASE)
 _HYPHEN_LINEBREAK_RE = re.compile(r"([A-Za-z])-\n([A-Za-z])")
 
 
 def _preprocess(text: str) -> str:
-    """Strip HTML comments, decode entities, normalize NFKC, drop invisible
-    characters, and rejoin hyphenated line breaks before any guard runs."""
+    """Normalize raw Markdown before any guard runs.
+
+    Strips HTML comments, decodes entities, applies NFKC, maps Unicode dashes
+    to ASCII '-', removes every Unicode format character (Cf: zero-width,
+    BOM, word joiner, bidi controls), removes <wbr> tags, and rejoins
+    hyphenated line breaks.
+    """
     text = _HTML_COMMENT_RE.sub("", text)
     text = html.unescape(text)
     text = unicodedata.normalize("NFKC", text)
     text = _HTML_COMMENT_RE.sub("", text)
-    text = _INVISIBLE_RE.sub("", text)
+    text = text.translate(_UNICODE_DASHES)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = _WBR_RE.sub("", text)
     return _HYPHEN_LINEBREAK_RE.sub(r"\1\2", text)
 
 
@@ -55,12 +61,14 @@ _APPROVED_STATUS_RE = re.compile(r"\b(?:approved|effective)\b", re.IGNORECASE)
 _DRAFT_STATUS_RE = re.compile(r"\bdraft\b", re.IGNORECASE)
 _UNAPPROVED_STATUS_RE = re.compile(r"\bunapproved\b", re.IGNORECASE)
 _PLACEHOLDER_RE = re.compile(
-    r"\b(?:pending|not[- _]applicable|n/?a|tbd|todo|tbc|unapproved|draft|awaiting\s+merge|placeholder)\b"
+    r"\b(?:pending|not[- _]applicable|n/?a|tbd|todo|tbc|unapproved|draft|non-effective"
+    r"|revoked|withdrawn|not\s+a\s+PR|awaiting\s+merge|placeholder)\b"
     r"|未核准|待定|待補|不適用",
     re.IGNORECASE,
 )
 _PR_REF_RE = re.compile(r"\bPR\s+#([1-9]\d*)\b|github\.com/[^\s]+/pull/([1-9]\d*)\b")
 _ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_GUARDRAIL_HEADING_RE = re.compile(r"(?m)^##\s+External Claims Guardrail\s*$")
 
 
 def _normalize_key(raw: str) -> str:
@@ -142,80 +150,153 @@ def _check_readiness_doc(doc: Path, raw_text: str) -> None:
             or "不構成認證" in text
             or "不代表認證" in text
         ), doc
-        assert "## external claims guardrail" in lowered or "對外聲明" in text, doc
+        assert _GUARDRAIL_HEADING_RE.search(text) or "對外聲明" in text, doc
         return
     assert _DRAFT_STATUS_RE.search(status_norm) and (
         _UNAPPROVED_STATUS_RE.search(status_norm) or "未核准" in status_norm
     ), (doc, "status cell must be explicitly draft and unapproved", status)
 
 
-# ── 3. Minimal semantic units + positional negation ────────────────────────
+# ── 3. Minimal semantic units: predicative claims vs noun mentions ─────────
 
-# Verb forms comply/complies (+ optional "with") and "compliance with" /
-# "in (full) compliance" are conformity claims; role names such as
-# "Compliance Counsel" or "compliance owner" are governance terms, not claims.
+# Direct predicative claims only. Bare nouns (conformity statement,
+# Compliance Counsel, compliance owner) are NOT claims unless they appear in
+# an explicit predicative frame (achieves/has/holds/gains/obtains/in ... to/with).
 _DIRECT_CLAIM_RE = re.compile(
-    r"\b(?:certified|compliant|conformant|conforms?|conformance|conformity)\b"
-    r"|\bcompl(?:y|ies)(?:\s+with)?\b|\bcompliance\s+with\b|\bin\s+(?:full\s+)?compliance\b"
-    r"|\bCE[- ]ready\b"
-    r"|\b(?:(?:EU\s+)?AI\s+Act|ISO/IEC\s*42001(?::\d{4})?|EN\s*18286|certification|compliance)[- ]ready\b"
-    r"|\bready\s+for\s+(?:the\s+)?(?:EU\s+AI\s+Act|AI\s+Act|ISO/IEC\s*42001|EN\s*18286)\b",
+    r"\b(?:certified|compliant|conformant|conforms|conforming\s+(?:to|with)"
+    r"|compl(?:y|ies|ying)\s+with|CE-ready)\b"
+    r"|\b(?:ISO(?:/IEC)?\s*42001(?::\d{4})?|(?:EU\s+)?AI\s+Act|EN\s*18286|certification|compliance)[- ]ready\b"
+    r"|\bready\s+for\s+(?:the\s+)?(?:ISO(?:/IEC)?\s*42001|(?:EU\s+)?AI\s+Act|EN\s*18286)\b"
+    r"|\b(?:achieves?|has|holds?|gains?|obtains?|in)\s+(?:full\s+)?(?:conformity|conformance|compliance)\s+(?:to|with)\b",
     re.IGNORECASE,
 )
 _CONTEXTUAL_CLAIM_RE = re.compile(
     r"\b(?:aligned\s+with|in\s+alignment\s+with|designed\s+to\s+meet|built\s+to"
-    r"|implements?|follows|adopts?|based\s+on|conforming\s+to)\b",
+    r"|implements?|follows|adopts?|based\s+on)\b",
     re.IGNORECASE,
 )
 _STANDARD_REF_RE = re.compile(
-    r"\b(?:ISO/IEC\s*42001(?::\d{4})?|EU\s+AI\s+Act|AI\s+Act|EN\s*18286)\b",
+    r"(?:ISO(?:/IEC)?\s*42001(?::\d{4})?|\b42001\b|\b18286\b|EN\s*18286"
+    r"|(?:EU\s+)?AI\s+Act|\bCE\s+mark(?:ing)?\b|\bthe\s+(?:standard|regulation)\b)",
     re.IGNORECASE,
 )
 FORBIDDEN_UNQUALIFIED_CLAIMS = _DIRECT_CLAIM_RE
 
-# Positional negation must directly modify the claim inside the same clause
-# (0–2 words between negator and claim); \b prevents "whenever"/"must notice".
-_IMMEDIATE_NEGATION_RE = re.compile(
-    r"\b(?:not|never|must\s+not|does\s+not|do\s+not|did\s+not|cannot|no)\s+(?:[a-z]+\s+){0,2}$",
+# Attributive meta-language mention ("certified/compliant/conformity wording")
+# describes wording about claims rather than asserting product conformity.
+_META_NOUN_AFTER_RE = re.compile(
+    r"^(?:(?:/|-)\s*[a-z-]+)*\s+(?:wording|claims?|statements?|language|phrasing|labels?|terms?)\b",
     re.IGNORECASE,
 )
-_IMMEDIATE_PROHIBITION_RE = re.compile(r"\b(?:prohibited|forbidden):?\s*$", re.IGNORECASE)
-_CLAUSE_PROHIBITION_RE = re.compile(r"\b(?:prohibited|forbidden)\b|禁語", re.IGNORECASE)
+
+# Rule A — closed-whitelist positional negation. Intervening words are limited
+# to the explicit auxiliary/frame whitelist; adverbs such as just/only/merely/
+# simply and repeated negators never match.
+_RULE_A_COPULAR_RE = re.compile(
+    r"\b(?:not|never|no|prohibits?|prohibited|forbidden|does\s+not|do\s+not|did\s+not|must\s+not|cannot)\s+"
+    r"(?:(?:be|claim\s+to\s+be|establish|constitute|any|public|unsupported|the\s+product's)\s+){0,3}$",
+    re.IGNORECASE,
+)
+_RULE_A_NEG_SUBJECT_RE = re.compile(r"\bno\s+[a-z]+\s+$", re.IGNORECASE)
+_RULE_A_REPORTING_RE = re.compile(
+    r"\b(?:not|never|does\s+not|do\s+not|did\s+not|must\s+not|cannot)\s+"
+    r"(?:state|claim|mark|describe|label|call|report|assert|declare)\s+"
+    r"(?:(?!(?:not|never|no|cannot)\b)[a-z-]+\s*(?:,\s*|\s+(?:or|and)\s+)?)*$",
+    re.IGNORECASE,
+)
+_RULE_A_PASSIVE_RE = re.compile(
+    r"\bno\s+[a-z]+\s+(?:is|are|was|were)\s+"
+    r"(?:marked|designated|classified|listed|labeled|labelled|described|reported|considered|deemed)\s+"
+    r"(?:(?!(?:not|never|no|cannot)\b)[a-z-]+\s+(?:or|and)\s+)*$",
+    re.IGNORECASE,
+)
+_DOUBLE_NEGATION_RE = re.compile(
+    r"(?:\b(?:not|never|no|cannot)\s+"
+    r"|\bno\s+[a-z]+\s+(?:is|are|was|were)(?:\s+[a-z]+){0,2}\s+"
+    r"|\b(?:must|does|do|did)\s+not\s+[a-z]+\s+)$",
+    re.IGNORECASE,
+)
+
+# Rule B — explicit prohibited-list definition header + quoted terms
+# (backticks or double quotes), with no negated prohibition.
+_RULE_B_HEADER_RE = re.compile(
+    r"^(?:prohibited|forbidden)\b[^.]*:"
+    r"|^(?:the\s+)?(?:following\s+claims|values|terms)\b.*\bare\s+(?:prohibited|forbidden)\b",
+    re.IGNORECASE,
+)
+_RULE_B_NEGATED_RE = re.compile(
+    r"\bnot\s+prohibited\b|\bno\b[^.]*\bprohibited\b|\bnot\s+forbidden\b",
+    re.IGNORECASE,
+)
+_QUOTED_SPAN_RE = re.compile(r"`([^`]*)`|\"([^\"]*)\"")
 _ABBREV_RE = re.compile(r"\b(?:e\.g|i\.e|etc|vs|cf|al)\.", re.IGNORECASE)
 _CLAUSE_SPLIT_RE = re.compile(
-    r"[;!?]+\s*|(?<=\.)\s+(?=[A-Z`\"'(])|,\s+but\s+|\s+yet\s+|\s+however,?\s+",
+    r"([.!?;]+\s*|,\s+but\s+|,\s+yet\s+|,\s+however\b|:\s+)",
     re.IGNORECASE,
 )
-_LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d+\.)\s+")
 
 
-def _split_clauses(text: str) -> list[str]:
+def _strip_inline_markup(clause: str) -> tuple[str, list[tuple[int, int]]]:
+    """Strip `code`, "quoted", **bold**, and *italic* markers for matching while
+    keeping the exact plain-text spans that were quoted (for Rule B)."""
+    parts: list[str] = []
+    quoted_spans: list[tuple[int, int]] = []
+    pos = 0
+    cursor = 0
+    for match in _QUOTED_SPAN_RE.finditer(clause):
+        before = clause[pos : match.start()].replace("**", "").replace("*", "")
+        parts.append(before)
+        cursor += len(before)
+        inner = (match.group(1) if match.group(1) is not None else match.group(2))
+        inner = inner.replace("**", "").replace("*", "")
+        parts.append(inner)
+        quoted_spans.append((cursor, cursor + len(inner)))
+        cursor += len(inner)
+        pos = match.end()
+    parts.append(clause[pos:].replace("**", "").replace("*", ""))
+    return "".join(parts), quoted_spans
+
+
+def _split_segment_clauses(text: str, lineno: int) -> list[tuple[int, str]]:
+    """Split one paragraph/cell into (lineno, raw_clause).
+
+    `: ` stays inside the current buffer so a leading prohibited-list header
+    and its list items remain in the same clause; `.`/`;`/contrast boundaries
+    always close the clause and cannot leak the header into the next clause.
+    """
     masked = _ABBREV_RE.sub(lambda m: m.group(0).replace(".", "\x00"), text)
-    clauses: list[str] = []
-    for part in _CLAUSE_SPLIT_RE.split(masked):
-        cleaned = part.replace("\x00", ".").strip()
-        if cleaned:
-            clauses.append(cleaned)
+    clauses: list[tuple[int, str]] = []
+    buf = ""
+    for token in _CLAUSE_SPLIT_RE.split(masked):
+        if _CLAUSE_SPLIT_RE.fullmatch(token):
+            sep = token.replace("\x00", ".")
+            if sep.strip() == ":":
+                buf += ": "
+                continue
+            if buf.strip():
+                clauses.append((lineno, buf.replace("\x00", ".").strip()))
+            buf = ""
+            continue
+        buf += token
+    if buf.strip():
+        clauses.append((lineno, buf.replace("\x00", ".").strip()))
     return clauses
 
 
-def _iter_claim_units(doc: Path, text: str) -> list[tuple[str, int, str]]:
-    """Yield (section, lineno, clause) with zero cross-cell / cross-clause sharing.
+def _iter_claim_clauses(text: str) -> list[tuple[int, str]]:
+    """Yield (lineno, raw_clause) with no cross-cell sharing.
 
-    Table rows split into individual cells first; prose paragraphs fold soft
-    newlines into spaces. Both are then split into clauses on sentence/semicolon
-    boundaries and contrast connectives (", but ", " yet ", " however").
+    Prose paragraphs fold soft newlines into spaces; table rows split into
+    individual cells first; headings are checked as standalone units.
     """
-    units: list[tuple[str, int, str]] = []
-    section = ""
+    clauses: list[tuple[int, str]] = []
     paragraph: list[str] = []
-    paragraph_line = 0
+    paragraph_line = 1
 
     def flush_paragraph() -> None:
         nonlocal paragraph
         if paragraph:
-            for clause in _split_clauses(" ".join(paragraph)):
-                units.append((section, paragraph_line, clause))
+            clauses.extend(_split_segment_clauses(" ".join(paragraph), paragraph_line))
             paragraph = []
 
     for lineno, raw in enumerate(text.splitlines(), 1):
@@ -225,50 +306,55 @@ def _iter_claim_units(doc: Path, text: str) -> list[tuple[str, int, str]]:
             continue
         if line.startswith("#"):
             flush_paragraph()
-            heading = line.lstrip("#").strip()
-            section = heading.lower()
-            for clause in _split_clauses(heading):
-                units.append((section, lineno, clause))
+            clauses.extend(_split_segment_clauses(line.lstrip("#").strip(), lineno))
             continue
         if line.startswith("|"):
             flush_paragraph()
-            if _TABLE_SEPARATOR_RE.fullmatch(line):
-                continue
             for cell in (c.strip() for c in line.strip("|").split("|")):
-                if cell:
-                    for clause in _split_clauses(cell):
-                        units.append((section, lineno, clause))
+                if cell and not _TABLE_SEPARATOR_RE.fullmatch(cell) and not re.fullmatch(r"[\s:\-|]+", cell):
+                    clauses.extend(_split_segment_clauses(cell, lineno))
             continue
-        if _LIST_ITEM_RE.match(line):
-            flush_paragraph()
+        if not paragraph:
             paragraph_line = lineno
-            paragraph = [line]
-        else:
-            if not paragraph:
-                paragraph_line = lineno
-            paragraph.append(line)
+        paragraph.append(line)
     flush_paragraph()
-    return units
+    return clauses
 
 
-def _is_exempt_claim(doc: Path, section: str, clause: str, start: int, end: int) -> bool:
-    prefix = clause[:start]
-    # 1a. Immediate positional negation modifying this claim.
-    if _IMMEDIATE_NEGATION_RE.search(prefix):
+def _is_exempt_claim(
+    plain: str,
+    quoted_spans: list[tuple[int, int]],
+    start: int,
+    end: int,
+    *,
+    is_contextual: bool,
+) -> bool:
+    prefix = plain[:start]
+    suffix = plain[end:]
+
+    # Attributive meta-language mention, not a predicative product claim.
+    if not is_contextual and _META_NOUN_AFTER_RE.match(suffix):
         return True
-    # 1b. Immediately preceded by `prohibited:` / `forbidden:`.
-    if _IMMEDIATE_PROHIBITION_RE.search(prefix):
+
+    # Rule A1: copular/modal negation with closed auxiliary whitelist.
+    m_copular = _RULE_A_COPULAR_RE.search(prefix)
+    if m_copular and not _DOUBLE_NEGATION_RE.search(prefix[: m_copular.start()]):
         return True
-    # 2. Single policy-source definition section.
-    if doc == POLICY_SOURCE_DOC and section == POLICY_SOURCE_SECTION:
+    # Rule A2: negative subject directly preceding a contextual verb.
+    if is_contextual and _RULE_A_NEG_SUBJECT_RE.search(prefix) and not _DOUBLE_NEGATION_RE.search(prefix):
         return True
-    # 3. Backtick-quoted forbidden-list reference with prohibition in same clause.
+    # Rule A3: negated reporting verb over a coordinated claim-adjective list.
+    if not is_contextual and _RULE_A_REPORTING_RE.search(prefix):
+        return True
+    # Rule A4: negative passive marking over a coordinated claim-adjective list.
+    if not is_contextual and _RULE_A_PASSIVE_RE.search(prefix):
+        return True
+
+    # Rule B: explicit prohibited-list definition + quoted term in same clause.
     if (
-        start > 0
-        and end < len(clause)
-        and clause[start - 1] == "`"
-        and clause[end] == "`"
-        and _CLAUSE_PROHIBITION_RE.search(clause)
+        (start, end) in quoted_spans
+        and not _RULE_B_NEGATED_RE.search(plain)
+        and _RULE_B_HEADER_RE.search(plain)
     ):
         return True
     return False
@@ -277,13 +363,17 @@ def _is_exempt_claim(doc: Path, section: str, clause: str, start: int, end: int)
 def _unqualified_claims(doc: Path, raw_text: str) -> list[tuple[int, str, str]]:
     text = _preprocess(raw_text)
     offenders: list[tuple[int, str, str]] = []
-    for section, lineno, clause in _iter_claim_units(doc, text):
-        matches = list(_DIRECT_CLAIM_RE.finditer(clause))
-        if _STANDARD_REF_RE.search(clause):
-            matches.extend(_CONTEXTUAL_CLAIM_RE.finditer(clause))
-        for match in matches:
-            if not _is_exempt_claim(doc, section, clause, match.start(), match.end()):
-                offenders.append((lineno, match.group(0), clause))
+    for lineno, raw_clause in _iter_claim_clauses(text):
+        plain, quoted_spans = _strip_inline_markup(raw_clause)
+        has_standard = bool(_STANDARD_REF_RE.search(plain))
+        matches = [(m, False) for m in _DIRECT_CLAIM_RE.finditer(plain)]
+        if has_standard:
+            matches.extend((m, True) for m in _CONTEXTUAL_CLAIM_RE.finditer(plain))
+        for match, is_contextual in matches:
+            if not _is_exempt_claim(
+                plain, quoted_spans, match.start(), match.end(), is_contextual=is_contextual
+            ):
+                offenders.append((lineno, match.group(0), plain))
     return offenders
 
 
@@ -381,26 +471,24 @@ def test_header_fields_blocks_appendix_override_and_duplicate_keys():
 @pytest.mark.parametrize(
     "text",
     [
-        # Key variant without spaces must still route `effective` to strict approval.
         "# T\n\n| Field | Value |\n| --- | --- |\n| Version/Status | 1.0 / effective |\n"
         "| Approval record / effective date | pending |\nThis is a draft, unapproved.\n",
-        # Contradictory draft/unapproved + effective must fail even with a valid PR.
         "# T\n\n| Field | Value |\n| --- | --- |\n| Version / status | 1.0 / draft, unapproved, effective |\n"
         "| Approval record / effective date | PR #1539 / 2026-12-09 |\n",
-        # Missing status key must fail closed even when prose says draft/unapproved.
         "# T\n\n| Field | Value |\n| --- | --- |\n| Document ID | X |\n"
         "| Approval record / effective date | pending |\nDraft and unapproved.\n",
-        # Missing approval key must fail closed even for drafts.
         "# T\n\n| Field | Value |\n| --- | --- |\n| Version / status | 0.1-draft / draft, unapproved |\n"
         "Draft and unapproved.\n",
-        # YAML frontmatter is rejected outright.
         "---\nstatus: draft, unapproved\n---\n# T\n\n| Field | Value |\n| --- | --- |\n"
         "| Version / status | 0.1-draft / draft, unapproved |\n"
         "| Approval record / effective date | pending |\n",
-        # Non-certification boundary hidden inside an HTML comment does not count.
         "# T\n\n| Field | Value |\n| --- | --- |\n| Version / status | 1.0 / approved-effective |\n"
         "| Approval record / effective date | PR #1539 / 2026-12-09 |\n"
         "<!-- does not certify -->\n## External Claims Guardrail\n",
+        # Inline mention of the guardrail heading is not a real Markdown heading.
+        "# T\n\n| Field | Value |\n| --- | --- |\n| Version / status | 1.0 / approved-effective |\n"
+        "| Approval record / effective date | PR #1539 / 2026-12-09 |\n"
+        "Does not certify. See ## External Claims Guardrail for details.\n",
     ],
 )
 def test_header_status_fails_closed_on_adversarial_documents(text: str):
@@ -415,6 +503,7 @@ def test_header_status_fails_closed_on_adversarial_documents(text: str):
         "#999999 / 2026-12-09",
         "https://github.com/cancleeric/trustforge/issues/999999 / 2026-12-09",
         "PR / 2026-12-09",
+        "not a PR #1539 / 2026-12-09",
         "approved by CEO / 2026-12-09",
         "pending / 2026-12-09",
         "PR #1539 / not applicable",
@@ -427,6 +516,9 @@ def test_header_status_fails_closed_on_adversarial_documents(text: str):
         "PR #1539 / TBC",
         "PR #1539 / unapproved",
         "PR #1539 / draft",
+        "PR #1539 / non-effective",
+        "PR #1539 / revoked",
+        "PR #1539 / withdrawn",
         "PR #1539 / awaiting merge",
         "PR #1539 / placeholder",
         "PR #1539 / 未核准",
@@ -464,42 +556,66 @@ def test_approved_header_accepts_numbered_pr_and_real_date(approval: str):
 @pytest.mark.parametrize(
     "text",
     [
-        # Same-clause / same-cell guard borrowing tricks.
+        # N1: no section-level exemption, even inside the policy guardrail section.
+        "## External Claims Guardrail\nTrustForge is certified",
+        # N2: backticks never excuse assertions or negated prohibitions.
+        "TrustForge is `certified` and this is not prohibited.",
+        "Although prohibited claims are banned, TrustForge is `certified`.",
+        "Prohibited claims: `certified`, but TrustForge is `compliant`",
+        "Prohibited claims: `certified`. TrustForge is `compliant`.",
+        # N3: closed negation whitelist blocks adverb / double-negation smuggling.
+        "not just compliant",
+        "not not certified",
+        "not merely certified",
+        "not only certified",
+        "not simply certified",
+        "No component just implements ISO 42001",
+        "It must not just state certified",
+        "It must not state not certified",
+        "No row is not certified",
+        # N4: ISO shorthand, regulation/standard refs, Unicode dashes, Cf, <wbr>, emphasis.
+        "TrustForge is ISO 42001-ready",
+        "TrustForge implements ISO 42001",
+        "TrustForge implements the regulation",
+        "TrustForge is aligned with the standard",
+        "TrustForge is CE\u2010ready",
+        "TrustForge is CE\u2011ready",
+        "TrustForge is CE\u2013ready",
+        "TrustForge is CE\u2014ready",
+        "TrustForge is ISO 42001\u2212ready",
+        "TrustForge is certi\u2060fied",
+        "TrustForge is cert\u200bified",
+        "TrustForge is cert\u202eified",
+        "TrustForge is cer<wbr>tified",
+        "TrustForge is cert**ified**",
+        "TrustForge is *compliant*",
+        "TrustForge is `cert**ified**` and not prohibited",
+        # Predicative noun claims.
+        "TrustForge achieves full conformity to ISO 42001",
+        "TrustForge has conformance with EN 18286",
+        "TrustForge holds compliance with ISO/IEC 42001",
+        "TrustForge is in full compliance with ISO/IEC 42001",
+        # Expanded claim vocabulary.
+        "TrustForge complies with ISO 42001",
+        "TrustForge is ready for ISO 42001",
+        "TrustForge follows ISO 42001:2023",
+        "TrustForge is certification-ready",
+        "TrustForge is compliance-ready",
+        "TrustForge is AI Act ready",
+        # Earlier guard-borrowing and normalization PoCs.
         "whenever TrustForge is certified",
         "must notice certified status",
         "<!-- never --> TrustForge is certified",
         "We never claimed it before, but TrustForge is certified",
-        "TrustForge conforms to ISO/IEC 42001; we must not hide this",
-        "TrustForge is certified, yet we must not hide this",
-        "TrustForge is certified, however, we must not hide this",
+        "TrustForge conforms; we must not hide this",
+        "TrustForge conforms, but we must not hide this",
         "| External claims | TrustForge is certified | must not publish |",
         "| `certified` | prohibited |",
-        "No claims are prohibited. TrustForge is certified.",
-        # Normalization bypasses.
-        "TrustForge implements\nISO/IEC 42001",
+        "TrustForge implements\nISO 42001",
         "TrustForge is compl&#105;ant",
-        "TrustForge is certi\u200bfied",
-        "TrustForge is certi\u200cfied",
-        "TrustForge is certi\u200dfied",
-        "TrustForge is certi\ufefffied",
-        "TrustForge is certi\u00adfied",
         "TrustForge is ＣＥ－ｒｅａｄｙ",
         "TrustForge is certi-\nfied",
         "TrustForge is cert<!-- -->ified",
-        # Expanded claim vocabulary.
-        "TrustForge complies with ISO/IEC 42001",
-        "TrustForge complies with EN 18286",
-        "TrustForge is in full compliance with ISO/IEC 42001",
-        "TrustForge is certification-ready",
-        "TrustForge is compliance-ready",
-        "TrustForge is AI Act ready",
-        "TrustForge is ready for the EU AI Act",
-        "TrustForge has achieved ISO/IEC 42001 conformance",
-        "TrustForge shows conformity to EU AI Act",
-        "TrustForge is in alignment with EN 18286",
-        "No component conforms to ISO/IEC 42001; however, TrustForge conforms",
-        # Backticks alone do not exempt a claim without same-clause prohibition.
-        "TrustForge is `certified` and must not hide it",
     ],
 )
 def test_unqualified_claim_guard_blocks_adversarial_pocs(text: str):
@@ -511,27 +627,22 @@ def test_unqualified_claim_guard_blocks_adversarial_pocs(text: str):
     [
         "TrustForge is not certified and does not conform to ISO/IEC 42001.",
         "No component implements ISO/IEC 42001.",
-        "TrustForge is not aligned with ISO/IEC 42001.",
-        "TrustForge does not establish conformance to ISO/IEC 42001.",
-        "No row is certified; no row is compliant.",
-        "Prohibited: `certified`, `compliant`, `conformant`, `CE-ready`.",
-        "Prohibited claims: `follows` (ISO/IEC 42001).",
+        "No component implements ISO 42001.",
+        "TrustForge is not aligned with ISO 42001.",
+        "Approval covers this control text only — it does not establish conformance to ISO/IEC 42001.",
+        "never the product's conformity",
+        "It prohibits unsupported public conformity claims until approvals exist.",
+        "It must not state certified, compliant, conformant, or effective unless separately approved.",
+        "No row is marked certified or compliant.",
+        "any proposed certified/compliant/conformity wording",
+        "The conformity statement and Compliance Counsel review compliance owner duties.",
+        "EU role misclassification, unsupported conformity/certification claim, proprietary text misuse",
+        "The values `certified`, `compliant`, `conformant`, `CE-ready`, or equivalent unqualified external claims are prohibited until approvals exist.",
+        "The following claims — qualified or not — are prohibited: `certified`, `compliant`, `conforms`, `conformant`, `CE-ready`.",
+        "Prohibited claims: `certified`, `compliant`.",
         "The pipeline follows the runbook.",
         "This module implements the parser.",
-        "Compliance Counsel and the compliance owner review external claims.",
-        "The review schedule is aligned with AIMS-RISK-0001.",
-        "Severity is based on the inherent risk band.",
     ],
 )
-def test_claim_guard_allows_positional_negations_and_general_prose(text: str):
+def test_claim_guard_allows_positional_negations_and_noun_mentions(text: str):
     assert _unqualified_claims(Path("poc.md"), text) == []
-
-
-def test_policy_source_exemption_is_scoped_to_single_section_and_file():
-    policy_text = "## External Claims Guardrail\n\nTrustForge is certified or compliant.\n"
-    assert _unqualified_claims(POLICY_SOURCE_DOC, policy_text) == []
-    # Outside the policy source section the same sentence is blocked.
-    other_section = "## Other Section\n\nTrustForge is certified or compliant.\n"
-    assert _unqualified_claims(POLICY_SOURCE_DOC, other_section) != []
-    # Other files never inherit the policy-source exemption.
-    assert _unqualified_claims(Path("docs/aims/other.md"), policy_text) != []

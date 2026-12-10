@@ -31,7 +31,7 @@ This register is a measurement readiness draft. KPI rows are not operating evide
 |---|---|---|---|---|
 | KPI missing source | KPI source query unavailable or not defined | AIMS Manager | mark gap; do not impute value | management-review pack |
 | P0 CAPA overdue | current date past due date | CEO/CISO | escalation and containment review | CAPA record |
-| Unsupported claim found (prohibited: `conformity`) | docs/UI/sales text implies certification or prohibited: `conformity` without approval | CPO/Compliance Counsel | stop external use, open CAPA | issue/CAPA evidence |
+| Unsupported conformity claim found | docs/UI/sales text implies certification or conformity without approval | CPO/Compliance Counsel | stop external use, open CAPA | issue/CAPA evidence |
 | Source-kind imbalance | rich snapshot output lacks representative source kinds | product owner | review extraction behavior and report exclusion rationale | run ID and report |
 
 ## Monitoring Rules

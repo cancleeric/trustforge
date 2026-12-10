@@ -11,7 +11,7 @@
 | Change summary / supersedes | adds executed AIMS-TT-0001 record link and human oversight authority table for issue #1243 / v0.2 draft |
 | Repository path | `docs/aims/06-lifecycle/lifecycle-control-matrix.md` |
 
-This matrix describes lifecycle controls for TrustForge market-analysis AI behavior. It is a controlled draft and must not be used as a certification or operational-effectiveness claim; it does not establish conformity.
+This matrix describes lifecycle controls for TrustForge market-analysis AI behavior. It is a controlled draft and must not be used as a certification, conformity, or operational-effectiveness claim.
 
 ## Lifecycle Controls
 
@@ -34,7 +34,7 @@ This matrix describes lifecycle controls for TrustForge market-analysis AI behav
 | --- | --- | --- |
 | Pre-release analysis behavior change | Product owner and QA owner | test report, impact row, source-card update |
 | Formal market-analysis output template change | Independent reviewer | golden fixture or replay artifact |
-| EU AI Act, EN 18286, ISO certification, or CE-related statement | Compliance Counsel, CPO, CEO | legal source disposition and approved exact text |
+| EU AI Act, EN 18286, ISO certification, conformity, or CE-related statement | Compliance Counsel, CPO, CEO | legal source disposition and approved exact text |
 | Security-sensitive lifecycle change | CISO / security owner | threat review and resolved findings |
 | Cost-sensitive lifecycle change | Cost owner / Harper equivalent | budget admission evidence and cost limit review |
 
@@ -50,7 +50,7 @@ this repository, not aspirational.
 | Formal report publication | source-kind distribution contradicts the report's claims, or lineage missing | Product owner (or reviewer at the release gate) may halt publication | Accountable executive | Report is not published; finding opened per CAPA rules | Next management review samples halted publications |
 | Live Bedrock narrative calls | cost/quota anomaly, unexpected spend, provider degradation | Engineering owner may force offline mode (emergency env kill switch overrides admin config; live gate refuses reservations at cap) | Cost owner, then accountable executive | `_bedrock_live_attempt` denies the reservation; pipeline continues offline and the fallback is recorded in ExecutionLog and the cost-ledger run record | Cost review per release; budget telemetry in `/api/costs` |
 | Connector operation | provider outage, credential compromise, terms change | Security owner or operator may disable the connector (admin `disabled_sources` override; per-process sync) | CISO | Connector reports `blocked`/`credential-gated` in `/api/status`; collection skips it | Weekly status review; connector boundary states regression tests |
-| External claims | Prohibited claims: `certified`, `compliant`, `conformity` wording | Compliance Counsel may veto publication (closed forbidden list, single source in `docs/aims/05-support/`) | Accountable executive | Publication blocked until counsel-approved exact text exists | Counsel disposition recorded per statement |
+| External claims | any proposed certified/compliant/conformity wording | Compliance Counsel may veto publication (closed forbidden list, single source in `docs/aims/05-support/`) | Accountable executive | Publication blocked until counsel-approved exact text exists | Counsel disposition recorded per statement |
 | Analysis pipeline work | repeated stage failure, DLQ growth, retry storm | Engineering owner may stop the worker; dead letters stay durable and requeueable | Accountable executive | Worker stop leaves retry/DLQ state intact (`retry_dlq` telemetry, restart-safe) | Incident review if DLQ growth is material |
 
 ## Gap Review

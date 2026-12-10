@@ -251,3 +251,39 @@ def test_compare_with_reputation_three_sources_computes_spearman(monkeypatch):
         )
         inverted = compare_with_reputation(reports, training_dir=tmpdir)
         assert inverted["spearman_rho"] == -1.0
+
+
+def test_compare_with_reputation_fractional_spearman_and_ties(monkeypatch):
+    # 兩方並列（average rank 2.5）：d2 = 0.5, n = 4 → 1 - 3/60 = 0.95
+    assert _spearman_rank_correlation([0.9, 0.8, 0.7, 0.6], [0.9, 0.8, 0.8, 0.5]) == 0.95
+    # 三方並列（average rank 3.0）：d2 = 2, n = 5 → 1 - 12/120 = 0.9
+    assert _spearman_rank_correlation([0.9, 0.8, 0.8, 0.8, 0.4], [0.9, 0.8, 0.7, 0.6, 0.5]) == 0.9
+
+    sources = ["src_a", "src_b", "src_c", "src_d", "src_e", "src_f"]
+    records = [
+        {
+            "coin": "BTC",
+            "date": f"2023-01-0{i}",
+            "direction": "偏多",
+            "sources": sources,
+        }
+        for i in range(1, 4)
+    ]
+    accs = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4]
+    reports = [_report(src, acc) for src, acc in zip(sources, accs)]
+    # src_a / src_b 並列第一（rank 5.5）：d2 = 0.5, n = 6 → 1 - 3/210 = 69/70 ≈ 0.985714…
+    # 實際觸發 compare_with_reputation 的 round(rho, 4) → 0.9857
+    rep_map = {"src_a": 0.95, "src_b": 0.95, "src_c": 0.7, "src_d": 0.6, "src_e": 0.5, "src_f": 0.4}
+    monkeypatch.setattr(
+        "trustforge.trust.source_accuracy._iterate_source_reputation",
+        lambda claims, **kwargs: rep_map,
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        _write_training_file(Path(tmpdir), "six.jsonl", records)
+        result = compare_with_reputation(reports, training_dir=tmpdir)
+
+    assert result["ds_mode"] is True
+    assert result["sources_compared"] == sources
+    assert result["reputation_ranks"] == rep_map
+    assert result["spearman_rho"] == 0.9857
+    assert result["spearman_rho"] != 1.0

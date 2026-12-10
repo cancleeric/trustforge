@@ -11,7 +11,7 @@
 | Change summary / supersedes | expands issue #1242 competency, training, owner and evidence fields / v0.1 draft |
 | Repository path | `docs/aims/05-support/competency-and-training-register.md` |
 
-This register is a readiness artifact for issue #1242. It defines the competence and training evidence TrustForge must control before an AIMS role can be treated as active. It does not certify competence or completion, and does not establish conformance to ISO/IEC 42001.
+This register is a readiness artifact for issue #1242. It defines the competence and training evidence TrustForge must control before an AIMS role can be treated as active. It does not certify competence, completion, or ISO/IEC 42001 conformance.
 
 ## Role Competency Matrix
 
