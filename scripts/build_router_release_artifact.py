@@ -115,6 +115,12 @@ def main() -> int:
                 shutil.copytree(
                     args.source_root / "src/trustforge_core", site / "trustforge_core"
                 )
+                # trustforge.ports / orchestrator import agent_platform_kit (#1446);
+                # bundle it with the same RECORD provenance coverage.
+                shutil.copytree(
+                    args.source_root / "src/agent_platform_kit",
+                    site / "agent_platform_kit",
+                )
                 dist = site / f"trustforge-{package_version}.dist-info"
                 dist.mkdir()
                 (dist / "METADATA").write_text(
@@ -138,6 +144,7 @@ def main() -> int:
             roots = [site / name.replace("-", "_"), dist]
             if name == "trustforge":
                 roots.append(site / "trustforge_core")
+                roots.append(site / "agent_platform_kit")
             if name == "cffi":
                 roots.extend(site.glob("_cffi_backend*"))
             for root in roots:

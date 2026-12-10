@@ -119,6 +119,27 @@ def test_production_modules_do_not_import_or_construct_bedrock_client(relative: 
             assert name != "BedrockClient", f"{relative} must not construct BedrockClient"
 
 
+def test_orchestrator_client_parameter_uses_precise_protocol_union_not_any():
+    import typing
+
+    from trustforge.agent import orchestrator as orch
+    from trustforge.ports import NullModelProvider
+
+    for fn in (orch.build_report, orch.run_agent_pipeline):
+        hint = typing.get_type_hints(fn)["client"]
+        assert hint != typing.Any
+        args = typing.get_args(hint)
+        assert type(None) in args
+        assert orch.OrchestratorClientLike in args
+        assert ModelProvider in args
+
+    # BedrockClient, the ModelProvider bridge, and NullModelProvider all satisfy
+    # the declared entrypoint contract without runtime BedrockClient imports.
+    assert isinstance(BedrockClient(offline=True), orch.OrchestratorClientLike)
+    bridge_client, _ = orch._resolve_orchestrator_providers(None, NullModelProvider())
+    assert isinstance(bridge_client, orch.OrchestratorClientLike)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # 2. ModelProvider vs AgentRuntime separation
 # ═══════════════════════════════════════════════════════════════════════════════

@@ -18,19 +18,20 @@ import math
 import re
 import time
 from dataclasses import replace
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable, Protocol, TypeAlias, runtime_checkable
 
-from agent_platform_kit.ports import ModelProvider, ModelRequest
+from agent_platform_kit.ports import ModelProvider, ModelRequest, ModelResponse
 
+from ..bedrock import LLMResult
 from ..budget_guard import record_unledgered_spend
 from ..direction_resolution import resolve_direction
 from ..execlog import ExecutionLog
 from ..ingestion.base import Document, _matches_coin
 from ..ledger import append_run
-from ..ports import BedrockLLMAdapter, as_model_provider, resolve_providers
+from ..ports import BedrockLLMAdapter, LLMProvider, as_model_provider, resolve_providers
 from ..schema import BasisItem, Evidence, QuestionType, Report, iso_utc
 from ..term_annotations import annotate_terms
-from ..trust.scoring import KIND_REPUTATION, ScoredClaim, TrustedBrief
+from ..trust.scoring import Claim, KIND_REPUTATION, ScoredClaim, TrustedBrief
 from . import narrative_locale as _loc
 from .authoritative_kernel_mapper import run_authoritative_judgment
 from .evidence_grouper import group_evidence
@@ -443,7 +444,41 @@ def _stance_consensus_direction(supporting: list[ScoredClaim]) -> str | None:
     return None
 
 
-class _ModelProviderClientBridge:
+class _ModelConfigLike(Protocol):
+    """Minimal ``config.model_id`` shape read from legacy clients."""
+
+    @property
+    def model_id(self) -> str | None: ...
+
+
+@runtime_checkable
+class OrchestratorClientLike(Protocol):
+    """Structural client surface accepted by ``build_report`` / ``run_agent_pipeline``.
+
+    Covers ``BedrockClient`` and existing duck-typed test doubles (e.g.
+    ``FakeBedrockClient``, ``unittest.mock.Mock``) without importing the concrete
+    ``BedrockClient`` class at runtime. Method signatures use ``*args``/``**kwargs``
+    so keyword-only fakes remain structurally compatible; return types still
+    enforce the orchestrator's consumption contract (``.text`` / ``list[Claim]`` /
+    ``str``).
+    """
+
+    offline: bool
+    config: _ModelConfigLike
+
+    def complete(self, *args: Any, **kwargs: Any) -> Any: ...
+    def extract_claims_with_llm(self, *args: Any, **kwargs: Any) -> list[Claim]: ...
+    def classify_stance(self, *args: Any, **kwargs: Any) -> str: ...
+
+
+# Public entrypoints accept either the structural legacy client surface (which
+# includes BedrockClient and test fakes), a provider-neutral ModelProvider, or a
+# legacy LLMProvider (adapted via as_model_provider). ``Any`` is intentionally
+# avoided on the parameter itself so unrelated types are rejected statically.
+OrchestratorClient: TypeAlias = OrchestratorClientLike | ModelProvider | LLMProvider | None
+
+
+class _ModelProviderClientBridge(OrchestratorClientLike):
     """Expose a ``ModelProvider`` through the legacy orchestrator client surface.
 
     Claim extraction and stance classification remain on the legacy bridge until
@@ -457,23 +492,29 @@ class _ModelProviderClientBridge:
             getattr(model_provider, "offline", model_provider.provider_id == "null")
         )
         self.stance_offline = self.offline
-        self.config = type(
+        self.config: _ModelConfigLike = type(
             "_ModelProviderConfig", (),
             {"model_id": getattr(model_provider, "default_model", None)},
         )()
         self.cost_events: list[dict] = []
 
-    def complete(self, system: str, prompt: str):
-        from types import SimpleNamespace
+    def complete(self, system: str, prompt: str) -> LLMResult:
         resp = self._model_provider.complete(ModelRequest(system=system, prompt=prompt))
-        return SimpleNamespace(
+        return LLMResult(
             text=resp.text,
             input_tokens=resp.usage.input_tokens,
             output_tokens=resp.usage.output_tokens,
             model_id=resp.model or None,
         )
 
-    def extract_claims_with_llm(self, docs, log=None, *, mode=None, question=None):
+    def extract_claims_with_llm(
+        self,
+        docs: list[Document],
+        log: ExecutionLog | None = None,
+        *,
+        mode: str | None = None,
+        question: str | None = None,
+    ) -> list[Claim]:
         from ..trust.scoring import extract_claims
         return extract_claims(docs)
 
@@ -490,11 +531,14 @@ class _ModelProviderCompletionBridge:
             getattr(model_provider, "offline", model_provider.provider_id == "null")
         )
 
-    def complete(self, system: str, prompt: str):
+    def complete(self, system: str, prompt: str) -> ModelResponse:
         return self._model_provider.complete(ModelRequest(system=system, prompt=prompt))
 
 
-def _resolve_orchestrator_providers(client, model_provider: ModelProvider | None):
+def _resolve_orchestrator_providers(
+    client: OrchestratorClient,
+    model_provider: ModelProvider | None,
+) -> tuple[OrchestratorClientLike, ModelProvider]:
     """Resolve missing client/provider without constructing BedrockClient directly."""
     if client is None and model_provider is None:
         providers = resolve_providers(offline=True, default_llm="bedrock")
@@ -508,27 +552,35 @@ def _resolve_orchestrator_providers(client, model_provider: ModelProvider | None
     return client, model_provider
 
 
-def _is_offline_provider(client, model_provider: ModelProvider) -> bool:
+def _is_offline_provider(
+    client: OrchestratorClientLike | None, model_provider: ModelProvider
+) -> bool:
     offline = getattr(client, "offline", None)
     if offline is not None:
         return bool(offline)
     return bool(getattr(model_provider, "offline", model_provider.provider_id == "null"))
 
 
-def _configured_model_id(client, model_provider: ModelProvider) -> str | None:
+def _configured_model_id(
+    client: OrchestratorClientLike | None, model_provider: ModelProvider
+) -> str | None:
     return getattr(model_provider, "default_model", None) or getattr(
         getattr(client, "config", None), "model_id", None
     )
 
 
-def _completion_model_label(client, model_provider: ModelProvider, response_model: str) -> str:
+def _completion_model_label(
+    client: OrchestratorClientLike | None,
+    model_provider: ModelProvider,
+    response_model: str,
+) -> str:
     return _configured_model_id(client, model_provider) or response_model or "offline"
 
 
 def _direction(supporting: list[ScoredClaim],
                all_scored: list[ScoredClaim] | None = None,
                *,
-               client=None,
+               client: OrchestratorClient = None,
                model_provider: ModelProvider | None = None) -> str:
     """統一方向判定：LLM 語意分析 → offline fallback (OHLCV 統計)。
 
@@ -698,7 +750,7 @@ def aggregate_trust_by_kind(evidence: list[Evidence]) -> dict[str, dict]:
     return out
 
 
-def _harvest_stance_cost_events(client, log: ExecutionLog) -> None:
+def _harvest_stance_cost_events(client: OrchestratorClientLike, log: ExecutionLog) -> None:
     """收割 `client.cost_events`（stance 語意分類真呼叫的成本）進 `log`，並清空。
 
     `classify_stance` 的成本無法在深層 O(n²) 迴圈中方便帶入 log，改由
@@ -1222,7 +1274,7 @@ def detect_cross_source_signal(
 
 
 def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief,
-                 client=None,
+                 client: OrchestratorClient = None,
                  log: ExecutionLog | None = None,
                  now_fn=time.time,
                  stance_fn: Callable[[str, str], str] | None = None,
@@ -1915,7 +1967,7 @@ def run_agent_pipeline(
     coin: str,
     qtype: QuestionType,
     docs: list[Document],
-    client=None,
+    client: OrchestratorClient = None,
     log: ExecutionLog | None = None,
     now_fn=time.time,
     ledger_persistence_observer: Callable[[bool, float], None] | None = None,
