@@ -76,8 +76,10 @@ from .schema import COIN_POOL, QuestionType, comparison_to_markdown
 from .brand_logos import coin_logo_html, source_display_name, source_logo_html
 from .budget_guard import (
     DEFAULT_BEDROCK_DAILY_USD_CAP,
+    agentcore_model_id,
     daily_cap_exceeded,
     daily_cap_usd_resolved,
+    model_is_priced,
     narrative_model_priced,
     online_stance_requested,
     warn_if_bedrock_model_unpriced,
@@ -451,7 +453,16 @@ def _bedrock_allowed_resolved(cfg=None) -> tuple[bool, str]:
 
     `cfg`：admin GET handler 已持有剛做完 ConsistentRead 的 config 時傳入
     復用，避免重複讀；一般呼叫端不帶（走 TTL 快取）。"""
-    if not os.getenv("BEDROCK_MODEL_ID"):
+    if os.getenv("TRUSTFORGE_AGENTCORE") == "1":
+        # AgentCore live 閘與 pipeline `narrative_model_priced()` 對齊（#1446）：
+        # 需要 Runtime ARN + 已計價的 TRUSTFORGE_AGENTCORE_MODEL_ID，不再被
+        # 未設定的 BEDROCK_MODEL_ID 誤擋；缺任一項同樣 fail-closed。
+        if not (
+            os.getenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "").strip()
+            and model_is_priced(agentcore_model_id())
+        ):
+            return False, "env"
+    elif not os.getenv("BEDROCK_MODEL_ID"):
         return False, "env"
     cfg = _resolve_cfg(cfg)
     if cfg is _ADMIN_CFG_READ_ERROR:

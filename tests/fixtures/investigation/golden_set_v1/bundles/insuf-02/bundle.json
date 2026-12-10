@@ -1,0 +1,1 @@
+{"bundle_id":"bundle-golden-insuf-02","created_at":"2026-12-11T00:00:00Z","description":"Python API InferenceInput with zero captured sources yields E0 unverified and no_captured_source (never affirmative).","fixtures":[],"relations":[],"schema":"trustforge.investigation.fixtures/v1"}

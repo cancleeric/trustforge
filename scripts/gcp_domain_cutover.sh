@@ -18,7 +18,8 @@ PROJECT=squid-com-hurricanesoft
 REGION=asia-east1
 SERVICE=trustforge-web-production
 DOMAIN=trustforge.hurricanesoft.com.tw
-OLD_A_RECORD=13.211.110.218   # 舊 AWS（2026-12-09 起不再維運，非回退目標）
+# 舊 AWS A record（2026-12-09 起不再維運，非回退目標）；原始 IP 不入庫，執行時以環境變數注入。
+OLD_A_RECORD="${TRUSTFORGE_LEGACY_A_RECORD:-<legacy-a-record>}"
 NATIVE_URL="https://trustforge-web-production-f4cuesozga-de.a.run.app"
 
 phase="${1:-precheck}"

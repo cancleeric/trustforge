@@ -233,7 +233,8 @@ def test_pipeline_run_concurrent_requests_only_admit_budget_bounded_bedrock(monk
     monkeypatch.setattr(pl, "narrative_model_priced", lambda: True)
     monkeypatch.setattr(pl, "collect", _fake_collect)
 
-    orig_cls = pl.BedrockClient
+    from trustforge.bedrock import BedrockClient as _OrigBedrockClient
+    orig_cls = _OrigBedrockClient
     captured: list[dict] = []
     captured_lock = threading.Lock()
 
@@ -242,7 +243,7 @@ def test_pipeline_run_concurrent_requests_only_admit_budget_bounded_bedrock(monk
             captured.append(kwargs)
         return orig_cls(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     n_threads = 12
     barrier = threading.Barrier(n_threads)
@@ -317,13 +318,14 @@ def test_pipeline_run_single_request_degrades_when_remaining_budget_below_max_co
     _RESERVATION._reserved = 0.6  # 模擬其他 in-flight 請求已預留掉大半額度
 
     captured = []
-    orig_cls = pl.BedrockClient
+    from trustforge.bedrock import BedrockClient as _OrigBedrockClient
+    orig_cls = _OrigBedrockClient
 
     def spy_cls(*args, **kwargs):
         captured.append(kwargs)
         return orig_cls(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,

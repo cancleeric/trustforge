@@ -36,7 +36,7 @@ The test locks that second-consumer dataclass field names do not expose domain t
 - `hermes`
 - `trust_score`
 
-`PolicyDecision.evidence` remains allowed because it is a generic audit field, not a TrustForge market-analysis concept.
+`PolicyDecision.details` is the canonical domain-neutral audit field. `PolicyDecision.evidence` remains available as a read-only property and constructor keyword alias for backward compatibility, with a single-point allowlist entry in `tests/test_import_boundaries.py` (`KIT_DOMAIN_TERM_ALLOWLIST`); new consumers should use `details`.
 
 The subprocess also asserts these modules stay unloaded:
 

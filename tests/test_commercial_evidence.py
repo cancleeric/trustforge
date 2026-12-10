@@ -202,3 +202,60 @@ def test_runtime_validator_matches_json_contract_on_mutation_battery(
         if schema_ok != runtime_ok:
             disagreements.append((name, schema_ok, runtime_ok))
     assert not disagreements, f"runtime/schema drift: {disagreements}"
+
+
+@pytest.mark.parametrize("bad_row", [None, [], "not-a-mapping", 42])
+def test_validate_evidence_rejects_non_mapping(bad_row: Any) -> None:
+    with pytest.raises(EvidenceValidationError, match="^evidence must be a mapping$"):
+        validate_evidence(bad_row)
+
+
+@pytest.mark.parametrize("bad_row", [None, [], "not-a-mapping", 42])
+def test_public_evidence_reference_rejects_non_mapping(bad_row: Any) -> None:
+    with pytest.raises(EvidenceValidationError, match="^evidence must be a mapping$"):
+        public_evidence_reference(bad_row)
+
+
+@pytest.mark.parametrize("bad_reason", [None, 123, ["reason"], {"reason": "x"}])
+def test_non_string_state_reason_fails(
+    ready_evidence: dict[str, Any], bad_reason: Any
+) -> None:
+    ready_evidence["state_reason"] = bad_reason
+    with pytest.raises(EvidenceValidationError, match="state_reason must be a string"):
+        validate_evidence(ready_evidence)
+
+
+@pytest.mark.parametrize("state", ["credential-gated", "archive-required", "blocked"])
+def test_non_ready_states_require_reason_and_project_it_when_valid(
+    ready_evidence: dict[str, Any], state: str
+) -> None:
+    ready_evidence["source_state"] = state
+    with pytest.raises(EvidenceValidationError, match="state_reason is required"):
+        validate_evidence(ready_evidence)
+
+    ready_evidence["state_reason"] = "provider access restricted"
+    validate_evidence(ready_evidence)
+    reference = public_evidence_reference(ready_evidence)
+    assert reference["source_state"] == state
+    assert reference["state_reason"] == "provider access restricted"
+
+
+def test_public_reference_omits_absent_optional_state_reason(
+    ready_evidence: dict[str, Any],
+) -> None:
+    reference = public_evidence_reference(ready_evidence)
+    assert "state_reason" not in reference
+    assert set(reference) == set(PUBLIC_REFERENCE_FIELDS) - {"state_reason"}
+
+
+def test_secret_leak_error_lists_sorted_keys_without_exposing_values(
+    ready_evidence: dict[str, Any],
+) -> None:
+    ready_evidence["token"] = "super-secret-token-value"
+    ready_evidence["password"] = "super-secret-password-value"
+    ready_evidence["api_key"] = "super-secret-api-key-value"
+    with pytest.raises(EvidenceValidationError) as exc_info:
+        public_evidence_reference(ready_evidence)
+    message = str(exc_info.value)
+    assert "['api_key', 'password', 'token']" in message
+    assert "super-secret" not in message

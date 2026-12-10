@@ -50,18 +50,20 @@ def test_estimate_request_max_cost_includes_narrative_when_priced(monkeypatch):
 
 # --- codex ① worst-case 低估修正：comparison 倍數必須被正確推導 ---
 def test_worst_case_call_graph_multiplier(monkeypatch):
-    """從呼叫圖推導 worst-case 呼叫上限：單幣 1 次 narrative / 1×stance_budget；
-    comparison（run_comparison 兩幣各跑一次 run）2 次 narrative / 2×stance_budget。
+    """從呼叫圖推導 worst-case 呼叫上限（#1446 PENDING-9 對齊真實呼叫圖）：
+    單幣 2 次 narrative（Step 3 行文 + Step 4 限制複審，共用同一次 per-run 預留，
+    Step 4 無獨立預留）/ 1×stance_budget；
+    comparison（run_comparison 兩幣各跑一次 run）4 次 narrative / 2×stance_budget。
     """
     monkeypatch.delenv("TRUSTFORGE_WC_STANCE_MAX_CALLS", raising=False)
     # 單幣模式
-    assert budget_guard._narrative_worst_case_max_calls(comparison=False) == 1
+    assert budget_guard._narrative_worst_case_max_calls(comparison=False) == 2
     assert (
         budget_guard._stance_worst_case_max_calls(comparison=False)
         == DEFAULT_STANCE_PAIR_BUDGET
     )
-    # comparison 模式：narrative 上限 = 2、stance 上限 = 2 × DEFAULT_STANCE_PAIR_BUDGET
-    assert budget_guard._narrative_worst_case_max_calls(comparison=True) == 2
+    # comparison 模式：narrative 上限 = 4、stance 上限 = 2 × DEFAULT_STANCE_PAIR_BUDGET
+    assert budget_guard._narrative_worst_case_max_calls(comparison=True) == 4
     assert (
         budget_guard._stance_worst_case_max_calls(comparison=True)
         == 2 * DEFAULT_STANCE_PAIR_BUDGET

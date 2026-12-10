@@ -1,0 +1,11 @@
+{
+  "query": "Aurora Protocol draft upgrade date",
+  "results": [
+    {
+      "url": "https://aurora.fixture.invalid/announcements/2026-09-10-draft",
+      "title": "Aurora Protocol draft upgrade schedule",
+      "snippet": "Draft schedule proposes 2026-10-15T00:00:00Z pending validator sign-off...",
+      "indexed_at": "2026-09-10T11:00:00Z"
+    }
+  ]
+}
