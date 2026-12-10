@@ -96,7 +96,8 @@ Configuration Reference · 全部 25+ 環境變數、預設值、生產建議值
 | --- | --- | --- | --- |
 | TRUSTFORGE_RUNTIME_SWITCH | 未設 | — | Runtime state 覆寫： `on `/ `off `。local dev 預設 on；production 預設 off。 |
 | TRUSTFORGE_ALLOW_PRODUCTION_CONTINUOUS | 未設 | ★ | Production 環境啟用 Hermes 連續排程的 opt-in 旗標。 在 production 中，即使 `TRUSTFORGE_RUNTIME_SWITCH=on `，沒設此旗標也 fail-closed。 |
-| TRUSTFORGE_AGENTCORE | 未設 | — | 啟用 AgentCore/Strands LLM 橋接器（實驗性）。 |
+| TRUSTFORGE_AGENTCORE | 未設 | — | 設 `1` 時由 `resolve_providers()` 解析 AgentCore 作為 LLM／ModelProvider／AgentRuntime（#1446）。 |
+| TRUSTFORGE_AGENTCORE_RUNTIME_ARN | 未設 | ★（啟用 AgentCore 時） | AgentCore Runtime ARN；`TRUSTFORGE_AGENTCORE=1` 但未設此值時 fail-closed 拋錯，不發送 AWS 請求。 |
 
 ### 8. 前端建置
 

@@ -14,80 +14,42 @@ Ref: Issue #386, Spec .kiro/specs/provider-ports-386.md
 """
 from __future__ import annotations
 
+import inspect
+import json
+import os
+import uuid
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Callable, Literal, Protocol, runtime_checkable
+
+from agent_platform_kit.ports import (
+    AgentRuntime,
+    BaseAgentRuntime,
+    BaseModelProvider,
+    ModelErrorCategory,
+    ModelProvider,
+    ModelProviderError,
+    ModelRequest,
+    ModelResponse,
+    ModelUsage,
+    NullAgentRuntime,
+    ProviderResolution,
+    RunStatus,
+    RuntimeCapability,
+    RuntimeRun,
+    RuntimeSession,
+    RuntimeToolCall,
+    RuntimeTraceEvent,
+    TraceLevel,
+    parse_json_text,
+)
+
+# Backward-compatible alias: the generic runtime contract lives in agent_platform_kit.
+AgentRuntimeProvider = AgentRuntime
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Port: generic Model Provider
+# Port: generic Model Provider (re-exported from agent_platform_kit.ports)
 # ═══════════════════════════════════════════════════════════════════════════════
-
-ModelErrorCategory = Literal[
-    "provider_unavailable",
-    "rate_limited",
-    "timeout",
-    "bad_request",
-    "auth_error",
-    "safety_blocked",
-    "unknown",
-]
-
-
-@dataclass(frozen=True)
-class ModelRequest:
-    """Provider-neutral model request.
-
-    The contract deliberately has no TrustForge domain vocabulary such as
-    coin, Evidence, stance, or Hermes. Domain-specific adapters may translate
-    into this shape at the application boundary.
-    """
-
-    system: str
-    prompt: str
-    response_format: Literal["text", "json"] = "text"
-    model: str | None = None
-    temperature: float | None = None
-    max_output_tokens: int | None = None
-
-
-@dataclass(frozen=True)
-class ModelUsage:
-    """Token/cost usage sufficient for budget ledger accounting."""
-
-    input_tokens: int = 0
-    output_tokens: int = 0
-    total_tokens: int = 0
-    cost_usd: float = 0.0
-
-
-@dataclass(frozen=True)
-class ModelResponse:
-    """Provider-neutral completion response."""
-
-    text: str
-    model: str
-    provider: str
-    usage: ModelUsage = field(default_factory=ModelUsage)
-    structured: dict[str, Any] | list[Any] | None = None
-
-
-class ModelProviderError(RuntimeError):
-    """Classified model-provider failure."""
-
-    def __init__(self, message: str, *, category: ModelErrorCategory = "unknown"):
-        super().__init__(message)
-        self.category = category
-
-
-@runtime_checkable
-class ModelProvider(Protocol):
-    """Minimal provider-neutral model completion contract."""
-
-    provider_id: str
-
-    def complete(self, request: ModelRequest) -> ModelResponse:
-        """Run one text or structured-output completion."""
-        ...
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -292,104 +254,11 @@ def evaluate_security_decision(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Port: Agent Runtime
+# Port: Agent Runtime (re-exported from agent_platform_kit.ports)
 # ═══════════════════════════════════════════════════════════════════════════════
-
-RunStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
-TraceLevel = Literal["debug", "info", "warning", "error"]
-
-
-@dataclass(frozen=True)
-class RuntimeCapability:
-    """Provider-neutral runtime capability declaration."""
-
-    name: str
-    version: str = ""
-    limits: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class RuntimeSession:
-    """Opaque agent runtime session handle."""
-
-    session_id: str
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class RuntimeToolCall:
-    """Tool invocation request for an agent runtime."""
-
-    name: str
-    arguments: dict[str, Any] = field(default_factory=dict)
-    timeout_sec: float | None = None
-
-
-@dataclass(frozen=True)
-class RuntimeTraceEvent:
-    """Structured runtime trace event."""
-
-    event: str
-    level: TraceLevel = "info"
-    payload: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class RuntimeRun:
-    """Opaque run handle and status."""
-
-    run_id: str
-    status: RunStatus
-    output: dict[str, Any] | None = None
-
-
-@runtime_checkable
-class AgentRuntimeProvider(Protocol):
-    """Minimal provider-neutral agent runtime contract."""
-
-    runtime_id: str
-
-    def capabilities(self) -> list[RuntimeCapability]:
-        """Return runtime capabilities without starting a run."""
-        ...
-
-    def start_session(self, metadata: dict[str, Any] | None = None) -> RuntimeSession:
-        """Create or attach to an agent session."""
-        ...
-
-    def start_run(
-        self,
-        session: RuntimeSession,
-        *,
-        input: dict[str, Any],
-        tools: list[RuntimeToolCall] | None = None,
-    ) -> RuntimeRun:
-        """Start an agent run."""
-        ...
-
-    def cancel_run(self, run_id: str) -> bool:
-        """Cancel a running agent run."""
-        ...
-
-    def trace(self, run_id: str, event: RuntimeTraceEvent) -> None:
-        """Record a runtime trace event."""
-        ...
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# Provider Resolution（Runtime resolver 的回傳型別）
-# ═══════════════════════════════════════════════════════════════════════════════
-
-@dataclass
-class ProviderResolution:
-    """記錄一次 provider resolve 的結果，供 execution log 追蹤。"""
-
-    key: str                        # provider key (e.g., "llm", "cache")
-    configured: str = "builtin"     # 設定檔中指定的 provider
-    resolved: str = "builtin"       # 實際 resolve 結果
-    invoked: bool = False           # 是否已被呼叫
-    revision: str = ""              # adapter 版本/commit
-    fallback_reason: str = ""       # 若 fallback 到 builtin，記錄原因
+# RunStatus / TraceLevel / RuntimeCapability / RuntimeSession / RuntimeToolCall /
+# RuntimeTraceEvent / RuntimeRun / AgentRuntime (alias AgentRuntimeProvider) /
+# ProviderResolution are imported from agent_platform_kit.ports above.
 
 
 @dataclass
@@ -402,6 +271,8 @@ class ProviderSet:
     observability: ObservabilityProvider | None = None
     budget: BudgetProvider | None = None
     resolutions: list[ProviderResolution] = field(default_factory=list)
+    model: ModelProvider | None = None
+    runtime: AgentRuntime | None = None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -455,10 +326,14 @@ class FakeModelProvider:
         )
 
 
-class NullModelProvider:
+class NullModelProvider(BaseModelProvider):
     """Offline model provider that never calls an external service."""
 
     provider_id = "null"
+    offline = True
+
+    def __init__(self) -> None:
+        super().__init__()
 
     def complete(self, request: ModelRequest) -> ModelResponse:
         structured: dict[str, Any] | None = {} if request.response_format == "json" else None
@@ -466,12 +341,12 @@ class NullModelProvider:
             text="",
             model=request.model or "offline/null",
             provider=self.provider_id,
-            usage=ModelUsage(),
+            usage=self._track_usage(ModelUsage()),
             structured=structured,
         )
 
 
-class FakeAgentRuntimeProvider:
+class FakeAgentRuntimeProvider(BaseAgentRuntime):
     """Test fake for the generic AgentRuntimeProvider contract."""
 
     runtime_id = "fake-agent-runtime"
@@ -625,12 +500,13 @@ class BedrockLLMAdapter:
         return self._client.classify_stance(claim_a, claim_b)
 
 
-class BedrockModelProvider:
+class BedrockModelProvider(BaseModelProvider):
     """Builtin provider-neutral model adapter via bedrock.BedrockClient."""
 
     provider_id = "bedrock"
 
     def __init__(self, client=None):
+        super().__init__()
         if client is None:
             from .bedrock import BedrockClient
             self._client = BedrockClient()
@@ -641,6 +517,14 @@ class BedrockModelProvider:
     def client(self):
         """Return the underlying Bedrock client for compatibility bridges."""
         return self._client
+
+    @property
+    def offline(self) -> bool:
+        return bool(getattr(self._client, "offline", False))
+
+    @property
+    def default_model(self) -> str | None:
+        return getattr(getattr(self._client, "config", None), "model_id", None)
 
     def complete(self, request: ModelRequest) -> ModelResponse:
         try:
@@ -654,24 +538,103 @@ class BedrockModelProvider:
         except Exception as exc:
             raise ModelProviderError(str(exc), category="unknown") from exc
 
-        model = request.model or result.model_id or "bedrock/unknown"
+        # Preserve ``None`` model when offline so ledger consumers record "offline"
+        # (rather than a synthetic model id) exactly as before.
+        model = request.model or result.model_id or ""
         total_tokens = result.input_tokens + result.output_tokens
         cost_usd = 0.0
         if result.model_id:
             from .ledger import estimate_cost
             cost_usd = estimate_cost(result.model_id, result.input_tokens, result.output_tokens)
+        usage = self._track_usage(ModelUsage(
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            total_tokens=total_tokens,
+            cost_usd=cost_usd,
+        ))
         return ModelResponse(
             text=result.text,
             model=model,
             provider=self.provider_id,
-            usage=ModelUsage(
-                input_tokens=result.input_tokens,
-                output_tokens=result.output_tokens,
-                total_tokens=total_tokens,
-                cost_usd=cost_usd,
-            ),
+            usage=usage,
             structured=None,
         )
+
+
+class _LegacyClientModelProvider(BaseModelProvider):
+    """Adapt a legacy duck-typed ``complete(system, prompt) -> LLMResult`` client to ModelProvider."""
+
+    provider_id = "legacy"
+
+    def __init__(self, client: Any) -> None:
+        super().__init__()
+        self._client = client
+
+    @property
+    def offline(self) -> bool:
+        return bool(getattr(self._client, "offline", False))
+
+    @property
+    def default_model(self) -> str | None:
+        return getattr(getattr(self._client, "config", None), "model_id", None)
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        result = self._client.complete(system=request.system, prompt=request.prompt)
+        if isinstance(result, str):
+            text, input_tokens, output_tokens, model_id = result, 0, 0, None
+        else:
+            text = result.text
+            input_tokens = int(getattr(result, "input_tokens", 0) or 0)
+            output_tokens = int(getattr(result, "output_tokens", 0) or 0)
+            model_id = getattr(result, "model_id", None)
+        from .ledger import estimate_cost
+        usage = self._track_usage(ModelUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
+            cost_usd=estimate_cost(model_id, input_tokens, output_tokens),
+        ))
+        return ModelResponse(
+            text=text,
+            model=request.model or model_id or "",
+            provider=self.provider_id,
+            usage=usage,
+            structured=parse_json_text(text) if request.response_format == "json" else None,
+        )
+
+
+class _LegacyLLMModelProvider(BaseModelProvider):
+    """Adapt a legacy ``LLMProvider`` (text-only ``complete``) to ``ModelProvider``."""
+
+    def __init__(self, llm: LLMProvider) -> None:
+        super().__init__()
+        self._llm = llm
+        self.provider_id = type(llm).__name__
+
+    @property
+    def offline(self) -> bool:
+        return isinstance(self._llm, NullLLMAdapter)
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        text = self._llm.complete(request.system, request.prompt)
+        return ModelResponse(
+            text=text,
+            model=request.model or "",
+            provider=self.provider_id,
+            usage=self._track_usage(ModelUsage()),
+            structured=parse_json_text(text) if request.response_format == "json" else None,
+        )
+
+
+def as_model_provider(target: Any) -> ModelProvider:
+    """Return ``target`` as a ``ModelProvider``, adapting legacy clients when needed."""
+    if isinstance(target, ModelProvider):
+        return target
+    if isinstance(target, (BedrockLLMAdapter, AgentCoreLLMAdapter)):
+        return _model_provider_for_llm(target)
+    if hasattr(target, "classify_stance") and not hasattr(target, "config"):
+        return _LegacyLLMModelProvider(target)
+    return _LegacyClientModelProvider(target)
 
 
 class SQLiteCacheAdapter:
@@ -692,20 +655,358 @@ class SQLiteCacheAdapter:
         cache_set(get_cache_backend(), key, value, fetched_at=_time.time(), ttl_seconds=ttl)
 
 
-class AgentCoreLLMAdapter:
-    """Unavailable placeholder retained for an explicit fail-closed error."""
+_AGENTCORE_MAX_RESPONSE_BYTES = 1_048_576
+_AGENTCORE_MAX_RESPONSE_EVENTS = 4_096
+_STANCE_LABELS = frozenset({"entailment", "contradiction", "neutral"})
 
-    def __init__(self):
-        raise RuntimeError(
-            "TRUSTFORGE_AGENTCORE is unsupported because AgentCore integration "
-            "is not implemented; use BEDROCK_MODEL_ID"
+
+def _read_agentcore_stream(response: Any) -> bytes:
+    if response is None:
+        return b""
+    if hasattr(response, "read"):
+        raw = response.read(_AGENTCORE_MAX_RESPONSE_BYTES + 1)
+        if not isinstance(raw, bytes):
+            raise TypeError("AgentCore response body must be bytes")
+        if len(raw) > _AGENTCORE_MAX_RESPONSE_BYTES:
+            raise ValueError("AgentCore response body is too large")
+        return raw
+    body = bytearray()
+    for event_count, event in enumerate(response, start=1):
+        if event_count > _AGENTCORE_MAX_RESPONSE_EVENTS:
+            raise ValueError("AgentCore response has too many events")
+        chunk = event.get("chunk", {}).get("bytes", b"")
+        if not isinstance(chunk, bytes):
+            raise TypeError("AgentCore response chunk must be bytes")
+        if chunk:
+            if len(body) + len(chunk) > _AGENTCORE_MAX_RESPONSE_BYTES:
+                raise ValueError("AgentCore response body is too large")
+            body.extend(chunk)
+    return bytes(body)
+
+
+class _AgentCoreTransport:
+    """Offline-testable transport for AWS Bedrock AgentCore ``invoke_agent_runtime``.
+
+    Tests inject ``invoker`` or a mock boto3 ``client`` so no real AWS call is made.
+    Without an injected invoker, ``TRUSTFORGE_AGENTCORE_RUNTIME_ARN`` is mandatory
+    (fail-closed at construction time).
+    """
+
+    def __init__(
+        self,
+        *,
+        runtime_arn: str | None = None,
+        agent_name: str = "trustforge-agent",
+        invoker: Callable[..., dict[str, Any]] | None = None,
+        client: Any | None = None,
+    ) -> None:
+        arn = runtime_arn if runtime_arn is not None else os.environ.get(
+            "TRUSTFORGE_AGENTCORE_RUNTIME_ARN", ""
         )
+        self.runtime_arn = arn.strip()
+        if not self.runtime_arn and invoker is None:
+            raise RuntimeError(
+                "TRUSTFORGE_AGENTCORE requires TRUSTFORGE_AGENTCORE_RUNTIME_ARN "
+                "(unsupported configuration without a runtime ARN); use BEDROCK_MODEL_ID"
+            )
+        self.agent_name = agent_name
+        self._invoker = invoker
+        self._client = client
+
+    def _boto3_client(self) -> Any:
+        if self._client is None:
+            import boto3
+            from botocore.config import Config
+            self._client = boto3.client(
+                "bedrock-agentcore",
+                config=Config(
+                    retries={"max_attempts": 2, "mode": "standard"},
+                    connect_timeout=10,
+                    read_timeout=120,
+                ),
+            )
+        return self._client
+
+    def invoke(
+        self,
+        *,
+        input_text: str,
+        session_id: str | None = None,
+        runtime_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if self._invoker is not None:
+            return self._invoker(
+                agent_name=self.agent_name,
+                input_text=input_text,
+                session_id=session_id,
+                runtime_payload=runtime_payload,
+            )
+
+        runtime_session_id = session_id or str(uuid.uuid4())
+        if not 33 <= len(runtime_session_id) <= 256:
+            return {
+                "run_id": "",
+                "status": "failed",
+                "output": {"error": "AgentCore session ID is invalid"},
+            }
+        payload_dict = dict(runtime_payload or {})
+        payload_dict.setdefault("prompt", input_text)
+        payload_dict["agent_name"] = self.agent_name
+        try:
+            response = self._boto3_client().invoke_agent_runtime(
+                agentRuntimeArn=self.runtime_arn,
+                runtimeSessionId=runtime_session_id,
+                contentType="application/json",
+                accept="application/json",
+                payload=json.dumps(payload_dict, ensure_ascii=False).encode("utf-8"),
+            )
+            raw = _read_agentcore_stream(response.get("response"))
+            status_code = response.get("statusCode")
+            if not isinstance(status_code, int) or not 200 <= status_code < 300:
+                raise ValueError("AgentCore response has no successful status code")
+            if not raw:
+                raise ValueError("AgentCore response body is empty")
+            output = json.loads(raw.decode("utf-8"))
+            if not isinstance(output, dict) or not output:
+                raise ValueError("AgentCore response body is invalid")
+            return {
+                "run_id": str(response.get("runtimeSessionId", "")),
+                "status": "succeeded",
+                "output": output,
+            }
+        except Exception as exc:
+            # Never leak ARNs, credentials, or raw response bodies in errors.
+            return {
+                "run_id": "",
+                "status": "failed",
+                "output": {"error": f"AgentCore invocation failed: {type(exc).__name__}"},
+            }
+
+
+def _agentcore_output_text(output: dict[str, Any]) -> str:
+    for key in ("completion", "text"):
+        value = output.get(key)
+        if isinstance(value, str):
+            return value
+    if isinstance(output.get("output"), str):
+        return output["output"]
+    return json.dumps(output, ensure_ascii=False)
+
+
+class AgentCoreLLMAdapter:
+    """AgentCore-backed legacy ``LLMProvider`` (complete + fail-safe stance classification)."""
+
+    def __init__(
+        self,
+        *,
+        runtime_arn: str | None = None,
+        agent_name: str = "trustforge-agent",
+        session_id: str | None = None,
+        invoker: Callable[..., dict[str, Any]] | None = None,
+        client: Any | None = None,
+        transport: _AgentCoreTransport | None = None,
+    ) -> None:
+        self._transport = transport or _AgentCoreTransport(
+            runtime_arn=runtime_arn,
+            agent_name=agent_name,
+            invoker=invoker,
+            client=client,
+        )
+        self._session_id = session_id
+
+    @property
+    def transport(self) -> _AgentCoreTransport:
+        return self._transport
 
     def complete(self, system: str, prompt: str) -> str:
-        raise RuntimeError("AgentCore integration is unavailable")
+        result = self._transport.invoke(
+            input_text=prompt,
+            session_id=self._session_id,
+            runtime_payload={"system": system, "prompt": prompt, "response_format": "text"},
+        )
+        if result.get("status") != "succeeded":
+            raise RuntimeError(str((result.get("output") or {}).get("error", "AgentCore failed")))
+        return _agentcore_output_text(result.get("output") or {})
 
     def classify_stance(self, claim_a: str, claim_b: str) -> str:
-        raise RuntimeError("AgentCore integration is unavailable")
+        """Classify semantic relation; any failure fails safe to ``"neutral"``."""
+        try:
+            result = self._transport.invoke(
+                input_text=(
+                    "判斷命題 B 相對命題 A 的語意關係，只輸出 JSON "
+                    '{"label": "entailment|contradiction|neutral"}。\n'
+                    f"命題 A：{claim_a}\n命題 B：{claim_b}"
+                ),
+                session_id=self._session_id,
+                runtime_payload={
+                    "system": "你是嚴格的語意關係分類器，只輸出 JSON。",
+                    "response_format": "json",
+                },
+            )
+            if result.get("status") != "succeeded":
+                return "neutral"
+            output = result.get("output") or {}
+            structured = output.get("structured")
+            if not isinstance(structured, dict):
+                structured = parse_json_text(_agentcore_output_text(output))
+            label = (structured or {}).get("label")
+            return label if label in _STANCE_LABELS else "neutral"
+        except Exception:
+            return "neutral"
+
+
+class AgentCoreModelProvider(BaseModelProvider):
+    """AgentCore-backed ``ModelProvider`` (complete / structured_output / usage)."""
+
+    provider_id = "agentcore"
+    offline = False
+    default_model = "agentcore/runtime"
+
+    def __init__(
+        self,
+        *,
+        runtime_arn: str | None = None,
+        agent_name: str = "trustforge-agent",
+        session_id: str | None = None,
+        invoker: Callable[..., dict[str, Any]] | None = None,
+        client: Any | None = None,
+        transport: _AgentCoreTransport | None = None,
+    ) -> None:
+        super().__init__()
+        self._transport = transport or _AgentCoreTransport(
+            runtime_arn=runtime_arn,
+            agent_name=agent_name,
+            invoker=invoker,
+            client=client,
+        )
+        self._session_id = session_id
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        payload: dict[str, Any] = {
+            "system": request.system,
+            "prompt": request.prompt,
+            "response_format": request.response_format,
+        }
+        if request.model is not None:
+            payload["model"] = request.model
+        if request.temperature is not None:
+            payload["temperature"] = request.temperature
+        if request.max_output_tokens is not None:
+            payload["max_output_tokens"] = request.max_output_tokens
+        try:
+            result = self._transport.invoke(
+                input_text=request.prompt,
+                session_id=self._session_id,
+                runtime_payload=payload,
+            )
+        except TimeoutError as exc:
+            raise ModelProviderError(str(exc), category="timeout") from exc
+        except PermissionError as exc:
+            raise ModelProviderError(str(exc), category="auth_error") from exc
+        except ValueError as exc:
+            raise ModelProviderError(str(exc), category="bad_request") from exc
+        except Exception as exc:
+            raise ModelProviderError(str(exc), category="provider_unavailable") from exc
+        if result.get("status") != "succeeded":
+            raise ModelProviderError(
+                str((result.get("output") or {}).get("error", "AgentCore failed")),
+                category="provider_unavailable",
+            )
+        output = result.get("output") or {}
+        text = _agentcore_output_text(output)
+        structured = output.get("structured")
+        if not isinstance(structured, (dict, list)):
+            structured = parse_json_text(text) if request.response_format == "json" else None
+        raw_usage = output.get("usage") or {}
+        input_tokens = int(raw_usage.get("input_tokens", raw_usage.get("inputTokens", 0)) or 0)
+        output_tokens = int(raw_usage.get("output_tokens", raw_usage.get("outputTokens", 0)) or 0)
+        cost_usd = float(raw_usage.get("cost_usd", 0.0) or 0.0)
+        usage = self._track_usage(ModelUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
+            cost_usd=cost_usd,
+        ))
+        return ModelResponse(
+            text=text,
+            model=request.model or str(output.get("model") or "agentcore/runtime"),
+            provider=self.provider_id,
+            usage=usage,
+            structured=structured,
+        )
+
+
+class AgentCoreRuntime(BaseAgentRuntime):
+    """AgentCore-backed ``AgentRuntime`` (session / run / tool / trace)."""
+
+    runtime_id = "agentcore"
+    offline = False
+
+    def __init__(
+        self,
+        *,
+        runtime_arn: str | None = None,
+        agent_name: str = "trustforge-agent",
+        invoker: Callable[..., dict[str, Any]] | None = None,
+        client: Any | None = None,
+        transport: _AgentCoreTransport | None = None,
+    ) -> None:
+        self._transport = transport or _AgentCoreTransport(
+            runtime_arn=runtime_arn,
+            agent_name=agent_name,
+            invoker=invoker,
+            client=client,
+        )
+        self._runs: dict[str, RuntimeRun] = {}
+        self.traces: list[tuple[str, RuntimeTraceEvent]] = []
+
+    def capabilities(self) -> list[RuntimeCapability]:
+        return [
+            RuntimeCapability(name="session", version="1"),
+            RuntimeCapability(name="tool-run", version="1"),
+        ]
+
+    def start_session(self, metadata: dict[str, Any] | None = None) -> RuntimeSession:
+        return RuntimeSession(session_id=str(uuid.uuid4()), metadata=dict(metadata or {}))
+
+    def start_run(
+        self,
+        session: RuntimeSession,
+        *,
+        input: dict[str, Any],
+        tools: list[RuntimeToolCall] | None = None,
+    ) -> RuntimeRun:
+        payload = {
+            "input": dict(input),
+            "tools": [
+                {"name": tool.name, "arguments": dict(tool.arguments), "timeout_sec": tool.timeout_sec}
+                for tool in tools or []
+            ],
+        }
+        prompt = str(input.get("prompt") or input.get("task") or "")
+        result = self._transport.invoke(
+            input_text=prompt,
+            session_id=session.session_id,
+            runtime_payload=payload,
+        )
+        status: RunStatus = "succeeded" if result.get("status") == "succeeded" else "failed"
+        run = RuntimeRun(
+            run_id=str(result.get("run_id") or session.session_id),
+            status=status,
+            output=dict(result.get("output") or {}),
+        )
+        self._runs[run.run_id] = run
+        return run
+
+    def cancel_run(self, run_id: str) -> bool:
+        run = self._runs.get(run_id)
+        if run is None:
+            return False
+        self._runs[run_id] = RuntimeRun(run_id=run_id, status="cancelled", output=run.output)
+        return True
+
+    def trace(self, run_id: str, event: RuntimeTraceEvent) -> None:
+        self.traces.append((run_id, event))
 
 
 class NullLLMAdapter:
@@ -733,69 +1034,160 @@ class NullCacheAdapter:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-def _resolve_llm_from_env(*, bedrock_client_factory=None) -> tuple[LLMProvider, str]:
-    """根據環境變數選擇 LLM adapter。"""
-    import os
+def _make_bedrock_client(factory, *, offline: bool, stance_offline: bool | None):
+    if factory is None:
+        from .bedrock import BedrockClient
+        return BedrockClient(offline=offline, stance_offline=stance_offline)
+    try:
+        params = inspect.signature(factory).parameters.values()
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        names = {p.name for p in params}
+    except (TypeError, ValueError):
+        accepts_kwargs, names = False, set()
+    if accepts_kwargs or "offline" in names or "stance_offline" in names:
+        return factory(offline=offline, stance_offline=stance_offline)
+    return factory()
 
+
+def _resolve_llm_from_env(
+    *,
+    bedrock_client_factory=None,
+    stance_offline: bool | None = None,
+    default_llm: str | None = None,
+    agentcore_invoker: Callable[..., dict[str, Any]] | None = None,
+) -> tuple[LLMProvider, str]:
+    """根據環境變數與預設後端選擇 LLM adapter。"""
     if os.environ.get("TRUSTFORGE_AGENTCORE") == "1":
-        raise RuntimeError(
-            "TRUSTFORGE_AGENTCORE=1 is unsupported because AgentCore integration "
-            "is not implemented; use BEDROCK_MODEL_ID"
-        )
+        return AgentCoreLLMAdapter(invoker=agentcore_invoker), "agentcore"
 
-    if os.environ.get("BEDROCK_MODEL_ID"):
-        if bedrock_client_factory is not None:
-            return BedrockLLMAdapter(client=bedrock_client_factory()), "bedrock"
-        return BedrockLLMAdapter(), "bedrock"
+    if os.environ.get("BEDROCK_MODEL_ID") or default_llm == "bedrock":
+        client = _make_bedrock_client(
+            bedrock_client_factory, offline=False, stance_offline=stance_offline
+        )
+        return BedrockLLMAdapter(client=client), "bedrock"
 
     return NullLLMAdapter(), "null"
 
 
 def _resolve_cache_from_env() -> tuple[CacheProvider, str]:
     """根據環境變數選擇 Cache adapter。"""
-    import os
-
     if os.environ.get("CACHE_BACKEND", "").lower() == "sqlite":
         return SQLiteCacheAdapter(), "sqlite"
 
     return NullCacheAdapter(), "null"
 
 
+def _model_provider_for_llm(llm: LLMProvider) -> ModelProvider:
+    if isinstance(llm, BedrockLLMAdapter):
+        return BedrockModelProvider(client=llm.client)
+    if isinstance(llm, AgentCoreLLMAdapter):
+        return AgentCoreModelProvider(transport=llm.transport)
+    return as_model_provider(llm)
+
+
 def resolve_providers(
     *,
     llm: LLMProvider | None = None,
+    model: ModelProvider | None = None,
+    runtime: AgentRuntime | None = None,
     cache: CacheProvider | None = None,
     source: SourceProvider | None = None,
     observability: ObservabilityProvider | None = None,
     budget: BudgetProvider | None = None,
     offline: bool = False,
+    stance_offline: bool | None = None,
+    default_llm: str | None = None,
     bedrock_client_factory=None,
+    agentcore_invoker: Callable[..., dict[str, Any]] | None = None,
 ) -> ProviderSet:
-    """Resolve providers for a pipeline run.
+    """Resolve model, agent runtime, and supporting providers for a pipeline run.
 
-    Accepts optional explicit provider instances. For any not provided,
-    resolves from environment or falls back to Null/Fake adapters.
+    Explicit instances take precedence; otherwise providers resolve from runtime
+    environment (``TRUSTFORGE_AGENTCORE=1`` → AgentCore; ``BEDROCK_MODEL_ID`` or
+    ``default_llm="bedrock"`` → Bedrock; ``offline=True`` → offline adapters).
+    The resolved ``llm``, ``model``, and ``runtime`` share the same underlying
+    client/transport so provider identity is consistent across all consumers.
     """
     resolutions: list[ProviderResolution] = []
 
-    # --- LLM ---
+    # --- LLM (legacy bridge until Phase 3 domain decoupling) ---
     if llm is not None:
         resolved_llm = llm
+        llm_configured = llm_resolved = "explicit"
+        llm_fallback = ""
+    elif offline:
+        llm_fallback = "offline=True"
+        if default_llm == "bedrock":
+            resolved_llm = BedrockLLMAdapter(
+                client=_make_bedrock_client(
+                    bedrock_client_factory, offline=True, stance_offline=stance_offline
+                )
+            )
+            llm_configured, llm_resolved = "offline", "bedrock"
+        else:
+            resolved_llm = NullLLMAdapter()
+            llm_configured, llm_resolved = "offline", "null"
+    else:
+        resolved_llm, llm_resolved = _resolve_llm_from_env(
+            bedrock_client_factory=bedrock_client_factory,
+            stance_offline=stance_offline,
+            default_llm=default_llm,
+            agentcore_invoker=agentcore_invoker,
+        )
+        llm_configured = llm_resolved
+        llm_fallback = ""
+    resolutions.append(ProviderResolution(
+        key="llm", configured=llm_configured, resolved=llm_resolved,
+        invoked=False, fallback_reason=llm_fallback,
+    ))
+
+    # --- ModelProvider (complete / structured_output / usage) ---
+    if model is not None:
+        resolved_model = model
+        model_configured = model_resolved = "explicit"
+        model_fallback = ""
+    else:
+        resolved_model = _model_provider_for_llm(resolved_llm)
+        model_configured = llm_configured
+        model_resolved = (
+            "bedrock" if isinstance(resolved_llm, BedrockLLMAdapter)
+            else "agentcore" if isinstance(resolved_llm, AgentCoreLLMAdapter)
+            else "null" if isinstance(resolved_llm, NullLLMAdapter)
+            else "explicit"
+        )
+        model_fallback = llm_fallback
+    resolutions.append(ProviderResolution(
+        key="model", configured=model_configured, resolved=model_resolved,
+        invoked=False, fallback_reason=model_fallback,
+    ))
+
+    # --- AgentRuntime (session / run / tool / trace) ---
+    if runtime is not None:
+        resolved_runtime = runtime
         resolutions.append(ProviderResolution(
-            key="llm", configured="explicit", resolved="explicit", invoked=False,
+            key="runtime", configured="explicit", resolved="explicit", invoked=False,
         ))
     elif offline:
-        resolved_llm = NullLLMAdapter()
+        resolved_runtime = NullAgentRuntime()
         resolutions.append(ProviderResolution(
-            key="llm", configured="offline", resolved="null",
+            key="runtime", configured="offline", resolved="null",
             invoked=False, fallback_reason="offline=True",
         ))
-    else:
-        resolved_llm, adapter_name = _resolve_llm_from_env(
-            bedrock_client_factory=bedrock_client_factory
+    elif os.environ.get("TRUSTFORGE_AGENTCORE") == "1":
+        resolved_runtime = AgentCoreRuntime(
+            transport=resolved_llm.transport
+            if isinstance(resolved_llm, AgentCoreLLMAdapter)
+            else None,
+            invoker=None if isinstance(resolved_llm, AgentCoreLLMAdapter) else agentcore_invoker,
         )
         resolutions.append(ProviderResolution(
-            key="llm", configured=adapter_name, resolved=adapter_name, invoked=False,
+            key="runtime", configured="agentcore", resolved="agentcore", invoked=False,
+        ))
+    else:
+        resolved_runtime = NullAgentRuntime()
+        resolutions.append(ProviderResolution(
+            key="runtime", configured="builtin", resolved="null",
+            invoked=False, fallback_reason="no agent runtime configured",
         ))
 
     # --- Cache ---
@@ -837,4 +1229,6 @@ def resolve_providers(
         observability=resolved_obs,  # type: ignore[arg-type]
         budget=resolved_budget,  # type: ignore[arg-type]
         resolutions=resolutions,
+        model=resolved_model,
+        runtime=resolved_runtime,
     )

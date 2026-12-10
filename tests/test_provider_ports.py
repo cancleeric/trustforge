@@ -540,11 +540,13 @@ class TestResolveProviders:
         assert ps.llm is my_llm
 
     def test_resolution_metadata(self):
-        """ProviderSet.resolutions 記錄每個 key 的解析結果。"""
+        """ProviderSet.resolutions 記錄每個 key 的解析結果（#1446 新增 model/runtime）。"""
         ps = resolve_providers(offline=True)
-        assert len(ps.resolutions) == 5
+        assert len(ps.resolutions) == 7
         keys = [r.key for r in ps.resolutions]
         assert "llm" in keys
+        assert "model" in keys
+        assert "runtime" in keys
         assert "cache" in keys
 
     def test_explicit_resolution_metadata(self):
@@ -669,10 +671,12 @@ class TestPipelineProviderRuntimePath:
             query, coin, qtype, docs, *, client, log,
             ledger_persistence_observer=None,
             run_scope_id="",
+            model_provider=None,
         ):
             if ledger_persistence_observer is not None:
                 ledger_persistence_observer(True, 0.0)
             seen["client"] = client
+            seen["model_provider"] = model_provider
             return (
                 Report(
                     coin=coin,
@@ -895,7 +899,8 @@ class TestFailureNotSilent:
                 with pytest.raises(RuntimeError, match="TRUSTFORGE_AGENTCORE"):
                     AgentCoreLLMAdapter()
 
-    def test_agentcore_complete_not_implemented(self):
-        with patch.dict(os.environ, {"TRUSTFORGE_AGENTCORE": "1"}):
-            with pytest.raises(RuntimeError, match="not implemented"):
+    def test_agentcore_missing_runtime_arn_fails_closed(self):
+        """#1446: AgentCoreLLMAdapter is implemented; missing ARN still fails closed."""
+        with patch.dict(os.environ, {}, clear=True):
+            with pytest.raises(RuntimeError, match="TRUSTFORGE_AGENTCORE_RUNTIME_ARN"):
                 AgentCoreLLMAdapter()

@@ -20,12 +20,14 @@ import time
 from dataclasses import replace
 from typing import Callable, Iterable
 
-from ..bedrock import BedrockClient
+from agent_platform_kit.ports import ModelProvider, ModelRequest
+
 from ..budget_guard import record_unledgered_spend
 from ..direction_resolution import resolve_direction
 from ..execlog import ExecutionLog
 from ..ingestion.base import Document, _matches_coin
-from ..ledger import append_run, estimate_cost
+from ..ledger import append_run
+from ..ports import BedrockLLMAdapter, as_model_provider, resolve_providers
 from ..schema import BasisItem, Evidence, QuestionType, Report, iso_utc
 from ..term_annotations import annotate_terms
 from ..trust.scoring import KIND_REPUTATION, ScoredClaim, TrustedBrief
@@ -441,12 +443,97 @@ def _stance_consensus_direction(supporting: list[ScoredClaim]) -> str | None:
     return None
 
 
+class _ModelProviderClientBridge:
+    """Expose a ``ModelProvider`` through the legacy orchestrator client surface.
+
+    Claim extraction and stance classification remain on the legacy bridge until
+    Phase 3 (#1447) decouples their domain contracts; narrative/review/direction
+    completions go directly through ``ModelProvider``.
+    """
+
+    def __init__(self, model_provider: ModelProvider) -> None:
+        self._model_provider = model_provider
+        self.offline = bool(
+            getattr(model_provider, "offline", model_provider.provider_id == "null")
+        )
+        self.stance_offline = self.offline
+        self.config = type(
+            "_ModelProviderConfig", (),
+            {"model_id": getattr(model_provider, "default_model", None)},
+        )()
+        self.cost_events: list[dict] = []
+
+    def complete(self, system: str, prompt: str):
+        from types import SimpleNamespace
+        resp = self._model_provider.complete(ModelRequest(system=system, prompt=prompt))
+        return SimpleNamespace(
+            text=resp.text,
+            input_tokens=resp.usage.input_tokens,
+            output_tokens=resp.usage.output_tokens,
+            model_id=resp.model or None,
+        )
+
+    def extract_claims_with_llm(self, docs, log=None, *, mode=None, question=None):
+        from ..trust.scoring import extract_claims
+        return extract_claims(docs)
+
+    def classify_stance(self, claim_a: str, claim_b: str) -> str:
+        return "neutral"
+
+
+class _ModelProviderCompletionBridge:
+    """Minimal ``complete(system, prompt) -> .text`` adapter for semantic_direction."""
+
+    def __init__(self, model_provider: ModelProvider) -> None:
+        self._model_provider = model_provider
+        self.offline = bool(
+            getattr(model_provider, "offline", model_provider.provider_id == "null")
+        )
+
+    def complete(self, system: str, prompt: str):
+        return self._model_provider.complete(ModelRequest(system=system, prompt=prompt))
+
+
+def _resolve_orchestrator_providers(client, model_provider: ModelProvider | None):
+    """Resolve missing client/provider without constructing BedrockClient directly."""
+    if client is None and model_provider is None:
+        providers = resolve_providers(offline=True, default_llm="bedrock")
+        if isinstance(providers.llm, BedrockLLMAdapter):
+            client = providers.llm.client
+        model_provider = providers.model
+    if model_provider is None:
+        model_provider = as_model_provider(client)
+    if client is None:
+        client = _ModelProviderClientBridge(model_provider)
+    return client, model_provider
+
+
+def _is_offline_provider(client, model_provider: ModelProvider) -> bool:
+    offline = getattr(client, "offline", None)
+    if offline is not None:
+        return bool(offline)
+    return bool(getattr(model_provider, "offline", model_provider.provider_id == "null"))
+
+
+def _configured_model_id(client, model_provider: ModelProvider) -> str | None:
+    return getattr(model_provider, "default_model", None) or getattr(
+        getattr(client, "config", None), "model_id", None
+    )
+
+
+def _completion_model_label(client, model_provider: ModelProvider, response_model: str) -> str:
+    return _configured_model_id(client, model_provider) or response_model or "offline"
+
+
 def _direction(supporting: list[ScoredClaim],
-               all_scored: list[ScoredClaim] | None = None) -> str:
+               all_scored: list[ScoredClaim] | None = None,
+               *,
+               client=None,
+               model_provider: ModelProvider | None = None) -> str:
     """統一方向判定：LLM 語意分析 → offline fallback (OHLCV 統計)。
 
     唯一管線（Issue #372 統一）：
-    1. Bedrock/AgentCore 可用 → LLM 語意分析（analyze_direction + aggregate_votes）
+    1. 已解析的 ModelProvider 可用 → LLM 語意分析（analyze_direction + aggregate_votes）
     2. offline → OHLCV 報酬率統計 fallback
 
     不再有 Layer 1/2/3 多層 fallback。
@@ -461,12 +548,19 @@ def _direction(supporting: list[ScoredClaim],
     時效衰減可能 trust<0.50 被排除在 supporting 之外，但它們是自行從官方
     OHLCV 計算的客觀事實，方向判定不應受信任門檻限制。提供此參數時，
     `_price_trend_direction` 在 supporting 無 price claims 時會從中查找。
+    `client` / `model_provider`：由 `build_report` 傳入本次 run 已解析的同一個
+    provider，確保方向判定與行文／複審使用一致的 provider identity（#1446）。
     """
     # === 主路徑：LLM 語意分析 ===
     try:
         from ..semantic_direction import analyze_direction, aggregate_votes
-        client = BedrockClient()
-        if not client.offline:
+        if client is None and model_provider is None:
+            # 直接呼叫 _direction 且未給 provider 時，保留原本 BedrockClient()
+            # 的線上預設（未設 model_id 時由 analyze_direction 吸收例外）。
+            model_provider = resolve_providers(offline=False, default_llm="bedrock").model
+        elif model_provider is None:
+            model_provider = as_model_provider(client)
+        if not _is_offline_provider(client, model_provider):
             evidence_by_type: dict[str, list[str]] = {}
             source_claims = all_scored if all_scored else supporting
             for sc in source_claims:
@@ -480,7 +574,9 @@ def _direction(supporting: list[ScoredClaim],
                 if st:
                     evidence_by_type.setdefault(st, []).append(sc.claim.text)
             if evidence_by_type:
-                votes = analyze_direction(evidence_by_type, client)
+                votes = analyze_direction(
+                    evidence_by_type, _ModelProviderCompletionBridge(model_provider)
+                )
                 if votes:
                     direction, conf = aggregate_votes(votes)
                     return {"bullish": "偏多", "bearish": "偏空", "neutral": "中性"}.get(direction, "中性")
@@ -602,7 +698,7 @@ def aggregate_trust_by_kind(evidence: list[Evidence]) -> dict[str, dict]:
     return out
 
 
-def _harvest_stance_cost_events(client: BedrockClient, log: ExecutionLog) -> None:
+def _harvest_stance_cost_events(client, log: ExecutionLog) -> None:
     """收割 `client.cost_events`（stance 語意分類真呼叫的成本）進 `log`，並清空。
 
     `classify_stance` 的成本無法在深層 O(n²) 迴圈中方便帶入 log，改由
@@ -1126,14 +1222,15 @@ def detect_cross_source_signal(
 
 
 def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief,
-                 client: BedrockClient | None = None,
+                 client=None,
                  log: ExecutionLog | None = None,
                  now_fn=time.time,
                  stance_fn: Callable[[str, str], str] | None = None,
                  scored: list[ScoredClaim] | None = None,
                  kernel_judgment: KernelJudgment | None = None,
                  locale: str = _loc.DEFAULT_LOCALE,
-                 run_scope_id: str = "") -> tuple[Report, list[Evidence]]:
+                 run_scope_id: str = "",
+                 model_provider: ModelProvider | None = None) -> tuple[Report, list[Evidence]]:
     """`stance_fn`：選填。供跨源 stance_pairs 偵測（Step 2.5）使用；未提供時
     （例如直接呼叫 `build_report` 的測試）會自建一份**有預算上限**的
     stance_fn（`build_stance_fn`，綁 `log.remaining()`），不會無上限直接打
@@ -1182,7 +1279,7 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
     log/telemetry summary 刻意不隨語系改變——見 `narrative_locale` 模組
     docstring。
     """
-    client = client or BedrockClient(offline=True)
+    client, model_provider = _resolve_orchestrator_providers(client, model_provider)
     log = log or ExecutionLog(now_fn=now_fn)
     locale = _loc.normalize_locale(locale)
     _tele_t0 = time.perf_counter()
@@ -1373,7 +1470,10 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
             if is_abstain
             else ("low_confidence" if is_low_confidence else "normal")
         )
-        direction = _direction(brief.supporting, all_scored=scored)
+        direction = _direction(
+            brief.supporting, all_scored=scored,
+            client=client, model_provider=model_provider,
+        )
     # W4 codex 對抗審第 2 輪 [HIGH-1]：三態字面值下放給 `schema.Report.
     # decision_state`，供 UI／analyze.json 消費端結構化辨態（見該欄位註解），
     # 不必再各自重算 calibrated 門檻。
@@ -1491,20 +1591,21 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
     )
     _t_step3 = log._now()
     narrative_service_failed = False
+    _result_step3 = None
     try:
-        _result_step3 = client.complete(system=_loc.system_prompt(locale), prompt=prompt)
+        _result_step3 = model_provider.complete(
+            ModelRequest(system=_loc.system_prompt(locale), prompt=prompt)
+        )
         narrative = _result_step3.text
         # 離線也會走到這（complete() 離線回傳 token=0 的佔位結果），故這裡永遠
         # 記一筆：線上是真花費，離線是 $0 ——帳本兩種情況都看得到本次 Step3 呼叫。
         log.record_llm_cost(
-            _result_step3.model_id,
-            _result_step3.input_tokens,
-            _result_step3.output_tokens,
-            estimate_cost(
-                _result_step3.model_id, _result_step3.input_tokens, _result_step3.output_tokens
-            ),
+            _result_step3.model or None,
+            _result_step3.usage.input_tokens,
+            _result_step3.usage.output_tokens,
+            _result_step3.usage.cost_usd,
         )
-        if client.offline:
+        if _is_offline_provider(client, model_provider):
             narrative = _loc.offline_narrative(locale)
     except Exception:
         # Bedrock 失敗 → 用結構化判斷當行文降級,不中斷管線(且仍記錄此步 log)
@@ -1515,7 +1616,9 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
     log.record(
         "bedrock.complete",
         params={"step": 3, "task": "narrative_with_citations",
-                "model": client.config.model_id or "offline",
+                "model": _completion_model_label(
+                    client, model_provider, _result_step3.model if _result_step3 else ""
+                ),
                 "prompt_injection_suspected": (
                     query_injection_suspected or claim_injection_suspected
                 ),
@@ -1812,11 +1915,12 @@ def run_agent_pipeline(
     coin: str,
     qtype: QuestionType,
     docs: list[Document],
-    client: BedrockClient | None = None,
+    client=None,
     log: ExecutionLog | None = None,
     now_fn=time.time,
     ledger_persistence_observer: Callable[[bool, float], None] | None = None,
     run_scope_id: str = "",
+    model_provider: ModelProvider | None = None,
 ) -> tuple[Report, list[Evidence]]:
     """三步驟顯式推理鏈。
 
@@ -1829,7 +1933,7 @@ def run_agent_pipeline(
     """
     from ..trust.scoring import build_stance_fn  # 延遲匯入避免頂層循環
 
-    client = client or BedrockClient(offline=True)
+    client, model_provider = _resolve_orchestrator_providers(client, model_provider)
     log = log or ExecutionLog(now_fn=now_fn)
     # comparison 兩幣共用同一個 log（見 pipeline.run_comparison）：若帳本收尾直接
     # 掃「log.events 全部」的 llm.cost，第二輪會把第一輪已寫過的成本又算一次
@@ -1977,6 +2081,7 @@ def run_agent_pipeline(
         scored=report_scored,
         kernel_judgment=kernel_judgment,
         run_scope_id=run_scope_id,
+        model_provider=model_provider,
     )
     # 防禦性再收割一次（demo 可靠性 #32 追加 cost-integrity HIGH 修正）：
     # build_report() 內部已在 Step2.5 偵測後自行收割一次，這裡屬於
@@ -1989,8 +2094,8 @@ def run_agent_pipeline(
     # Step 4: 限制複審（Bedrock #3，選用）
     # ------------------------------------------------------------------
     _should_step4 = (
-        not client.offline
-        and client.config.model_id
+        not _is_offline_provider(client, model_provider)
+        and _configured_model_id(client, model_provider)
         and log.remaining() > _STEP4_MIN_BUDGET_SEC
     )
     if _should_step4:
@@ -2006,15 +2111,16 @@ def run_agent_pipeline(
         )
         _t4 = log._now()      # 先賦值,確保 except 路徑也能算耗時(不依賴 dir() 探測)
         _additions: list[str] = []
+        _result_step4 = None
         try:
-            _result_step4 = client.complete(system=_STEP4_SYSTEM, prompt=_review_prompt)
+            _result_step4 = model_provider.complete(
+                ModelRequest(system=_STEP4_SYSTEM, prompt=_review_prompt)
+            )
             log.record_llm_cost(
-                _result_step4.model_id,
-                _result_step4.input_tokens,
-                _result_step4.output_tokens,
-                estimate_cost(
-                    _result_step4.model_id, _result_step4.input_tokens, _result_step4.output_tokens
-                ),
+                _result_step4.model or None,
+                _result_step4.usage.input_tokens,
+                _result_step4.usage.output_tokens,
+                _result_step4.usage.cost_usd,
             )
             _review_raw = _result_step4.text
             _s = _review_raw.find("[")
@@ -2035,7 +2141,9 @@ def run_agent_pipeline(
         log.record(
             "bedrock.complete",
             params={"step": 4, "task": "limitation_review",
-                    "model": client.config.model_id or "offline",
+                    "model": _completion_model_label(
+                        client, model_provider, _result_step4.model if _result_step4 else ""
+                    ),
                     "step_elapsed_sec": _step4_elapsed},
             summary=f"Step4 限制複審；補充 {len(_additions)} 條；耗時 {_step4_elapsed}s",
         )

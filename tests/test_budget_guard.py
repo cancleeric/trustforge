@@ -5,7 +5,7 @@
   `_isolate_cost_ledger` autouse fixture 已把 `TRUSTFORGE_COST_LEDGER_PATH`
   指到 tmp_path），不涉及任何網路呼叫。
 - `pipeline.run()` 整合測試一律 monkeypatch `pipeline.collect`（比照
-  `test_credit_safe_modes.py` 既有慣例）+ 直接 spy `pipeline.BedrockClient`
+  `test_credit_safe_modes.py` 既有慣例）+ 直接 spy `trustforge.bedrock.BedrockClient`
   建構參數；測試文件刻意只用「單一 news 來源」（`_make_real_docs()`，跟
   `test_credit_safe_modes.py` 完全同款），確保 Step2/Step2.5 沒有第二個
   同類（news/social）主張可配對，`_detect_stance_pairs` 不會產生任何候選
@@ -206,13 +206,14 @@ def test_run_default_no_new_env_behaves_byte_identical(monkeypatch):
     monkeypatch.setattr(pl, "collect", _fake_collect)
 
     captured = []
-    orig_cls = pl.BedrockClient
+    from trustforge.bedrock import BedrockClient as _OrigBedrockClient
+    orig_cls = _OrigBedrockClient
 
     def spy_cls(*args, **kwargs):
         captured.append(kwargs)
         return orig_cls(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="off",
@@ -234,13 +235,14 @@ def test_run_daily_cap_hit_forces_bedrock_mode_to_full_offline_abstain(monkeypat
     monkeypatch.setattr(pl, "collect", _fake_collect)
 
     captured = []
-    orig_cls = pl.BedrockClient
+    from trustforge.bedrock import BedrockClient as _OrigBedrockClient
+    orig_cls = _OrigBedrockClient
 
     def spy_cls(*args, **kwargs):
         captured.append(kwargs)
         return orig_cls(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="bedrock",
@@ -260,13 +262,14 @@ def test_run_daily_cap_hit_forces_online_stance_abstain_in_real_off_mode(monkeyp
     monkeypatch.setattr(pl, "collect", _fake_collect)
 
     captured = []
-    orig_cls = pl.BedrockClient
+    from trustforge.bedrock import BedrockClient as _OrigBedrockClient
+    orig_cls = _OrigBedrockClient
 
     def spy_cls(*args, **kwargs):
         captured.append(kwargs)
         return orig_cls(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="off",
@@ -286,13 +289,14 @@ def test_run_daily_cap_not_hit_but_switch_off_stays_fully_offline_no_note(monkey
     monkeypatch.setattr(pl, "collect", _fake_collect)
 
     captured = []
-    orig_cls = pl.BedrockClient
+    from trustforge.bedrock import BedrockClient as _OrigBedrockClient
+    orig_cls = _OrigBedrockClient
 
     def spy_cls(*args, **kwargs):
         captured.append(kwargs)
         return orig_cls(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="off",
@@ -367,13 +371,14 @@ def test_run_online_stance_activates_when_switch_on_and_cap_not_exceeded(monkeyp
     monkeypatch.setattr(pl, "collect", _fake_collect)
 
     captured = []
-    orig_cls = pl.BedrockClient
+    from trustforge.bedrock import BedrockClient as _OrigBedrockClient
+    orig_cls = _OrigBedrockClient
 
     def spy_cls(*args, **kwargs):
         captured.append(kwargs)
         return orig_cls(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="off",
@@ -395,13 +400,14 @@ def test_run_force_stance_offline_degrades_even_when_switch_on_and_cap_not_excee
     monkeypatch.setattr(pl, "collect", _fake_collect)
 
     captured = []
-    orig_cls = pl.BedrockClient
+    from trustforge.bedrock import BedrockClient as _OrigBedrockClient
+    orig_cls = _OrigBedrockClient
 
     def spy_cls(*args, **kwargs):
         captured.append(kwargs)
         return orig_cls(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     report, evidence, log = pl.run(
         "BTC", "分析 BTC", QuestionType.MULTI_SOURCE, data_mode="live", llm_mode="off",
@@ -423,13 +429,14 @@ def test_run_comparison_propagates_force_stance_offline_to_both_coins(monkeypatc
     monkeypatch.setattr(pl, "collect", _fake_collect)
 
     captured = []
-    orig_cls = pl.BedrockClient
+    from trustforge.bedrock import BedrockClient as _OrigBedrockClient
+    orig_cls = _OrigBedrockClient
 
     def spy_cls(*args, **kwargs):
         captured.append(kwargs)
         return orig_cls(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     pl.run_comparison(
         "BTC", "ETH", "比較 BTC 與 ETH", data_mode="live", llm_mode="off",

@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Any
 
 from .agent.orchestrator import run_agent_pipeline
-from .bedrock import BedrockClient, LLMResult
+from .bedrock import LLMResult
 from .brand_logos import source_display_name
 from .budget_guard import (
     daily_cap_exceeded,
@@ -24,7 +24,7 @@ from .comparison_contract import ComparisonRunResult, build_comparison_report
 from .execlog import ExecutionLog
 from .ingestion.base import collect, execution_log_context
 from .policy import PolicyExecutor
-from .ports import BedrockLLMAdapter, LLMProvider, NullLLMAdapter, resolve_providers
+from .ports import LLMProvider, NullLLMAdapter, resolve_providers
 from .schema import COIN_POOL, Evidence, QuestionType, Report
 from .skills import run_skill_manifest
 
@@ -65,8 +65,10 @@ class _ProviderClient:
 
 
 def _client_from_llm_provider(provider: LLMProvider | None, *, offline: bool, stance_offline: bool):
-    if isinstance(provider, BedrockLLMAdapter):
-        client = provider.client
+    # BedrockLLMAdapter exposes the resolved BedrockClient via `.client` without
+    # importing the concrete adapter class here (provider resolution owns it).
+    client = getattr(provider, "client", None)
+    if client is not None and hasattr(client, "complete") and hasattr(client, "config"):
         client.offline = offline
         client.stance_offline = stance_offline
         return client
@@ -332,17 +334,16 @@ def run(coin: str, query: str, qtype: QuestionType,
     elif _online_stance_wanted and force_stance_offline:
         _degrade_reason = "rate_limit"
 
+    # Resolve LLM / ModelProvider / AgentRuntime through the central resolver
+    # (#1446) instead of constructing BedrockClient directly. Budget/cap/pricing
+    # gates above remain the sole authority on `llm_offline` / `stance_offline`.
     providers = resolve_providers(
-        llm=BedrockLLMAdapter(
-            client=BedrockClient(
-                offline=llm_offline,
-                stance_offline=stance_offline,
-            )
-        ),
         offline=llm_offline,
+        stance_offline=stance_offline,
+        default_llm="bedrock",
     )
     for resolution in providers.resolutions:
-        if resolution.key == "llm":
+        if resolution.key in {"llm", "model"}:
             resolution.invoked = True
         log.record(
             "provider.resolve",
@@ -378,6 +379,7 @@ def run(coin: str, query: str, qtype: QuestionType,
             client=llm_client, log=log,
             ledger_persistence_observer=_observe_ledger_persistence,
             run_scope_id=run_scope_id,
+            model_provider=providers.model,
         )
         if "report" in _runtime_policies:
             _apply_report_policy(
@@ -533,9 +535,14 @@ def run_comparison(
         try:
             from .comparison_synthesis import synthesize_comparison_with_bedrock
 
-            bedrock_client = BedrockClient(offline=offline)
+            synthesis_providers = resolve_providers(offline=offline, default_llm="bedrock")
+            synthesis_client = _client_from_llm_provider(
+                synthesis_providers.llm,
+                offline=offline,
+                stance_offline=offline,
+            )
             comparison = synthesize_comparison_with_bedrock(
-                bedrock_client, comparison, evidence_a, evidence_b
+                synthesis_client, comparison, evidence_a, evidence_b
             )
         except Exception:
             # Bedrock failure → keep deterministic fallback
