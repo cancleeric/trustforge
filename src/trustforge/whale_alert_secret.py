@@ -279,7 +279,8 @@ def resolve_api_key(
                 and _cached_epoch == cached_epoch
             )
         if not still_current:
-            invalidate_cache()
+            # A concurrent local writer/invalidation already advanced the cache
+            # generation (and may be mid-verification); do NOT bump it again.
             return None, "unavailable"
         if (
             parsed is not None

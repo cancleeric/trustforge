@@ -869,6 +869,82 @@ def test_warm_cache_rechecks_generation_after_epoch_read(monkeypatch):
     assert whale_alert_secret._cached_value is None
 
 
+def test_stale_warm_reader_does_not_abort_concurrent_put_verification(monkeypatch):
+    """R2-1：R 暖快取阻塞於 epoch 讀取 → W 完成 put_api_key 寫入並進入 round-trip
+    → 放行 R（發現 still_current=False）→ R 不得再呼叫 invalidate_cache() 推進
+    generation，否則 W 的 round-trip 會誤判 generation 改變而拋 RuntimeError。"""
+    class CoordinatedEpochSSM(FakeSSM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reader_thread: threading.Thread | None = None
+            self.writer_thread: threading.Thread | None = None
+            self.reader_blocked = threading.Event()
+            self.allow_reader_return = threading.Event()
+            self.writer_in_roundtrip = threading.Event()
+            self.reader_finished = threading.Event()
+
+        def get_parameter(self, **kwargs):
+            current = threading.current_thread()
+            if (
+                kwargs["Name"] == _TEST_EPOCH_PARAMETER
+                and current is self.reader_thread
+            ):
+                self.reader_blocked.set()
+                if not self.allow_reader_return.wait(timeout=5):
+                    raise RuntimeError("timed out waiting to release warm reader")
+            if (
+                kwargs["Name"] == _TEST_PARAMETER
+                and current is self.writer_thread
+            ):
+                self.writer_in_roundtrip.set()
+                if not self.reader_finished.wait(timeout=5):
+                    raise RuntimeError("timed out waiting for warm reader to finish")
+            return super().get_parameter(**kwargs)
+
+    fake = CoordinatedEpochSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    old_key = "r2-old-whale-key-1234567890"
+    new_key = "r2-new-whale-key-1234567890"
+    whale_alert_secret.put_api_key(old_key)
+    assert whale_alert_secret.resolve_api_key() == (old_key, "ssm")
+
+    reader_outcome: list[tuple[str | None, str]] = []
+    writer_outcome: list[whale_alert_secret.SecretStatus] = []
+    writer_errors: list[Exception] = []
+
+    def run_reader() -> None:
+        try:
+            reader_outcome.append(whale_alert_secret.resolve_api_key())
+        finally:
+            fake.reader_finished.set()
+
+    def run_writer() -> None:
+        try:
+            writer_outcome.append(whale_alert_secret.put_api_key(new_key))
+        except Exception as exc:
+            writer_errors.append(exc)
+
+    reader = threading.Thread(target=run_reader)
+    writer = threading.Thread(target=run_writer)
+    fake.reader_thread = reader
+    fake.writer_thread = writer
+
+    reader.start()
+    assert fake.reader_blocked.wait(timeout=5)
+    writer.start()
+    assert fake.writer_in_roundtrip.wait(timeout=5)
+
+    fake.allow_reader_return.set()
+    reader.join(timeout=5)
+    writer.join(timeout=5)
+    assert not reader.is_alive() and not writer.is_alive()
+
+    assert reader_outcome == [(None, "unavailable")]
+    assert writer_errors == []
+    assert writer_outcome == [whale_alert_secret.SecretStatus(True, "ssm", None)]
+    assert whale_alert_secret.resolve_api_key() == (new_key, "ssm")
+
+
 def test_ssm_client_init_failure_fails_closed_and_clears_cache(monkeypatch):
     """_ssm_client() 建構失敗（憑證/endpoint 錯誤）必須 fail-closed 並清快取。"""
     fake = FakeSSM()
