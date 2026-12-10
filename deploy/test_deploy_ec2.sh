@@ -799,6 +799,28 @@ ZIP="$REPO_ROOT/build/trustforge_app.zip"
 assert_zip_contains "$ZIP" "scripts/fetch_scheduler.py" "zip 封包含 scripts/fetch_scheduler.py"
 assert_zip_contains "$ZIP" "trustforge/web.py" "zip 封包仍含 trustforge/（既有回歸）"
 assert_zip_contains "$ZIP" "trustforge_core/__init__.py" "zip 封包含 production 必要 trustforge_core/"
+assert_zip_contains "$ZIP" "agent_platform_kit/__init__.py" "zip 封包含 production 必要 agent_platform_kit/"
+
+# #1563 PENDING-1：解壓產物以乾淨 PYTHONPATH（-I 忽略環境 PYTHONPATH/cwd，並排除
+# repo 根目錄、repo/src 與 editable finder）執行 import 冒煙測試，確保 zip 自包含
+# 所有頂層套件，未來新增套件漏包會直接在此攔下。
+SMOKE_DIR=$(mktemp -d)
+if [ -x .venv/bin/python ]; then SMOKE_PY="$PWD/.venv/bin/python"; else SMOKE_PY=python3; fi
+if unzip -q "$ZIP" -d "$SMOKE_DIR" && "$SMOKE_PY" -I -c "
+import os, sys
+extract, repo = sys.argv[1], sys.argv[2]
+sys.path = [extract] + [p for p in sys.path if os.path.abspath(p) not in {repo, os.path.join(repo, 'src')}]
+sys.meta_path = [f for f in sys.meta_path if 'editable' not in (type(f).__module__ + type(f).__name__).lower()]
+import trustforge.web, trustforge.ports, trustforge.release_manifest, agent_platform_kit
+assert all(m.__file__.startswith(extract + os.sep) for m in (trustforge.web, trustforge.ports, trustforge.release_manifest, agent_platform_kit))
+" "$SMOKE_DIR" "$REPO_ROOT"; then
+  echo "  [PASS] zip 解壓後以乾淨 PYTHONPATH 可 import trustforge.web, trustforge.ports, trustforge.release_manifest"
+  PASS=$((PASS + 1))
+else
+  echo "  [FAIL] zip 解壓後乾淨 PYTHONPATH import 失敗（漏打包頂層套件）"
+  FAIL=$((FAIL + 1))
+fi
+rm -rf "$SMOKE_DIR"
 
 # IAM DynamoDB reconcile：首次建置這條路徑也要在 instance 分支之前跑過
 # put-role-policy，鎖兩個 table 各自的 ARN（不給 Resource "*"）。

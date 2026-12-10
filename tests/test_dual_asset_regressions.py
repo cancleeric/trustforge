@@ -860,3 +860,187 @@ def test_heartbeat_retries_transient_renew_error(tmp_path):
     for bad in (1024.0, float("nan"), float("inf"), True):
         with pytest.raises(ValueError):
             JsonDualAssetIdempotencyStore(tmp_path / "mb.json", max_bytes=bad)
+
+
+# ---------------------------------------------------------------------------
+# PR #1563 PENDING-2: known $0 + uncertain residual keeps answered child reports
+# ---------------------------------------------------------------------------
+
+
+def _stance_timeout_providers(monkeypatch):
+    class _Client:
+        model_id = "apac.anthropic.claude-haiku-4-5"
+        supports_llm_claim_extraction = False
+        offline = False
+        stance_offline = False
+        cost_events: list = []
+        config = SimpleNamespace(model_id="apac.anthropic.claude-haiku-4-5")
+        last_claim_extraction_model_invoked = False
+        last_stance_failed = False
+
+        def classify_stance(self, a, b):
+            self.last_stance_failed = True
+            return "neutral"
+
+    client = _Client()
+    providers = ProviderSet(
+        llm=client, model=None,
+        resolutions=[ProviderResolution(key="llm", configured="fake", resolved="fake", invoked=True)],
+    )
+    monkeypatch.setattr(pipeline, "resolve_providers", lambda **kw: providers)
+    monkeypatch.setattr(pipeline, "daily_cap_exceeded", lambda: False)
+    monkeypatch.setattr(pipeline, "online_stance_requested", lambda: True)
+    monkeypatch.setattr(pipeline, "stance_model_priced", lambda: True)
+    real_collect = pipeline.collect
+    monkeypatch.setattr(
+        pipeline, "collect",
+        lambda q, *, coin, offline, data_dir=None, _failed=None: real_collect(
+            q, coin=coin, offline=True, data_dir=data_dir, _failed=_failed
+        ),
+    )
+    return client
+
+
+def test_stance_timeout_known_zero_keeps_answered_children_and_durable_residual(tmp_path, monkeypatch):
+    _stance_timeout_providers(monkeypatch)
+    db_path = tmp_path / "stance-zero.db"
+    auth = SqliteFormalBudgetAuthority(db_path, environment="test")
+    orch = DualAssetOrchestrator(
+        child_runner=PipelineChildRunner(offline=False, data_mode="live", llm_mode="off"),
+        cost_per_child_usd=0.05,
+        admission=BudgetGuardDualAdmission(authority=auth, cap_fn=lambda: 1.0, spent_fn=lambda: 0.0),
+    )
+    result = _run(orch, key="stance-timeout-direct")
+    assert result.status == "partial" and not result.is_complete and result.synthesis is None
+    for child in result.children:
+        assert child.status == "answered" and child.claims and child.actual_cost_usd == 0.0
+    uncertain_children = [c for c in result.children if c.usage_uncertain]
+    assert uncertain_children and all(
+        any(e["tool"] == "llm.usage_uncertain" for e in c.execution_log_events) for c in uncertain_children
+    )
+    with sqlite3.connect(db_path) as db:
+        spent_total = float(db.execute("SELECT spent_total FROM formal_budget_day").fetchone()[0])
+    assert spent_total == pytest.approx(0.05 * len(uncertain_children))
+    restarted = SqliteFormalBudgetAuthority(db_path, environment="test")
+    assert restarted.reserve(
+        reservation_id="br_stance_restart", spent=Decimal("0"), cost=Decimal(str(1.0 - spent_total + 0.01)),
+        cap=Decimal("1.0"), now=datetime.now(timezone.utc),
+    ) is None
+
+
+def test_unified_lease_zero_residual_settles_upper_bound_and_local_releases(tmp_path, monkeypatch):
+    db_path = tmp_path / "unified-zero.db"
+    monkeypatch.setenv("TRUSTFORGE_ENV", "test")
+    monkeypatch.setenv("TRUSTFORGE_FORMAL_BUDGET_SQLITE_PATH", str(db_path))
+    monkeypatch.setattr(budget_guard, "daily_cap_usd", lambda: 1.0)
+    monkeypatch.setattr(budget_guard, "request_max_cost_usd", lambda: 0.05)
+    admission = BudgetGuardDualAdmission(authority=None)
+    # Force the legacy entrypoint so admission goes through try_reserve_request_budget(),
+    # which returns a _UnifiedBudgetLease (shared=False, durable shared token).
+    monkeypatch.setattr(admission, "_shared_authority", lambda: None)
+    pair = admission.admit_pair(
+        parent_job_id="p", child_job_ids=("ja", "jb"), cost_per_child_usd=Decimal("0.05"), attempt_id="att1"
+    )
+    assert pair is not None and all(not lease.shared for lease in pair.leases)
+    assert all(budget_guard.reservation_is_durable_shared(lease.token) for lease in pair.leases)
+    assert admission.settle_child(pair.leases[0], actual_cost_usd=0.0, usage_uncertain=True) == "settled_with_residual"
+    with sqlite3.connect(db_path) as db:
+        assert db.execute(
+            "SELECT state, actual_cost FROM formal_budget_reservation WHERE reservation_id=?",
+            (pair.leases[0].token.reservation.reservation_id,),
+        ).fetchone() == ("settled", "0.05")
+
+    unledgered, released = [], []
+    monkeypatch.setattr(budget_guard, "budget_reservation_backend", lambda: "local")
+    monkeypatch.setattr(budget_guard, "record_unledgered_spend", lambda amt: unledgered.append(amt))
+    monkeypatch.setattr(budget_guard, "release_request_budget", lambda tok, **kw: released.append(tok))
+    local = ChildBudgetLease("br-local", 0.05, False, Decimal("0.05"))
+    assert admission.settle_child(local, actual_cost_usd=0.0, usage_uncertain=True) == "settled_with_residual"
+    assert unledgered == [0.05] and released == [0.05]
+
+
+# ---------------------------------------------------------------------------
+# PR #1563 PENDING-3: AgentCore stance failure flag & single-harvest guarantee
+# ---------------------------------------------------------------------------
+
+
+def test_agentcore_stance_failure_single_harvest_and_e2e_partial(tmp_path, monkeypatch):
+    from trustforge.agent.orchestrator import _harvest_stance_cost_events
+    from trustforge.execlog import ExecutionLog
+    from trustforge.ports import AgentCoreLLMAdapter
+
+    def failing_invoker(**_kw):
+        raise TimeoutError("AgentCore stance timeout")
+
+    adapter = AgentCoreLLMAdapter(
+        runtime_arn="arn:aws:bedrock-agentcore:ap-southeast-2:123456789012:runtime/test",
+        invoker=failing_invoker, offline=False, stance_offline=False,
+        model_id="apac.anthropic.claude-haiku-4-5",
+    )
+    assert adapter.classify_stance("a", "b") == "neutral" and adapter.last_stance_failed is True
+    bridge = pipeline._ProviderClient(adapter, offline=False, stance_offline=False)
+    assert bridge.classify_stance("a", "b") == "neutral"
+    assert bridge.last_stance_failed is True and adapter.last_stance_failed is False
+    log = ExecutionLog()
+    _harvest_stance_cost_events(bridge, log)
+    _harvest_stance_cost_events(bridge, log)
+    assert len([e for e in log.events if e["tool"] == "llm.usage_uncertain"]) == 1
+
+    raw = BedrockClient(BedrockConfig(model_id="apac.anthropic.claude-haiku-4-5"), offline=True)
+    raw.last_stance_failed = True
+    _harvest_stance_cost_events(raw, log)
+    _harvest_stance_cost_events(raw, log)
+    assert len([e for e in log.events if e["tool"] == "llm.usage_uncertain"]) == 2
+
+    def e2e_invoker(*, runtime_payload=None, **_kw):
+        if (runtime_payload or {}).get("response_format") == "json":
+            return {"status": "failed", "output": {"error": "stance unavailable"}}
+        return {
+            "status": "succeeded",
+            "output": {"text": "正式敘述", "model": "apac.anthropic.claude-haiku-4-5",
+                       "usage": {"input_tokens": 100, "output_tokens": 50}},
+        }
+
+    e2e_adapter = AgentCoreLLMAdapter(
+        runtime_arn="arn:aws:bedrock-agentcore:ap-southeast-2:123456789012:runtime/test",
+        invoker=e2e_invoker, offline=False, stance_offline=False,
+        model_id="apac.anthropic.claude-haiku-4-5",
+    )
+    providers = ProviderSet(
+        llm=e2e_adapter, model=None,
+        resolutions=[ProviderResolution(key="llm", configured="agentcore", resolved="agentcore", invoked=True)],
+    )
+    monkeypatch.setattr(pipeline, "resolve_providers", lambda **kw: providers)
+    monkeypatch.setattr(pipeline, "daily_cap_exceeded", lambda: False)
+    monkeypatch.setattr(pipeline, "online_stance_requested", lambda: False)
+    monkeypatch.setattr(pipeline, "narrative_model_priced", lambda: True)
+    monkeypatch.setattr(budget_guard, "narrative_model_priced", lambda: True)
+    real_collect = pipeline.collect
+    monkeypatch.setattr(
+        pipeline, "collect",
+        lambda q, *, coin, offline, data_dir=None, _failed=None: real_collect(
+            q, coin=coin, offline=True, data_dir=data_dir, _failed=_failed
+        ),
+    )
+    db_path = tmp_path / "agentcore-stance.db"
+    auth = SqliteFormalBudgetAuthority(db_path, environment="test")
+    orch = DualAssetOrchestrator(
+        child_runner=PipelineChildRunner(offline=False, data_mode="live", llm_mode="bedrock"),
+        cost_per_child_usd=0.05,
+        admission=BudgetGuardDualAdmission(authority=auth, cap_fn=lambda: 1.0, spent_fn=lambda: 0.0),
+    )
+    result = _run(orch, key="agentcore-stance")
+    assert result.status == "partial" and not result.is_complete
+    for child in result.children:
+        assert child.status == "answered" and child.claims
+    uncertain_children = [c for c in result.children if c.usage_uncertain]
+    assert uncertain_children and all(
+        len([e for e in c.execution_log_events if e["tool"] == "llm.usage_uncertain"]) == 1
+        for c in uncertain_children
+    )
+    with sqlite3.connect(db_path) as db:
+        states = [r[0] for r in db.execute("SELECT state FROM formal_budget_reservation ORDER BY rowid")]
+        upper_bound_count = db.execute(
+            "SELECT count(*) FROM formal_budget_reservation WHERE state='settled' AND actual_cost='0.05'"
+        ).fetchone()[0]
+    assert states == ["settled", "settled"] and upper_bound_count == len(uncertain_children)
