@@ -707,7 +707,7 @@ def test_default_path_replay_shape_claim_bounds_and_run_consistency(tmp_path, mo
 
 
 def test_compiler_unicode_normalization_and_r2_semantic_edges():
-    for ok_q in ("比\u200b較 BTC 與 ETH", "為什麼 BTC 與 ETH 會背離，請比較兩者", "比　較 BTC 與 ETH", "比\u2060較\u00ad BTC 與 ETH", "不要錯過 BTC 與 ETH 的比較"):
+    for ok_q in ("比較 BTC 與 ETH", "比\u200b較 BTC 與 ETH", "為什麼 BTC 與 ETH 會背離，請比較兩者", "比　較 BTC 與 ETH", "比\u2060較\u00ad BTC 與 ETH", "不要錯過 BTC 與 ETH 的比較"):
         assert compile_analysis_intent(ok_q, ["BTC", "ETH"]).matched_official_template == "dual_asset_comparison"
     excluded = [
         "比較 BTC 與 ETH 技術分析", "比較 BTC 與 ETH 合規", "比較 BTC 與 ETH 資訊", "比較 BTC 與 ETH 討論熱度",
@@ -717,8 +717,9 @@ def test_compiler_unicode_normalization_and_r2_semantic_edges():
         "不可比較 BTC 與 ETH", "不准比較 BTC 與 ETH", "never compare BTC and ETH", "don’t compare BTC and ETH",
         "Compare BTC and ETH on\u2011chain", "我比較看好 BTC 與 ETH", "BTC 比較適合持有嗎", "比較偏好 ETH",
         "比較 BTC 與 ETH 鏈 上", "比較 BTC 與 ETH 法規", "比較 BTC 與 ETH 消息", "為什麼大家喜歡對照 BTC 與 ETH？",
-        "請不要 compare BTC and ETH", "不要 compare BTC and ETH", "別 compare BTC and ETH",
-        "不比較 BTC 與 ETH", "勿比較 BTC 與 ETH", "can't compare BTC and ETH",
+        "請不要 compare BTC and ETH", "不要 compare BTC and ETH", "別 compare BTC and ETH", "can't compare BTC and ETH",
+        "不比較 BTC 與 ETH", "勿比較 BTC 與 ETH", "勿比較BTC與ETH", "不比較BTC與ETH", "不能比較 BTC 與 ETH",
+        "不想比較 BTC 與 ETH", "無法比較 BTC 與 ETH", "无法比较 BTC 与 ETH", "難以比較 BTC 與 ETH", "难以比较 BTC 与 ETH",
     ]
     for q in excluded:
         assert compile_analysis_intent(q, ["BTC", "ETH"]).matched_official_template != "dual_asset_comparison", q

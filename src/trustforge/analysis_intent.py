@@ -389,8 +389,8 @@ _COMPARISON_NEGATIONS = (
     "no need to compare", "never",
 )
 _COMPARISON_NEGATION_RE = re.compile(
-    r"(?:請不要|请不要|不要|請勿|请勿|別|别|請別|请别|勿|不|不可|不准|禁止|不用|不需|無需|无需)"
-    r"\s*(?:比較|比较|比對|比对|對比|对比|對照|对照|compare)\b"
+    r"(?:請不要|请不要|不要|請勿|请勿|別|别|請別|请别|勿|不|不能|不想|無法|无法|難以|难以|不可|不准|禁止|不用|不需|無需|无需)"
+    r"\s*(?:(?:比較|比较|比對|比对|對比|对比|對照|对照)|compare\b)"
 )
 _COMPARISON_ADVERB_RE = re.compile(r"比[較较](?:看好|偏好|適合|适合|喜歡|喜欢|傾向|倾向|像|接近)")
 _EXPLICIT_COMPARE_REQUEST_RE = re.compile(r"(?:請|请|幫我|帮我|請問|请问|please)\s*(?:對|对)?\s*(?:比|對照|对照)")
