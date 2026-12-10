@@ -38,6 +38,7 @@ from trustforge.investigation_cli import (
     EXIT_UNRESOLVED,
     JSON_FILENAME,
     MARKDOWN_FILENAME,
+    ClaimTarget,
     InvestigationInputError,
     InvestigationSpec,
     build_report,
@@ -334,20 +335,23 @@ def test_cli_exports_match_i5_builder_byte_for_byte(tmp_path: pathlib.Path) -> N
     bundle = load_fixture_bundle(I3_BUNDLE)
     req_path = _write_request(tmp_path)
     out = tmp_path / "parity"
-    claim_texts = (
-        "Aurora legacy v1.9 maintenance starts 2026-08-15.",
-        "Aurora draft schedule activates on 2026-10-15.",
-    )
+    legacy_claim = "Aurora legacy v1.9 maintenance starts 2026-08-15."
+    draft_claim = "Aurora draft schedule activates on 2026-10-15."
     res = _run_cli(
         "investigate", "--request", str(req_path),
-        "--claim", claim_texts[0], "--claim", claim_texts[1],
-        "--url", LEGACY_URL, "--fixtures", str(I3_BUNDLE),
-        "--as-of", AS_OF, "--out", str(out),
+        "--claim", legacy_claim, "--url", LEGACY_URL,
+        "--claim", draft_claim, "--url", DRAFT_URL, "--url", DRAFT_B_URL,
+        "--fixtures", str(I3_BUNDLE), "--as-of", AS_OF,
+        "--fail-on-unresolved", "--out", str(out),
     )
-    assert res.returncode == 0, res.stderr
+    # Mixed batch: 1 verified + 1 unresolved -> exit 3, yet both artifacts written.
+    assert res.returncode == 3, res.stderr
 
     spec = InvestigationSpec(
-        claims=claim_texts, target_urls=(LEGACY_URL,),
+        cases=(
+            ClaimTarget(text=legacy_claim, target_urls=(LEGACY_URL,)),
+            ClaimTarget(text=draft_claim, target_urls=(DRAFT_URL, DRAFT_B_URL)),
+        ),
         request=InvestigationRequest.from_dict(_request_dict()), as_of=AS_OF,
     )
     expected = build_report(spec, bundle=bundle)
@@ -355,7 +359,10 @@ def test_cli_exports_match_i5_builder_byte_for_byte(tmp_path: pathlib.Path) -> N
     actual_md = (out / MARKDOWN_FILENAME).read_text(encoding="utf-8")
     assert actual_raw == expected.to_canonical_bytes()
     assert actual_md == expected.to_markdown()
-    assert [c.status for c in expected.claims] == ["verified", "verified"]
+    assert {c.text: c.status for c in expected.claims} == {
+        legacy_claim: "verified",
+        draft_claim: "unresolved",
+    }
 
 
 def test_url_only_input_and_wrapped_request_json(tmp_path: pathlib.Path) -> None:
@@ -577,8 +584,58 @@ def test_export_oserror_and_symlink_destination_return_exit_1(tmp_path: pathlib.
     res_link = _run_cli(
         "investigate", "--claim", "x", "--format", "json", "--output", str(link),
     )
-    assert res_link.returncode in {EXIT_INPUT_ERROR, EXIT_EXECUTION_ERROR}
+    assert res_link.returncode == EXIT_EXECUTION_ERROR
     assert victim.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_input_symlinks_and_self_overwrite_return_exact_exit_2(tmp_path: pathlib.Path) -> None:
+    bundle_link = tmp_path / "bundle-link.json"
+    bundle_link.symlink_to(I2_BUNDLE)
+    res_bundle = _run_cli("investigate", "--claim", "x", "--fixtures", str(bundle_link))
+    assert res_bundle.returncode == EXIT_INPUT_ERROR and "symlink" in res_bundle.stderr
+
+    req_path = _write_request(tmp_path)
+    req_link = tmp_path / "req-link.json"
+    req_link.symlink_to(req_path)
+    res_req = _run_cli("investigate", "--claim", "x", "--request", str(req_link))
+    assert res_req.returncode == EXIT_INPUT_ERROR and "symlink" in res_req.stderr
+
+    # --output must never overwrite --request or --fixtures inputs.
+    res_self_req = _run_cli(
+        "investigate", "--claim", "x", "--request", str(req_path),
+        "--format", "json", "--output", str(req_path),
+    )
+    assert res_self_req.returncode == EXIT_INPUT_ERROR
+    assert json.loads(req_path.read_text(encoding="utf-8"))["request_id"] == "req-i6-cli"
+
+    bundle_dir = tmp_path / "self-bundle"
+    manifest = _write_bundle(bundle_dir, load_fixture_bundle(I2_BUNDLE))
+    before = manifest.read_bytes()
+    res_self_fx = _run_cli(
+        "investigate", "--claim", "x", "--fixtures", str(manifest),
+        "--format", "json", "--output", str(manifest),
+    )
+    assert res_self_fx.returncode == EXIT_INPUT_ERROR
+    assert manifest.read_bytes() == before
+
+    # Hardlink alias to the request file is also rejected via os.path.samefile.
+    hardlink = tmp_path / "req-hardlink.json"
+    os.link(req_path, hardlink)
+    assert cli.main([
+        "investigate", "--claim", "x", "--request", str(req_path),
+        "--format", "json", "--output", str(hardlink),
+    ]) == EXIT_INPUT_ERROR
+
+
+def test_output_single_file_ignores_non_directory_default_out_cwd(tmp_path: pathlib.Path) -> None:
+    (tmp_path / "out").write_text("regular file named out", encoding="utf-8")
+    target = tmp_path / "single.json"
+    res = _run_cli(
+        "investigate", "--claim", "x", "--as-of", AS_OF,
+        "--format", "json", "--output", str(target), cwd=tmp_path,
+    )
+    assert res.returncode == 0, res.stderr
+    assert target.is_file() and (tmp_path / "out").is_file()
 
 
 def test_contract_error_during_recovery_maps_to_exit_1(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
@@ -620,11 +677,29 @@ def _parse_args(argv: list[str]) -> Any:
     ("url", "secret"),
     [
         ("https://user:topsecretpw123@example.com/hook", "topsecretpw123"),
+        ("https:/user:topsecretpw123@example.com/hook", "topsecretpw123"),
+        ("https:///user:topsecretpw123@example.com/hook", "topsecretpw123"),
+        ("https:\\user:topsecretpw123@example.com/hook", "topsecretpw123"),
+        ("HTTPS://user:topsecretpw123@example.com/hook", "topsecretpw123"),
         ("https://example.com/hook?access_token=ghp_1234567890abcdefghij", "ghp_1234567890abcdefghij"),
         ("https://example.com/hook?%61pi_key=sk-ant-abcdef1234567890", "sk-ant-abcdef1234567890"),
         ("https://example.com/%zz?token=super-secret-token-value", "super-secret-token-value"),
         ("https://example.com/callback#id_token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdef123456", "eyJhbGciOiJIUzI1NiJ9"),
         ("https://example.com/?X-Amz-Signature=deadbeefcafebabe123456", "deadbeefcafebabe123456"),
+        ("https://example.com/#/callback?token=router-secret-123", "router-secret-123"),
+        ("https://example.com/?%2561pi_key=double-encoded-123", "double-encoded-123"),
+        ("https://example.com/?next=https%3A%2F%2Fevil.example%2F%3Ftoken%3Dnested-secret-123", "nested-secret-123"),
+        ("https://example.com/?next=https://evil.example/cb?secretkey=nested-plain-123", "nested-plain-123"),
+        ("https://example.com/?redirect=token%3Dvalue-encoded-123", "value-encoded-123"),
+        ("https://example.com/?a%26token%3Dkey-inject-123=x", "key-inject-123"),
+        ("https://example.com/?api+key=space-key-123", "space-key-123"),
+        ("https://example.com/?myapi_key=variant-123", "variant-123"),
+        ("https://example.com/?credential=variant-123", "variant-123"),
+        ("https://example.com/?aws_credential=variant-123", "variant-123"),
+        ("https://example.com/?authtoken=variant-123", "variant-123"),
+        ("https://example.com/?secretkey=variant-123", "variant-123"),
+        ("https://example.com/?sessionkey=variant-123", "variant-123"),
+        ("https://example.com/?%2525252561pi_key=too-deep-123", "too-deep-123"),
     ],
 )
 def test_secret_bearing_urls_rejected_without_echoing_secret(
@@ -690,18 +765,35 @@ def test_redact_diagnostic_patterns_and_bounds() -> None:
     aws_key = "AKIA" "IOSFODNN7EXAMPLE"
     jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
     pw_field = "pass" "word='hunter2 secret'"
+    basic_b64 = "dXNlcjpzdXBlcnNlY3JldHB3"
+    stripe_key = "sk_" "live_1234567890abcdef"
+    slack_key = "xox" "b-123456-abcdef"
+    short_key = "sk-" "abcdef1234"
     text = redact_diagnostic(
-        f"{aws_key} {jwt} {pem} {pw_field} https://u:p@h/x"
+        f"{aws_key} {jwt} {pem} {pw_field} https://u:p@h/x "
+        f"Authorization: Basic {basic_b64} {stripe_key} {slack_key} {short_key}"
     )
-    for secret in (aws_key, "eyJhbGci", "MIItest", "hunter2", "u:p@"):
+    for secret in (
+        aws_key, "eyJhbGci", "MIItest", "hunter2", "u:p@",
+        basic_b64, "dXNlcjp", stripe_key, slack_key, short_key,
+    ):
         assert secret not in text
     assert len(redact_diagnostic("x" * 5000).encode("utf-8")) <= 1000
+    for cap in (0, 1, 2, 3, 4, 5):
+        assert len(redact_diagnostic("秘密x" * 50, max_bytes=cap).encode("utf-8")) <= cap
     with pytest.raises(InvestigationInputError):
         validate_url("https://example.com/?refresh_token=abc")
     with pytest.raises(InvestigationInputError):
         validate_url("https://example.com/?a=1;api_key=abc")
     with pytest.raises(InvestigationInputError):
         validate_as_of("not-a-time")
+
+
+def test_validate_url_strips_fragment_and_normalizes_scheme_host() -> None:
+    assert validate_url("HTTPS://Example.COM:443/CaseSensitive?a=1#section") == (
+        "https://example.com:443/CaseSensitive?a=1"
+    )
+    assert validate_url("https://example.com/notice#top") == "https://example.com/notice"
 
 
 # ---------------------------------------------------------------------------
@@ -804,3 +896,162 @@ def test_string_io_summary_and_error_streams(tmp_path: pathlib.Path) -> None:
     out, err = io.StringIO(), io.StringIO()
     assert run_cli(args, stdout=out, stderr=err) == 0
     assert "verified [E3]" in out.getvalue() and err.getvalue() == ""
+
+
+# ---------------------------------------------------------------------------
+# Review hardening: claim–URL isolation, narrowed timeline, safe IO & controls
+# ---------------------------------------------------------------------------
+
+
+def test_unbound_claim_never_scans_bundle_and_mixed_batch_exit_3(tmp_path: pathlib.Path) -> None:
+    out = tmp_path / "mixed-unbound"
+    res = _run_cli(
+        "investigate",
+        "--claim", "Completely unrelated unannounced protocol claim.",
+        "--claim", "Aurora Protocol v2.4 upgrade activates on 2026-10-15T00:00:00Z at block 8,400,000.",
+        "--url", LIVE_URL,
+        "--fixtures", str(I2_BUNDLE), "--as-of", AS_OF,
+        "--fail-on-unresolved", "--out", str(out),
+    )
+    assert res.returncode == 3, res.stderr
+    doc, md, _ = _load_export(out)
+    by_text = {c.text: c for c in doc.claims}
+    unrelated = by_text["Completely unrelated unannounced protocol claim."]
+    bound = by_text["Aurora Protocol v2.4 upgrade activates on 2026-10-15T00:00:00Z at block 8,400,000."]
+    assert unrelated.status == "unresolved" and unrelated.has_sourced_evidence is False
+    assert unrelated.evidences == () and unrelated.recovery.target_urls == ()
+    assert bound.status == "verified" and bound.evidence_level == "E3"
+    assert doc.summary.verified == 1 and doc.summary.unresolved == 1
+    assert "unresolved" in md and "Verified" in md
+
+    # Claim-only invocation (no --url anywhere) must also stay unresolved.
+    solo = run_investigation(
+        InvestigationSpec(
+            claims=("Aurora Protocol v2.4 upgrade activates on 2026-10-15.",),
+            fixtures_path=I2_BUNDLE, as_of=AS_OF, out_dir=tmp_path / "solo-unbound",
+        )
+    )
+    assert solo.document.claims[0].status == "unresolved"
+    assert solo.document.claims[0].has_sourced_evidence is False
+
+
+def test_multi_claim_url_bindings_isolate_evidence_across_claims(tmp_path: pathlib.Path) -> None:
+    out = tmp_path / "isolated"
+    res = _run_cli(
+        "investigate",
+        "--claim", "Aurora draft activates on 2026-10-15.",
+        "--url", DRAFT_URL, "--url", DRAFT_B_URL,
+        "--claim", "Aurora legacy v1.9 maintenance starts 2026-08-15.",
+        "--url", LEGACY_URL,
+        "--fixtures", str(I3_BUNDLE), "--as-of", AS_OF, "--out", str(out),
+    )
+    assert res.returncode == 0, res.stderr
+    doc, _, _ = _load_export(out)
+    by_text = {c.text: c for c in doc.claims}
+    draft = by_text["Aurora draft activates on 2026-10-15."]
+    legacy = by_text["Aurora legacy v1.9 maintenance starts 2026-08-15."]
+    assert draft.status == "unresolved"
+    assert legacy.status == "verified" and legacy.evidence_level == "E3"
+    assert {s.snapshot_id for s in doc.timeline} == {
+        "snap-rec-draft-search", "snap-rec-draft-quote-a", "snap-rec-draft-quote-b",
+        "snap-rec-legacy-mirror", "snap-rec-legacy-archive",
+    }
+
+
+def test_ambiguous_claim_url_pairing_rejected_exit_2(tmp_path: pathlib.Path, capsys) -> None:
+    assert cli.main(["investigate", "--url", LIVE_URL, "--claim", "A"]) == EXIT_INPUT_ERROR
+    assert "before the first --claim" in capsys.readouterr().err
+    with pytest.raises(InvestigationInputError, match="explicit per-claim URL bindings"):
+        InvestigationSpec(claims=("A", "B"), target_urls=(LIVE_URL,))
+    with pytest.raises(InvestigationInputError, match="either cases or claims"):
+        InvestigationSpec(cases=(ClaimTarget(text="A", target_urls=(LIVE_URL,)),), claims=("B",))
+    with pytest.raises(InvestigationInputError, match="duplicate --claim"):
+        InvestigationSpec(cases=(ClaimTarget(text="A"), ClaimTarget(text="A")))
+
+
+def test_timeline_narrowed_to_cited_and_same_origin_closure(tmp_path: pathlib.Path) -> None:
+    gone = run_investigation(
+        InvestigationSpec(
+            claims=("Incident status?",), target_urls=(STATUS_URL,),
+            fixtures_path=I3_BUNDLE, as_of=AS_OF, out_dir=tmp_path / "narrow-timeout",
+        )
+    )
+    assert gone.document.claims[0].status == "unresolved"
+    assert gone.document.timeline == () and gone.document.summary.snapshot_count == 0
+
+    legacy = run_investigation(
+        InvestigationSpec(
+            claims=("Legacy maintenance?",), target_urls=(LEGACY_URL,),
+            fixtures_path=I3_BUNDLE, as_of=AS_OF, out_dir=tmp_path / "narrow-legacy",
+        )
+    )
+    assert {t.snapshot_id for t in legacy.document.timeline} == {
+        "snap-rec-legacy-mirror", "snap-rec-legacy-archive",
+    }
+
+
+def test_control_characters_rejected_and_argparse_sanitized(tmp_path: pathlib.Path, capsys) -> None:
+    for bad in ("bad\x1b[31mclaim", "bad\x9b31m", "bad\x07bell", "bad\nline"):
+        assert cli.main(["investigate", "--claim", bad]) == EXIT_INPUT_ERROR
+        assert "control characters" in capsys.readouterr().err
+    assert cli.main(["investigate", "--claim", "x", "--subject", "bad\x00subject"]) == 2
+    capsys.readouterr()
+
+    bad_req = _write_request(tmp_path, {**_request_dict(), "subject": "bad\x1bsubject"})
+    assert cli.main(["investigate", "--claim", "x", "--request", str(bad_req)]) == 2
+    capsys.readouterr()
+
+    extra_env = _write_request(tmp_path, {"request": _request_dict(), "extra": 1})
+    assert cli.main(["investigate", "--claim", "x", "--request", str(extra_env)]) == 2
+    assert "envelope" in capsys.readouterr().err
+
+    res = _run_cli("investigate", "--claim", "x", "--bogus\x1b[31m")
+    assert res.returncode == 2 and "\x1b" not in res.stderr and "usage:" in res.stderr
+
+    # Summary output sanitizes C0/C1/ANSI control characters in written paths.
+    ansi_dir = tmp_path / "out\x1b[31m"
+    ns = _parse_args([
+        "investigate", "--claim", "x", "--as-of", AS_OF, "--format", "json",
+        "--output", str(ansi_dir / "r.json"),
+    ])
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    assert run_cli(ns, stdout=out_buf, stderr=err_buf) == 0
+    assert "\x1b" not in out_buf.getvalue() and "wrote " in out_buf.getvalue()
+
+
+def test_export_uses_write_atomic_and_request_uses_read_regular_file(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from trustforge import safe_fs
+
+    calls: list[tuple[str, bool]] = []
+    real_write = safe_fs.write_atomic
+
+    def _spy_write(path: pathlib.Path, encoded: bytes, *, immutable: bool) -> None:
+        calls.append((pathlib.Path(path).name, immutable))
+        real_write(path, encoded, immutable=immutable)
+
+    monkeypatch.setattr("trustforge.investigation_cli.write_atomic", _spy_write)
+    out = tmp_path / "atomic-out"
+    assert cli.main([
+        "investigate", "--claim", "Aurora v2.4", "--url", LIVE_URL,
+        "--fixtures", str(I2_BUNDLE), "--as-of", AS_OF, "--out", str(out),
+    ]) == 0
+    capsys.readouterr()
+    assert sorted(calls) == [(JSON_FILENAME, False), (MARKDOWN_FILENAME, False)]
+    assert sorted(p.name for p in out.iterdir()) == sorted([JSON_FILENAME, MARKDOWN_FILENAME])
+
+    read_calls: list[int | None] = []
+    real_read = safe_fs.read_regular_file
+
+    def _spy_read(path: pathlib.Path, *, maximum_bytes: int | None = None):
+        read_calls.append(maximum_bytes)
+        return real_read(path, maximum_bytes=maximum_bytes)
+
+    monkeypatch.setattr("trustforge.investigation_cli.read_regular_file", _spy_read)
+    req = _write_request(tmp_path)
+    assert cli.main([
+        "investigate", "--claim", "x", "--request", str(req), "--as-of", AS_OF,
+        "--format", "json", "--output", str(tmp_path / "r.json"),
+    ]) == 0
+    assert read_calls == [1_048_576]

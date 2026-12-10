@@ -12,6 +12,7 @@
 
   python -m trustforge.cli investigate \\
       --claim "Aurora v2.4 activates on 2026-10-15" \\
+      --url "https://aurora.fixture.invalid/announcements/2026-09-25-upgrade" \\
       --fixtures tests/fixtures/investigation/source_fixtures_v1.json \\
       --format both --out out
 """
@@ -23,10 +24,37 @@ import json
 import re
 import uuid
 from pathlib import Path
+from typing import Any, NoReturn
 
 from .pipeline import run, run_comparison
 from .runtime_control import runtime_control, set_runtime_enabled
 from .schema import COIN_POOL, QuestionType, comparison_to_markdown
+
+
+class _SanitizedArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that redacts secrets/control chars in error messages."""
+
+    def error(self, message: str) -> NoReturn:
+        from .investigation_cli import redact_diagnostic
+        super().error(redact_diagnostic(message))
+
+
+class _ClaimUrlAction(argparse.Action):
+    """Preserve --claim / --url interleaving so each --url binds to its --claim."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        current = list(getattr(namespace, self.dest, None) or [])
+        current.append(values)
+        setattr(namespace, self.dest, current)
+        events = list(getattr(namespace, "claim_url_events", None) or [])
+        events.append((option_string or self.dest, values))
+        setattr(namespace, "claim_url_events", events)
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
@@ -685,11 +713,11 @@ def cmd_modelhub_train(args: argparse.Namespace) -> int:
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(
+    p = _SanitizedArgumentParser(
         prog="trustforge",
         description="多源資訊信任提煉的加密市場分析 Agent",
     )
-    sub = p.add_subparsers(dest="cmd")
+    sub = p.add_subparsers(dest="cmd", parser_class=_SanitizedArgumentParser)
     a = sub.add_parser("analyze", help="分析指定幣種")
     a.add_argument(
         "--coin",
@@ -711,11 +739,16 @@ def main(argv=None) -> int:
     inv = sub.add_parser(
         "investigate",
         help="Investigation Mode：調查 claim 或 URL 並匯出 Markdown/JSON 報告（離線 fixture，不連網）",
+        description=(
+            "同步離線調查：每個 --url 綁定至其前方最近的 --claim（不跨 claim 廣播）；"
+            "未綁定 --url 的 claim 不掃描整包 fixture，一律輸出 unresolved。"
+            "完全不給 --claim 時，所有 --url 組成單一 URL 調查。"
+        ),
     )
-    inv.add_argument("--claim", action="append", default=[],
-                     help="待調查的 claim 文字（可重複；空白或重複文字回傳 exit 2）")
-    inv.add_argument("--url", action="append", default=[],
-                     help="目標來源 URL（http/https，可重複，作為 target_urls；禁止內嵌憑證）")
+    inv.add_argument("--claim", action=_ClaimUrlAction, default=[],
+                     help="待調查的 claim 文字（可重複；後接屬於該 claim 的 --url）")
+    inv.add_argument("--url", action=_ClaimUrlAction, default=[],
+                     help="目標來源 URL（http/https，可重複；置於所屬 --claim 之後，禁止內嵌憑證）")
     inv.add_argument("--request", default=None,
                      help="I1 InvestigationRequest JSON 檔案路徑（搭配 --claim 或 --url）")
     inv.add_argument("--subject", default=None,
