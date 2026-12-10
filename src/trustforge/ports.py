@@ -14,6 +14,7 @@ Ref: Issue #386, Spec .kiro/specs/provider-ports-386.md
 """
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import json
 import math
@@ -155,7 +156,20 @@ class SourceProviderConnectorAdapter:
         documents = self._provider.fetch(request.query, coin)
         if request.limit is not None:
             documents = documents[: max(0, request.limit)]
-        return SourceResult(records=documents, metadata={"coin": coin})
+        records = [self._to_record(doc) for doc in documents]
+        return SourceResult(records=records, metadata={"coin": coin})
+
+    @staticmethod
+    def _to_record(doc: Any) -> Any:
+        if isinstance(doc, dict):
+            return doc
+        if dataclasses.is_dataclass(doc) and not isinstance(doc, type):
+            if hasattr(doc, "schema_version"):
+                from .ingestion.cache import doc_to_dict
+
+                return doc_to_dict(doc)
+            return dataclasses.asdict(doc)
+        return doc
 
 
 def as_source_connector(provider: SourceProvider) -> SourceConnector:
@@ -513,6 +527,27 @@ class BedrockModelProvider(BaseModelProvider):
         )
 
 
+def authoritative_call_cost(client: Any) -> float | None:
+    """Read provider-authoritative cost from a client without Mock/NaN coercion.
+
+    Checks ``last_cost_usd`` then ``last_usage.cost_usd``; returns ``None`` when
+    absent or not a finite non-negative number so callers fall back to ledger
+    estimation (#1447 F2).
+    """
+    for candidate in (
+        getattr(client, "last_cost_usd", None),
+        getattr(getattr(client, "last_usage", None), "cost_usd", None),
+    ):
+        if (
+            isinstance(candidate, (int, float))
+            and not isinstance(candidate, bool)
+            and math.isfinite(candidate)
+            and candidate >= 0
+        ):
+            return float(candidate)
+    return None
+
+
 class _LegacyClientModelProvider(BaseModelProvider):
     """Adapt a legacy duck-typed ``complete(system, prompt) -> LLMResult`` client to ModelProvider."""
 
@@ -538,13 +573,21 @@ class _LegacyClientModelProvider(BaseModelProvider):
             text = result.text
             input_tokens = int(getattr(result, "input_tokens", 0) or 0)
             output_tokens = int(getattr(result, "output_tokens", 0) or 0)
-            model_id = getattr(result, "model_id", None)
+            model_id = getattr(result, "model_id", None) or getattr(
+                self._client, "last_model", None
+            )
         from .ledger import estimate_cost
+        authoritative = authoritative_call_cost(self._client)
+        cost_usd = (
+            authoritative
+            if authoritative is not None
+            else estimate_cost(model_id, input_tokens, output_tokens)
+        )
         usage = self._track_usage(ModelUsage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=input_tokens + output_tokens,
-            cost_usd=estimate_cost(model_id, input_tokens, output_tokens),
+            cost_usd=cost_usd,
         ))
         return ModelResponse(
             text=text,

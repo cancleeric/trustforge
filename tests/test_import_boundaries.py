@@ -3,13 +3,19 @@
 以 AST 靜態掃描強制三個套件的相依邊界：
 - `trustforge_core` 必須純：不得 import AWS/HTTP/DB/LLM/web/app/kit。
 - `agent_platform_kit` 不得 import `trustforge_core` 或 `trustforge`（app），
-  也不得含 domain type。
+  也不得含 domain type（AST 識別符依 `_` / CamelCase 切詞比對，避免
+  `isinstance` 誤判，同時攔截 `classify_stance` / `Evidence` / `TrustScore`）。
 - `trustforge_core` 不得 import `agent_platform_kit`。
 `trustforge-app`（src/trustforge）是唯一允許同時知道 core 與 kit 的 composition root。
 """
 from __future__ import annotations
 
 import ast
+import json
+import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -29,11 +35,50 @@ KIT_FORBIDDEN_PREFIXES = (
     "trustforge",
 )
 
-# kit 不得出現的 domain 詞彙（型別/概念）
+# kit 不得出現的 domain 詞彙（型別/概念；經識別符切詞後比對）
 KIT_FORBIDDEN_DOMAIN_TERMS = (
     "coin", "Evidence", "Report", "trust_weight", "TrustScore",
-    "hermes", "Hermes", "stance", "market_judgment",
+    "hermes", "Hermes", "stance", "market_judgment", "gyre",
 )
+
+
+def _split_identifier(name: str) -> list[str]:
+    """Split snake_case and CamelCase identifiers into lowercase word tokens."""
+    step1 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    step2 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", step1)
+    return [part.lower() for part in re.split(r"_+", step2) if part]
+
+
+def identifier_ngrams(tree: ast.AST) -> set[str]:
+    """Collect word tokens and 2/3-word n-grams from all AST identifiers."""
+    tokens: list[str] = []
+    for node in ast.walk(tree):
+        ident: str | None = None
+        if isinstance(node, ast.Name):
+            ident = node.id
+        elif isinstance(node, ast.Attribute):
+            ident = node.attr
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            ident = node.name
+        elif isinstance(node, ast.arg):
+            ident = node.arg
+        elif isinstance(node, ast.keyword):
+            ident = node.arg
+        if ident:
+            tokens.extend(_split_identifier(ident))
+    grams = set(tokens)
+    for width in (2, 3):
+        for idx in range(len(tokens) - width + 1):
+            grams.add("_".join(tokens[idx : idx + width]))
+    return grams
+
+
+def forbidden_domain_terms(forbidden: tuple[str, ...] = KIT_FORBIDDEN_DOMAIN_TERMS) -> set[str]:
+    terms: set[str] = set()
+    for term in forbidden:
+        terms.add(term.lower())
+        terms.add("_".join(_split_identifier(term)))
+    return terms
 
 
 def _imports_of(path: Path) -> set[str]:
@@ -77,13 +122,54 @@ def test_agent_platform_kit_does_not_depend_on_core_or_app():
 
 
 def test_agent_platform_kit_has_no_domain_types():
+    forbidden = forbidden_domain_terms()
     hits = []
     for f in _py_files("agent_platform_kit"):
-        text = f.read_text(encoding="utf-8")
-        for term in KIT_FORBIDDEN_DOMAIN_TERMS:
-            if term in text:
-                hits.append(f"{f.relative_to(SRC)}: domain term {term!r}")
+        tree = ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
+        leaked = sorted(identifier_ngrams(tree) & forbidden)
+        if leaked:
+            hits.append(f"{f.relative_to(SRC)}: domain terms {leaked}")
     assert not hits, "agent_platform_kit 不得含 domain type：\n" + "\n".join(hits)
+
+
+def test_identifier_tokenizer_catches_domain_names_without_isinstance_false_positive():
+    builtin_grams = identifier_ngrams(ast.parse("isinstance(item, str)"))
+    assert "isinstance" in builtin_grams
+    assert "stance" not in builtin_grams
+
+    tree = ast.parse(
+        "def classify_stance(coin_id, TrustScore):\n"
+        "    isinstance(coin_id, str)\n"
+        "    return Evidence\n"
+    )
+    grams = identifier_ngrams(tree)
+    assert {"classify", "stance", "coin", "trust_score", "evidence"} <= grams
+
+
+def test_agent_platform_kit_import_loads_no_trustforge_modules():
+    code = """
+import json
+import sys
+import agent_platform_kit  # noqa: F401
+
+loaded = sorted(
+    name for name in sys.modules
+    if name == "trustforge"
+    or name.startswith("trustforge.")
+    or name == "trustforge_core"
+    or name.startswith("trustforge_core.")
+)
+print(json.dumps(loaded))
+"""
+    env = {**os.environ, "PYTHONPATH": str(SRC)}
+    result = subprocess.run(
+        [sys.executable, "-P", "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert json.loads(result.stdout) == []
 
 
 def test_trustforge_core_does_not_import_kit():

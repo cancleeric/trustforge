@@ -333,6 +333,25 @@ def _resolve_analysis_client(*, offline: bool):
     return _ProviderClient(llm, offline=offline, stance_offline=offline)
 
 
+def _claim_extraction_uses_llm() -> bool:
+    """Whether Step 1 claim extraction performs a real LLM call for this provider."""
+    if os.environ.get("TRUSTFORGE_AGENTCORE") == "1":
+        from .pipeline import _ProviderClient
+
+        return bool(getattr(_ProviderClient, "supports_llm_claim_extraction", False))
+    return True
+
+
+def _sync_client_offline(client: Any, *, offline: bool) -> Any:
+    """Set offline state without splitting a wrapper from its underlying provider."""
+    from .pipeline import _ProviderClient
+
+    if isinstance(client, _ProviderClient):
+        return _resolve_analysis_client(offline=offline)
+    client.offline = offline
+    return client
+
+
 @contextmanager
 def _bedrock_live_attempt(
     log: ExecutionLog, *, batch_allocation: bool = False,
@@ -3383,6 +3402,31 @@ class AnalysisFlow:
 
         batch_id = job.get("atomic_batch_id") if isinstance(job, dict) else job["atomic_batch_id"]
         batch_allocation = bool(batch_id)
+        package["batch_allocation"] = batch_allocation
+        if not _claim_extraction_uses_llm():
+            # Pure-regex claim extraction (e.g. AgentCore bridge) issues zero LLM
+            # calls: skip live reservation / atomic claim slot so it never
+            # charges conservative spend or emits ``live_usage_missing`` (#1447 F2).
+            client = _resolve_analysis_client(offline=True)
+            package["client"] = client
+            package["claims"] = client.extract_claims_with_llm(
+                package["docs"], log=log, mode=job["mode"], question=job["question"]
+            )
+            receipt = _claim_extraction_context_receipt(
+                mode=job["mode"], question=job["question"], model_invoked=False,
+            )
+            package["claim_extraction_context"] = receipt
+            log.record(
+                "bedrock.claim_extraction_context", params=receipt,
+                summary="Claim Extraction used deterministic regex; model was not invoked",
+            )
+            log.record(
+                "bedrock.complete",
+                params={"step": 1, "task": "claim_extraction", "llm_active": False},
+                summary=f"{len(package['claims'])} claims",
+            )
+            return package
+
         if batch_allocation:
             owner_token = package.setdefault(
                 "allocation_owner_token",
@@ -3621,11 +3665,18 @@ class AnalysisFlow:
                 params={"tool_id": narrative_tool_id},
                 summary="Narrative Bedrock blocked by Agent OS tool gate; forcing offline",
             )
-            client.offline = True
+            client = _sync_client_offline(client, offline=True)
+            package["client"] = client
             package["report"], package["evidence"] = _build_report()
-        elif client.offline and not batch_allocation:
+        elif (
+            client.offline
+            and not batch_allocation
+            and getattr(client, "supports_llm_claim_extraction", True)
+        ):
             # Step1 已判離線（未 live 資格 / 預留失敗）：Step3 narrative 不會
             # 憑空變成 live，維持離線、不需要再走一次閘。
+            # 例外：Step1 走純 regex（如 AgentCore bridge）時 `client.offline=True`
+            # 不代表 Step3 敘事無 live 額度，仍須進入下方獨立 live 閘判定 (#1447 F2)。
             package["report"], package["evidence"] = _build_report()
         else:
             # Step3（`build_report` 內的 narrative 呼叫，Bedrock #2）跟 Step1
@@ -3644,7 +3695,8 @@ class AnalysisFlow:
                 ) is not None,
                 on_accounted=self._formal_accounting_callback(job),
             ) as live:
-                client.offline = not live
+                client = _sync_client_offline(client, offline=not live)
+                package["client"] = client
                 invocation_id = (
                     self._agos_begin_tool(
                         package,

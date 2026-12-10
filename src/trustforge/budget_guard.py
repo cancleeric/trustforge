@@ -33,31 +33,58 @@ import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Any
 
-from agent_platform_kit.budget import PricingAdapter, PricingQuote, PricingRequest, ProviderPricing
+from agent_platform_kit.budget import (
+    PricingAdapter,
+    PricingQuote,
+    PricingRequest,
+    ProviderPricing,
+    UnpricedModelError,
+)
 
 from . import admin_config
 from .budget_counter import BudgetBackendError, DynamoDBBudgetCounter
 from .ledger import PRICING, Ledger, estimate_cost, get_ledger
 
 
+def _require_token_count(value: Any, field: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{field} must be a non-negative integer, got {value!r}")
+    return value
+
+
 class BedrockPricingAdapter:
-    """Application-owned pricing adapter backed by TrustForge's Bedrock ledger."""
+    """Application-owned pricing adapter backed by TrustForge's Bedrock ledger.
+
+    Fail-closed (#1447 F3): unknown/unpriced models raise ``UnpricedModelError``
+    instead of returning $0, and usage must be non-negative integers.
+    """
 
     provider_id = "bedrock"
 
     def estimate_cost_usd(
         self, model_id: str | None, input_tokens: int, output_tokens: int
     ) -> float:
-        return estimate_cost(model_id, input_tokens, output_tokens)
+        tokens_in = _require_token_count(input_tokens, "input_tokens")
+        tokens_out = _require_token_count(output_tokens, "output_tokens")
+        if not model_id or model_id not in PRICING:
+            raise UnpricedModelError(f"unpriced Bedrock model: {model_id!r}")
+        return estimate_cost(model_id, tokens_in, tokens_out)
 
     def quote(self, request: PricingRequest) -> PricingQuote:
+        if request.provider_id != self.provider_id:
+            raise ValueError(
+                f"provider_id mismatch: expected {self.provider_id!r}, "
+                f"got {request.provider_id!r}"
+            )
+        tokens_in = _require_token_count(request.input_units, "input_units")
+        tokens_out = _require_token_count(request.output_units, "output_units")
         return PricingQuote(
             provider_id=self.provider_id,
             sku=request.sku,
-            cost_usd=self.estimate_cost_usd(
-                request.sku, int(request.input_units), int(request.output_units)
-            ),
+            cost_usd=self.estimate_cost_usd(request.sku, tokens_in, tokens_out),
+            priced=True,
         )
 
 

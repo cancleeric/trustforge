@@ -1,9 +1,12 @@
 """通用 skill 註冊與 family catalog 介面（無 domain type，無固定 families）。"""
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
+
+from .policy import coerce_policy_field
 
 
 @dataclass(frozen=True)
@@ -11,7 +14,9 @@ class SkillFamilySpec:
     """Application-supplied descriptor for one skill family.
 
     ``validator`` receives the raw artifact mapping and raises ``ValueError``
-    (or a domain-specific error) when the artifact is invalid.
+    (or a domain-specific error) when the artifact is invalid.  When ``schema``
+    is a dataclass type, ``artifact['policy']`` fields are type-checked against
+    it; an object exposing ``validate(artifact)`` is also accepted.
     """
 
     name: str
@@ -47,6 +52,31 @@ class SkillCatalog:
         spec = self.spec(artifact.get("family"))  # type: ignore[arg-type]
         if spec.validator is not None:
             spec.validator(artifact)
+        if spec.schema is not None:
+            _validate_against_schema(spec, artifact)
+
+
+def _validate_against_schema(spec: SkillFamilySpec, artifact: Mapping[str, Any]) -> None:
+    schema = spec.schema
+    assert schema is not None
+    if dataclasses.is_dataclass(schema):
+        policy_data = artifact.get("policy", {})
+        if not isinstance(policy_data, Mapping):
+            raise ValueError(
+                f"'policy' field must be a dict for family '{spec.name}', "
+                f"got {type(policy_data).__name__}"
+            )
+        fields_by_name = {f.name: f for f in dataclasses.fields(schema)}
+        for key, value in policy_data.items():
+            field_info = fields_by_name.get(key)
+            if field_info is not None:
+                coerce_policy_field(key, value, field_info, spec.name)
+        return
+    validate = getattr(schema, "validate", None)
+    if callable(validate):
+        validate(artifact)
+        return
+    raise ValueError(f"unsupported skill schema for family '{spec.name}'")
 
 
 @runtime_checkable

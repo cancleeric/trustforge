@@ -13,7 +13,7 @@ from typing import Any, Mapping, Protocol, runtime_checkable
 
 
 REDACTED = "[REDACTED]"
-_SECRET_KEY_MARKERS = (
+SECRET_KEY_MARKERS = (
     "api_key",
     "apikey",
     "auth",
@@ -136,16 +136,20 @@ class EventProjector(Protocol):
 
 def _is_secret_key(key: str) -> bool:
     lowered = key.lower().replace("-", "_")
-    if lowered in _SECRET_KEY_MARKERS:
+    if lowered in SECRET_KEY_MARKERS:
         return True
     parts = set(filter(None, re.split(r"[_\W]+", lowered)))
-    return any(marker in parts for marker in _SECRET_KEY_MARKERS)
+    return any(marker in parts for marker in SECRET_KEY_MARKERS)
 
 
 def redact_secrets(value: Any) -> Any:
-    """Recursively redact obvious secrets from JSON-like structures."""
+    """Recursively redact obvious secrets from JSON-like structures.
 
-    if type(value) is dict:
+    Uses ``isinstance`` so ``dict``/``list``/``tuple`` subclasses (e.g.
+    ``OrderedDict`` / ``defaultdict``) cannot bypass redaction.
+    """
+
+    if isinstance(value, dict):
         redacted: dict[str, Any] = {}
         for key, item in value.items():
             if _is_secret_key(str(key)):
@@ -153,8 +157,8 @@ def redact_secrets(value: Any) -> Any:
             else:
                 redacted[key] = redact_secrets(item)
         return redacted
-    if type(value) is list:
+    if isinstance(value, list):
         return [redact_secrets(item) for item in value]
-    if type(value) is tuple:
+    if isinstance(value, tuple):
         return [redact_secrets(item) for item in value]
     return value

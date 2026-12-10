@@ -43,7 +43,7 @@ class PolicyDecision:
 
     action: DecisionAction
     reason: str
-    evidence: dict[str, Any] = field(default_factory=dict)
+    details: dict[str, Any] = field(default_factory=dict)
 
     @property
     def allowed(self) -> bool:
@@ -76,20 +76,22 @@ _SENSITIVE_POLICY_KEYS = frozenset({
 
 
 def _redact_policy_value(value: Any) -> Any:
-    if type(value) is dict:
+    if isinstance(value, dict):
         return redact_policy_context(value)
-    if type(value) is list:
+    if isinstance(value, list):
         return [_redact_policy_value(item) for item in value]
-    if type(value) is tuple:
+    if isinstance(value, tuple):
         return tuple(_redact_policy_value(item) for item in value)
     return value
 
 
-def redact_policy_context(context: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy safe for security-decision logs."""
+def redact_policy_context(context: Mapping[Any, Any]) -> dict[str, Any]:
+    """Return a copy safe for security-decision logs (subclass- and key-safe)."""
+    if not isinstance(context, Mapping):
+        return {}
     redacted: dict[str, Any] = {}
     for key, value in context.items():
-        if key.lower() in _SENSITIVE_POLICY_KEYS:
+        if str(key).lower() in _SENSITIVE_POLICY_KEYS:
             redacted[key] = "<redacted>"
         else:
             redacted[key] = _redact_policy_value(value)
@@ -107,7 +109,7 @@ def evaluate_security_decision(
         return PolicyDecision(
             action="deny",
             reason=f"policy evaluation failed: {type(exc).__name__}",
-            evidence={
+            details={
                 "provider": provider.provider_id,
                 "context": redact_policy_context(request.context),
             },
@@ -116,5 +118,5 @@ def evaluate_security_decision(
     return PolicyDecision(
         action=decision.action,
         reason=decision.reason,
-        evidence=redact_policy_context(decision.evidence),
+        details=redact_policy_context(decision.details),
     )

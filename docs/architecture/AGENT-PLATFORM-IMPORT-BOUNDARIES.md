@@ -82,17 +82,25 @@ trustforge-core     ✗ 不得依賴 →  agent-platform-kit
   7. **Budget & Security**：kit `budget.py` 提供 `QuotaReservationProvider` /
      `ProviderPricing`（自 `trustforge/quota.py` 收斂並 re-export）與
      `MicrosReservation` / `InMemoryQuotaGuard` / `PricingAdapter`
-     （Bedrock 定價表與 `BedrockPricingAdapter` 留在 app `budget_guard.py` / `ledger.py`）；
-     kit `security.py` 提供 `PolicyRequest` / `PolicyDecision` /
-     `SecurityDecisionProvider` / `evaluate_security_decision`（產品 Web/API
-     規則留在 app）。
+     （Bedrock 定價表與 fail-closed `BedrockPricingAdapter` 留在 app
+     `budget_guard.py` / `ledger.py`）；kit `security.py` 提供 `PolicyRequest` /
+     `PolicyDecision`（通用審計欄位命名為 `details`）/ `SecurityDecisionProvider` /
+     `evaluate_security_decision`（產品 Web/API 規則留在 app）。
 - **接線債收斂**：`analysis_flow.py` 3 處 `BedrockClient(...)` 硬構造改走
   `_resolve_analysis_client()` → `resolve_providers()`，保留
   `analysis_flow.BedrockClient` patch 相容接縫，預設 Bedrock／離線／AgentCore
   路徑輸出、成本計量與日誌事件結構零漂移。
+- **三審強化**：子類別（`OrderedDict` / `defaultdict`）秘密遮罩不可繞過；
+  `narrate_synthesis` / `as_model_provider` 保留 provider 權威成本；純 regex
+  Step 1 免 live 預留；Step 3 wrapper/provider offline 狀態一致；定價、配額
+  uncertain 結算/釋放與 policy guard 均 fail-closed。
 
 ## 留待後續 Phase
 
+- **Runtime port 注入消費**：Phase 3 交付通用契約與 app 注入目錄／adapter；
+  將 `SkillRegistry` / `PolicyResolver` / `ModuleCatalog` /
+  `QuotaReservationProvider` / `EventProjector` 全面接入 live pipeline 與
+  Brain Cloud runtime 的消費端接線留待 Phase 4（#1442）／Phase 5（#1443）。
 - Phase 4（#1442）：`run_kernel()` 成為 application-to-core 唯一入口。
 - Phase 5（#1443）：Brain Cloud adapter + Gyre 第二消費者驗證。
 - Phase 6（#1444）：版本相容矩陣與 rollback plan。

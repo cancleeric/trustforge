@@ -30,9 +30,11 @@ from .budget import (
     QuotaReservationResult,
     ReservationState,
     StaticProviderPricing,
+    UnpricedModelError,
 )
 from .events import (
     REDACTED,
+    SECRET_KEY_MARKERS,
     EventProjector,
     ExecutionEventLog,
     ExecutionEventRecord,
@@ -42,7 +44,12 @@ from .events import (
     redact_secrets,
     serialize_legacy_jsonl,
 )
-from .policy import CatalogPolicyResolver, PolicyResolver, compile_typed_policy
+from .policy import (
+    CatalogPolicyResolver,
+    PolicyResolver,
+    coerce_policy_field,
+    compile_typed_policy,
+)
 from .ports import (
     AgentRuntime,
     BaseAgentRuntime,
@@ -148,6 +155,7 @@ __all__ = [
     "RuntimeSession",
     "RuntimeToolCall",
     "RuntimeTraceEvent",
+    "SECRET_KEY_MARKERS",
     "SecurityDecisionProvider",
     "SkillCatalog",
     "SkillFamilySpec",
@@ -159,8 +167,10 @@ __all__ = [
     "StaticProviderPricing",
     "TERMINAL_PROPOSAL_STATES",
     "TraceLevel",
+    "UnpricedModelError",
     "UpgradeTransition",
     "activation_transition",
+    "coerce_policy_field",
     "compile_typed_policy",
     "decision_transition",
     "evaluate_security_decision",

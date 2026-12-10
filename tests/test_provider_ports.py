@@ -293,7 +293,7 @@ class TestSecurityDecisionProviderContract:
             PolicyDecision(
                 action="deny",
                 reason="policy_miss",
-                evidence={"rule": "default-deny"},
+                details={"rule": "default-deny"},
             )
         )
         request = PolicyRequest(
@@ -311,7 +311,7 @@ class TestSecurityDecisionProviderContract:
         assert deny.allowed is False
         assert deny.action == "deny"
         assert deny.reason == "policy_miss"
-        assert deny.evidence == {"rule": "default-deny"}
+        assert deny.details == {"rule": "default-deny"}
         assert allow_provider.requests == [request]
 
     def test_policy_failure_fails_closed_and_redacts_context(self):
@@ -334,7 +334,7 @@ class TestSecurityDecisionProviderContract:
         assert decision.action == "deny"
         assert decision.allowed is False
         assert decision.reason == "policy evaluation failed: RuntimeError"
-        assert decision.evidence == {
+        assert decision.details == {
             "provider": "fake-security",
             "context": {
                 "tenant": "unit",
@@ -344,12 +344,12 @@ class TestSecurityDecisionProviderContract:
         }
         assert "super-secret" not in str(decision)
 
-    def test_policy_decision_evidence_is_redacted_before_logging(self):
+    def test_policy_decision_details_are_redacted_before_logging(self):
         provider = FakeSecurityDecisionProvider(
             PolicyDecision(
                 action="allow",
                 reason="matched",
-                evidence={
+                details={
                     "rule": "tenant-owner",
                     "credentials": {"api_key": "secret-value"},
                 },
@@ -361,7 +361,7 @@ class TestSecurityDecisionProviderContract:
             PolicyRequest(subject="u", action="a", resource="r"),
         )
 
-        assert decision.evidence == {
+        assert decision.details == {
             "rule": "tenant-owner",
             "credentials": "<redacted>",
         }

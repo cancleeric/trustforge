@@ -504,6 +504,9 @@ class _ModelProviderClientBridge(OrchestratorClientLike):
 
     def complete(self, system: str, prompt: str) -> LLMResult:
         resp = self._model_provider.complete(ModelRequest(system=system, prompt=prompt))
+        self.last_cost_usd: float = resp.usage.cost_usd
+        self.last_usage = resp.usage
+        self.last_model = resp.model or None
         return LLMResult(
             text=resp.text,
             input_tokens=resp.usage.input_tokens,

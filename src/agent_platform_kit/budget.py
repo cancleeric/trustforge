@@ -73,6 +73,10 @@ class PricingRequest:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+class UnpricedModelError(ValueError):
+    """Raised when a model/SKU has no registered price (fail-closed, never $0)."""
+
+
 @dataclass(frozen=True)
 class PricingQuote:
     """A deterministic provider pricing quote."""
@@ -82,6 +86,7 @@ class PricingQuote:
     cost_usd: float
     currency: str = "USD"
     source: str = "configured"
+    priced: bool = True
 
 
 @runtime_checkable
@@ -130,46 +135,52 @@ class FakeQuotaReservationProvider:
         self.reservations: dict[str, QuotaReservation] = {}
         self.committed: list[dict[str, Any]] = []
         self.released: list[dict[str, Any]] = []
+        self._counter = 0
+        self._lock = threading.Lock()
 
     def reserve(self, request: QuotaRequest, *, now: float | None = None) -> QuotaReservationResult:
         if self.fail_uncertain:
             return QuotaReservationResult(decision="denied", reason="quota_backend_uncertain")
         if request.units <= 0:
             return QuotaReservationResult(decision="denied", reason="invalid_units")
-        remaining = self.capacity_units - self.reserved_units
-        if request.units > remaining:
-            return QuotaReservationResult(
-                decision="denied",
-                reason="quota_exceeded",
-                remaining_units=max(0.0, remaining),
+        with self._lock:
+            remaining = self.capacity_units - self.reserved_units
+            if request.units > remaining:
+                return QuotaReservationResult(
+                    decision="denied",
+                    reason="quota_exceeded",
+                    remaining_units=max(0.0, remaining),
+                )
+            self._counter += 1
+            reservation = QuotaReservation(
+                reservation_id=f"reservation-{self._counter}",
+                account_id=request.account_id,
+                units=request.units,
+                operation=request.operation,
+                expires_at=None if now is None else now + 300,
             )
-        reservation = QuotaReservation(
-            reservation_id=f"reservation-{len(self.reservations) + 1}",
-            account_id=request.account_id,
-            units=request.units,
-            operation=request.operation,
-            expires_at=None if now is None else now + 300,
-        )
-        self.reservations[reservation.reservation_id] = reservation
-        self.reserved_units += reservation.units
-        return QuotaReservationResult(
-            decision="reserved",
-            reservation=reservation,
-            remaining_units=self.capacity_units - self.reserved_units,
-        )
+            self.reservations[reservation.reservation_id] = reservation
+            self.reserved_units += reservation.units
+            return QuotaReservationResult(
+                decision="reserved",
+                reservation=reservation,
+                remaining_units=self.capacity_units - self.reserved_units,
+            )
 
     def commit(self, reservation: QuotaReservation, *, actual_units: float | None = None) -> None:
-        if self.reservations.pop(reservation.reservation_id, None) is None:
-            return
-        units = reservation.units if actual_units is None else actual_units
-        self.reserved_units = max(0.0, self.reserved_units - reservation.units)
-        self.committed.append({"reservation_id": reservation.reservation_id, "units": units})
+        with self._lock:
+            if self.reservations.pop(reservation.reservation_id, None) is None:
+                return
+            units = reservation.units if actual_units is None else actual_units
+            self.reserved_units = max(0.0, self.reserved_units - reservation.units)
+            self.committed.append({"reservation_id": reservation.reservation_id, "units": units})
 
     def release(self, reservation: QuotaReservation, *, reason: str = "") -> None:
-        if self.reservations.pop(reservation.reservation_id, None) is None:
-            return
-        self.reserved_units = max(0.0, self.reserved_units - reservation.units)
-        self.released.append({"reservation_id": reservation.reservation_id, "reason": reason})
+        with self._lock:
+            if self.reservations.pop(reservation.reservation_id, None) is None:
+                return
+            self.reserved_units = max(0.0, self.reserved_units - reservation.units)
+            self.released.append({"reservation_id": reservation.reservation_id, "reason": reason})
 
 
 class StaticProviderPricing:
@@ -181,12 +192,14 @@ class StaticProviderPricing:
         self.prices = dict(prices)
 
     def quote(self, request: PricingRequest) -> PricingQuote:
-        input_price, output_price = self.prices.get((request.provider_id, request.sku), (0.0, 0.0))
+        key = (request.provider_id, request.sku)
+        input_price, output_price = self.prices.get(key, (0.0, 0.0))
         cost = request.input_units * input_price + request.output_units * output_price
         return PricingQuote(
             provider_id=request.provider_id,
             sku=request.sku,
             cost_usd=round(cost, 6),
+            priced=key in self.prices,
         )
 
 
@@ -203,9 +216,9 @@ class MicrosReservation:
     settled_micros: int | None = None
 
     def can_settle(self, actual_micros: int) -> bool:
-        """Fail-closed settlement rule: reserved, integral, ``0 <= actual <= amount``."""
+        """Fail-closed settlement rule for active/uncertain reservations."""
         return (
-            self.state == "reserved"
+            self.state in {"reserved", "uncertain"}
             and type(actual_micros) is int
             and 0 <= actual_micros <= self.amount_micros
         )
@@ -256,8 +269,8 @@ class InMemoryQuotaGuard:
     def release(self, reservation_id: str) -> None:
         with self._lock:
             reservation = self._reservations.get(reservation_id)
-            if reservation is None or reservation.state != "reserved":
-                raise ValueError("only an active reservation can be released")
+            if reservation is None or reservation.state not in {"reserved", "uncertain"}:
+                raise ValueError("only a reserved or uncertain reservation can be released")
             self._reservations[reservation_id] = replace(reservation, state="released")
 
     def mark_uncertain(self, reservation_id: str) -> None:

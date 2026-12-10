@@ -42,6 +42,6 @@ def _coerce_field(
     key: str, value: Any, field_info: dataclasses.Field, family: str
 ) -> Any:
     """Backward-compatible wrapper around the kit's schema field coercion."""
-    from agent_platform_kit.policy import _coerce_policy_field
+    from agent_platform_kit.policy import coerce_policy_field
 
-    return _coerce_policy_field(key, value, field_info, family)
+    return coerce_policy_field(key, value, field_info, family)

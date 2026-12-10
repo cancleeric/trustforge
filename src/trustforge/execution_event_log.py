@@ -12,12 +12,12 @@ from typing import Any, Mapping
 
 from agent_platform_kit.events import (
     REDACTED,
+    SECRET_KEY_MARKERS,
     EventProjector,
     ExecutionEventLog,
     ExecutionEventRecord,
     ExecutionRunRecord,
     ExecutionStepRecord,
-    _SECRET_KEY_MARKERS,
     record_to_dict,
     redact_secrets,
     serialize_legacy_jsonl,
@@ -92,12 +92,12 @@ def _public_params(event: Mapping[str, Any]) -> dict[str, Any]:
 # Defense-in-depth：對投影後的 ``summary`` 字串做 value scrub，把 token-like 明顯
 # secret 形樣換成 [REDACTED]。**主防線是上方 allowlist（直接丟棄 params）；這組
 # pattern 只堵 ``summary`` 本身誤帶 secret 的邊角。**
-# colon-form ``key: value`` scrub 的 key 名集合：對齊 :data:`_SECRET_KEY_MARKERS`
+# colon-form ``key: value`` scrub 的 key 名集合：對齊 :data:`SECRET_KEY_MARKERS`
 # （api_key/apikey/auth/authorization/credential/password/secret/token 全數納入），
 # 並補 passwd/access_token/key 等常見短別名以與上方 URL query-param scrub 覆蓋面
 # 一致——避免 ``token: SECRET`` / ``auth: SECRET`` 等 colon 形樣原樣外露。
 _COLON_SECRET_KEY_ALT = "|".join(
-    _SECRET_KEY_MARKERS + ("passwd", "pw", "access_token", "key")
+    SECRET_KEY_MARKERS + ("passwd", "pw", "access_token", "key")
 )
 # Match the same marker semantics inside composite names that ``_is_secret_key``
 # recognises (for example ``client_secret`` and ``refresh-token``).  Components
@@ -120,7 +120,7 @@ _TOKEN_LIKE_PATTERNS = (
     # ``bearer <token>``
     re.compile(r"(bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE),
     # header / ``key: value``：authorization: ... / password: ... / token: ... ——
-    # key 名集合對齊 _SECRET_KEY_MARKERS（經 _COLON_SECRET_KEY_ALT 展開）。
+    # key 名集合對齊 SECRET_KEY_MARKERS（經 _COLON_SECRET_KEY_ALT 展開）。
     re.compile(
         rf"({_STRUCTURED_SECRET_KEY}:\s*)[^\s,;]+",
         re.IGNORECASE,

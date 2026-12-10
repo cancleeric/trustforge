@@ -17,14 +17,22 @@ def compile_typed_policy(
     *,
     schemas: Mapping[str, type],
     guard: Callable[[Mapping[str, Any]], None] | None = None,
+    allow_unguarded: bool = False,
 ) -> Any:
     """Compile a raw artifact mapping into a frozen dataclass from ``schemas``.
 
-    Unknown policy keys are ignored for forward compatibility; known keys are
-    type-checked against the injected dataclass schema.  ``guard`` (when given)
-    runs first and fails closed by raising.
+    Fail-closed by default: callers must supply a ``guard`` unless they
+    explicitly opt out with ``allow_unguarded=True``.  Unknown policy keys are
+    ignored for forward compatibility; known keys are type-checked against the
+    injected dataclass schema.
     """
-    if guard is not None:
+    if guard is None:
+        if not allow_unguarded:
+            raise ValueError(
+                "policy compilation requires a guard "
+                "(pass allow_unguarded=True to opt out explicitly)"
+            )
+    else:
         guard(artifact)
 
     family = artifact.get("family")
@@ -37,7 +45,7 @@ def compile_typed_policy(
     schema_cls = schemas[family]
     policy_data = artifact.get("policy", {})
 
-    if type(policy_data) is not dict:
+    if not isinstance(policy_data, Mapping):
         raise ValueError(
             f"'policy' field must be a dict for family '{family}', "
             f"got {type(policy_data).__name__}"
@@ -49,16 +57,17 @@ def compile_typed_policy(
         field_info = fields_by_name.get(key)
         if field_info is None:
             continue
-        filtered[key] = _coerce_policy_field(key, value, field_info, str(family))
+        filtered[key] = coerce_policy_field(key, value, field_info, str(family))
 
     return schema_cls(**filtered)
 
 
-def _coerce_policy_field(
+def coerce_policy_field(
     key: str, value: Any, field_info: dataclasses.Field, family: str
 ) -> Any:
+    """Validate and coerce one policy field against its declared dataclass type."""
     expected_type = field_info.type
-    if type(expected_type) is str:
+    if isinstance(expected_type, str):
         type_map = {"int": int, "float": float, "bool": bool, "str": str}
         if expected_type in type_map:
             expected_type = type_map[expected_type]
@@ -69,18 +78,18 @@ def _coerce_policy_field(
     elif hasattr(expected_type, "__origin__"):
         expected_type = expected_type.__origin__
 
-    if expected_type is float and type(value) in (int, float):
+    if expected_type is float and isinstance(value, (int, float)):
         return float(value)
-    if expected_type is int and type(value) is int:
+    if expected_type is int and isinstance(value, int) and not isinstance(value, bool):
         return value
-    if expected_type is bool and type(value) is bool:
+    if expected_type is bool and isinstance(value, bool):
         return value
-    if expected_type is str and type(value) is str:
+    if expected_type is str and isinstance(value, str):
         return value
-    if expected_type is list and type(value) is list:
+    if expected_type is list and isinstance(value, list):
         return value
 
-    if not issubclass(type(value), expected_type):
+    if not isinstance(value, expected_type):
         raise ValueError(
             f"policy field '{key}' for family '{family}' expects "
             f"{expected_type.__name__}, got {type(value).__name__}: {value!r}"
