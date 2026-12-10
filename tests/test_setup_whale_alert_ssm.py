@@ -27,7 +27,7 @@ def _print_policy(parameter: str | None = None) -> dict:
     return json.loads(result.stdout)
 
 
-def test_policy_is_limited_to_exact_whale_alert_parameter_and_epoch():
+def test_policy_is_limited_to_exact_whale_alert_parameter():
     """IAM policy 鎖在 secret + 共享撤銷 epoch (#1170) 兩個 exact SSM ARN、
     6 個最小 ssm op，resource/action 皆不可含 wildcard。"""
     policy = _print_policy()
