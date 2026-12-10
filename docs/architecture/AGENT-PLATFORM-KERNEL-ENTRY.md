@@ -34,13 +34,15 @@ trustforge-app (composition root)
 ### 邊界規則（由 `tests/test_kernel_exclusive_entry_1442.py` 自動強制）
 
 1. `agent/orchestrator.py`、`pipeline.py`、`analysis_flow.py`、`manual_service.py`
-   **不得** import `trustforge.trust.scoring`（含相對路徑 `.trust.scoring`），
-   也**不得**直接 import 或呼叫 `score` / `aggregate` / `score_claim` /
-   `aggregate_scored_claims` / `resolve_kernel_run_resolution` / `_corroboration*` /
-   `_iterate_source_reputation`。
+   **不得** import `trustforge.trust.scoring` / `trustforge.trust.kernel`（含
+   `from ..trust import scoring` 等相對或別名形式），也**不得** import 或呼叫
+   `trustforge_core.scoring` / `.aggregation` / `.corroboration` / `.pure_scoring`
+   內部函式（含 `from trustforge_core import score_claim`）或 `_core_*` 私有別名。
+   `agent/claim_adapter.py` 僅允許轉口 Step 1 抽取 / stance / DTO，禁止轉口評分。
 2. Step 1 claim extraction 與 stance 建構統一走 app adapter
-   `agent/claim_adapter.py`；來源去重統一走
-   `trustforge_core.source_identity.canonical_source`。
+   `agent/claim_adapter.py`（測試若要 monkeypatch 這兩個接縫，請 patch
+   `trustforge.agent.claim_adapter`，而非 `trustforge.trust.scoring`）；
+   來源去重統一走 `trustforge_core.source_identity.canonical_source`。
 3. `manual_service.score_run()` 同樣改走 `run_kernel()`（攜帶顯式
    `KernelRunResolution`），不再直接呼叫 `score_claim()`。
 4. `trustforge/trust/kernel.py` 是 #381 的 **legacy v1.0.0 facade**
@@ -60,16 +62,16 @@ trustforge-app (composition root)
 
 | Case ID | 覆蓋分支 |
 |---------|----------|
-| `support` | 4 個多元高信譽來源 + entailment 動態信譽 → `normal`、`abstain=false` |
-| `contradiction` | stance 判定矛盾 → 排除跨陣營佐證、保留反方證據 |
+| `support` | 4 個多元高信譽來源、**靜態先驗**（`dynamic_reputation=False`）→ `normal`、`abstain=false` |
+| `contradiction` | 反方以 `neutral` 方向通過 overlap/方向閘進入 `stance_fn` 判矛盾 → 排除佐證並計入 `contradict_n >= 1` |
 | `abstain` | 單一低信譽操縱社群主張 → `low_calibrated_confidence` + `insufficient_independent_sources` |
 | `low_confidence` | 2 個獨立來源、校準信心落於 `[0.35, 0.5)` → `below_normal_confidence` |
 | `sparse_empty` | 空主張集 → `trust_score=0`、`abstain=true` |
 | `manipulation` | 中英文操縱關鍵詞、否定守門（「不會暴漲」不扣分）、trust 下限 clamp 0.0 |
 | `pit_boundary` | 時效邊界：0h→1.0、12h 半衰期→0.5、24h→0.25、未來戳→0.5、`ts=0`→0.5 |
-| `dynamic_reputation_entailment` | 真語意 entailment 上調來源信譽（`mode="entailment"`） |
-| `ds_em_offline` | 離線無 entailment → Dawid-Skene EM 共識 fallback（`mode="ds_em"`） |
-| `isotonic_calibration` | 顯式 `isotonic-v1` 校準表經 `KernelRunResolution` 傳入核心 |
+| `dynamic_reputation_entailment` | 同 `support` 主張開啟動態信譽，真語意 entailment 調整來源信譽（`mode="entailment"`，`final != prior`） |
+| `ds_em_offline` | 4 個日級時間窗 × 異質先驗（social/news/onchain/regulatory）多數一致 → `mode="ds_em"`，`social` 0.35→0.6425（`final > prior`、`iterations_run=2`） |
+| `isotonic_calibration` | 顯式 `isotonic-v1` 校準表經 `KernelRunResolution` 傳入核心（附獨立內插計算與 `KernelJudgment` 投影驗證） |
 | `coordination_info_flags` | ≥3 社群來源 Jaccard ≥ 0.8 → informational `info_flags`（不扣信任分） |
 | `unresolved_compat` | `resolution=None` 相容路徑（靜態先驗 + 核心推斷中文方向） |
 
@@ -124,7 +126,19 @@ trustforge-app (composition root)
   `kernel_input_from_dict` → `run_kernel` → `kernel_output_to_dict`，
   並用 `tests/fixtures/kernel/` 作為共用 contract 測試向量；無需依賴任何
   TrustForge app schema 或 Python runtime 套件。
-- **序列化穩定性**：`kernel_input_to_dict` / `kernel_output_to_dict` 在輸出前會
-  重新驗證完整物件圖（防 `object.__setattr__` 竄改），所有數值皆為有限值、
-  整數受 `STRICT_JSON_MAX_INTEGER` 約束，可直接做 canonical JSON 雜湊與
-  release attestation 比對。
+- **序列化格式與穩定性**：
+  - 巢狀 `Document.metadata` 在 JSON 中表示為 **`[[key, value], ...]`**（鍵唯一、
+    保持插入順序，巢狀 JSON array 在 DTO 內轉為 immutable `tuple`）；同理由
+    `components`、`score_weights`、`reputations`、`half_lives` 亦序列化為
+    `[[key, value], ...]`，`calibration_table` 為 `[[x, y], ...]`。
+  - 所有數值皆為有限值、整數受 `STRICT_JSON_MAX_INTEGER`（`2^53 - 1`）約束；
+    trace 計數欄位（`agree_n` / `contradict_n` / `iterations_run`）必須為非負
+    exact `int`（拒收 `1.0` / `bool`）。
+  - 巢狀深度上限 **32 層**，超限統一拋 `ValueError`（不洩漏 `RecursionError`）；
+    `run_golden_vector` 在 canonical `json.dumps` 前會先驗證 `expected_output`
+    為 strict JSON（拒收混合鍵 dict、`set`、`bytes`、`tuple`、NaN/Inf），
+    並檢查非空且唯一的 claim ID 與唯一 metadata key，確保通過 codec 的輸入
+    必能完整走完 `run_kernel()` → `kernel_output_to_dict()`。
+  - `kernel_input_to_dict` / `kernel_output_to_dict` 在輸出前會重新驗證完整
+    物件圖（防 `object.__setattr__` 竄改），可直接做 canonical JSON 雜湊與
+    release attestation 比對。

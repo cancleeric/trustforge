@@ -32,6 +32,8 @@ from .contracts import (
 )
 from .scoring import run_kernel
 
+_MAX_JSON_DEPTH = 32
+
 
 def _require_dict(value: object, *, field: str) -> dict[str, Any]:
     if type(value) is not dict:
@@ -64,6 +66,19 @@ def _require_number(value: object, *, field: str) -> int | float:
     return value
 
 
+def _require_int(value: object, *, field: str) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{field} must be an exact int")
+    if not 0 <= value <= STRICT_JSON_MAX_INTEGER:
+        raise ValueError(f"{field} must be a nonnegative strict-JSON-safe integer")
+    return value
+
+
+def _require_depth(depth: int, *, field: str) -> None:
+    if depth > _MAX_JSON_DEPTH:
+        raise ValueError(f"{field} exceeds maximum JSON nesting depth {_MAX_JSON_DEPTH}")
+
+
 def _check_keys(
     payload: dict[str, Any],
     *,
@@ -80,17 +95,39 @@ def _check_keys(
         raise ValueError(f"{field} has unknown keys: {sorted(unknown)}")
 
 
-def _json_value_from_list(value: object, *, field: str) -> Any:
+def _json_value_from_list(value: object, *, field: str, depth: int = 0) -> Any:
     """Convert JSON arrays to immutable tuples; scalars pass through strictly."""
+    _require_depth(depth, field=field)
     if type(value) is list:
         return tuple(
-            _json_value_from_list(item, field=f"{field}[{index}]")
+            _json_value_from_list(item, field=f"{field}[{index}]", depth=depth + 1)
             for index, item in enumerate(value)
         )
     if value is None or type(value) in {bool, str}:
         return value
     if type(value) in {int, float}:
         return _require_number(value, field=field)
+    raise ValueError(f"{field} must contain only strict JSON values")
+
+
+def _validate_strict_json(value: object, *, field: str, depth: int = 0) -> None:
+    """Validate arbitrary caller-supplied JSON before canonical serialization."""
+    _require_depth(depth, field=field)
+    if value is None or type(value) in {bool, str}:
+        return
+    if type(value) in {int, float}:
+        _require_number(value, field=field)
+        return
+    if type(value) is list:
+        for index, item in enumerate(value):
+            _validate_strict_json(item, field=f"{field}[{index}]", depth=depth + 1)
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError(f"{field} keys must be exact strings")
+            _validate_strict_json(item, field=f"{field}.{key}", depth=depth + 1)
+        return
     raise ValueError(f"{field} must contain only strict JSON values")
 
 
@@ -129,14 +166,19 @@ def _document_from_dict(payload: object, *, field: str) -> KernelDocument:
     )
     raw_metadata = _require_list(data.get("metadata", []), field=f"{field}.metadata")
     metadata: list[tuple[str, Any]] = []
+    seen_keys: set[str] = set()
     for index, item in enumerate(raw_metadata):
         pair = _require_list(item, field=f"{field}.metadata[{index}]")
         if len(pair) != 2:
             raise ValueError(f"{field}.metadata[{index}] must be a [key, value] pair")
+        key = _require_str(pair[0], field=f"{field}.metadata[{index}][0]")
+        if key in seen_keys:
+            raise ValueError(f"{field}.metadata keys must be unique")
+        seen_keys.add(key)
         metadata.append(
             (
-                _require_str(pair[0], field=f"{field}.metadata[{index}][0]"),
-                _json_value_from_list(pair[1], field=f"{field}.metadata[{index}][1]"),
+                key,
+                _json_value_from_list(pair[1], field=f"{field}.metadata[{index}][1]", depth=1),
             )
         )
     return KernelDocument(
@@ -158,8 +200,11 @@ def _claim_from_dict(payload: object, *, field: str) -> KernelClaim:
         required=frozenset({"id", "text", "document"}),
         optional=frozenset({"claim_type", "direction"}),
     )
+    claim_id = _require_str(data["id"], field=f"{field}.id")
+    if not claim_id:
+        raise ValueError(f"{field}.id must be a nonempty string")
     return KernelClaim(
-        id=_require_str(data["id"], field=f"{field}.id"),
+        id=claim_id,
         text=_require_str(data["text"], field=f"{field}.text"),
         document=_document_from_dict(data["document"], field=f"{field}.document"),
         claim_type=_require_str(data.get("claim_type", "inference"), field=f"{field}.claim_type"),
@@ -179,9 +224,9 @@ def _trace_from_dict(payload: object, *, field: str) -> KernelReputationTrace:
         source=_require_str(data["source"], field=f"{field}.source"),
         prior=float(_require_number(data["prior"], field=f"{field}.prior")),
         final=float(_require_number(data["final"], field=f"{field}.final")),
-        agree_n=_require_number(data["agree_n"], field=f"{field}.agree_n"),  # type: ignore[arg-type]
-        contradict_n=_require_number(data["contradict_n"], field=f"{field}.contradict_n"),  # type: ignore[arg-type]
-        iterations_run=_require_number(data["iterations_run"], field=f"{field}.iterations_run"),  # type: ignore[arg-type]
+        agree_n=_require_int(data["agree_n"], field=f"{field}.agree_n"),
+        contradict_n=_require_int(data["contradict_n"], field=f"{field}.contradict_n"),
+        iterations_run=_require_int(data["iterations_run"], field=f"{field}.iterations_run"),
         mode=_require_str(data.get("mode", "entailment"), field=f"{field}.mode"),
     )
 
@@ -267,6 +312,19 @@ def _resolution_from_dict(payload: object, *, field: str) -> KernelRunResolution
     )
 
 
+def _validate_codec_claim_invariants(claims: tuple[KernelClaim, ...], *, field: str) -> None:
+    """Guarantee codec acceptance implies a complete run_kernel → output roundtrip."""
+    claim_ids = [claim.id for claim in claims]
+    if any(not claim_id for claim_id in claim_ids):
+        raise ValueError(f"{field} claim IDs must be nonempty strings")
+    if len(set(claim_ids)) != len(claim_ids):
+        raise ValueError(f"{field} claim IDs must be unique")
+    for index, claim in enumerate(claims):
+        keys = [key for key, _value in claim.document.metadata]
+        if len(set(keys)) != len(keys):
+            raise ValueError(f"{field}.claims[{index}].document.metadata keys must be unique")
+
+
 def kernel_input_from_dict(payload: object) -> KernelInput:
     """Build and validate an immutable ``KernelInput`` from strict JSON values."""
     data = _require_dict(payload, field="input")
@@ -283,7 +341,7 @@ def kernel_input_from_dict(payload: object) -> KernelInput:
         if raw_resolution is None
         else _resolution_from_dict(raw_resolution, field="input.resolution")
     )
-    return KernelInput(
+    kernel_input = KernelInput(
         claims=tuple(
             _claim_from_dict(item, field=f"input.claims[{index}]")
             for index, item in enumerate(claims)
@@ -297,12 +355,22 @@ def kernel_input_from_dict(payload: object) -> KernelInput:
         ),
         resolution=resolution,
     )
+    _validate_codec_claim_invariants(kernel_input.claims, field="input")
+    return kernel_input
 
 
-def _to_json_value(value: Any) -> Any:
+def _to_json_value(value: Any, *, field: str = "value", depth: int = 0) -> Any:
+    _require_depth(depth, field=field)
     if type(value) is tuple:
-        return [_to_json_value(item) for item in value]
-    return value
+        return [
+            _to_json_value(item, field=f"{field}[{index}]", depth=depth + 1)
+            for index, item in enumerate(value)
+        ]
+    if value is None or type(value) in {bool, str}:
+        return value
+    if type(value) in {int, float}:
+        return _require_number(value, field=field)
+    raise ValueError(f"{field} must contain only strict JSON values")
 
 
 def _document_to_dict(document: KernelDocument) -> dict[str, Any]:
@@ -313,7 +381,10 @@ def _document_to_dict(document: KernelDocument) -> dict[str, Any]:
         "text": document.text,
         "timestamp": document.timestamp,
         "url": document.url,
-        "metadata": [[key, _to_json_value(item)] for key, item in document.metadata],
+        "metadata": [
+            [key, _to_json_value(item, field=f"metadata.{key}", depth=1)]
+            for key, item in document.metadata
+        ],
     }
 
 
@@ -355,6 +426,7 @@ def _scored_claim_to_dict(item: Any) -> dict[str, Any]:
 def kernel_input_to_dict(inp: KernelInput) -> dict[str, Any]:
     """Serialize a validated ``KernelInput`` to canonical strict-JSON values."""
     validate_kernel_input_graph(inp)
+    _validate_codec_claim_invariants(inp.claims, field="input")
     resolution = inp.resolution
     return {
         "claims": [_claim_to_dict(claim) for claim in inp.claims],
@@ -417,8 +489,14 @@ def run_golden_vector(vector: object) -> dict[str, Any]:
         required=frozenset({"input", "expected_output"}),
         optional=frozenset({"case_id", "description"}),
     )
-    actual = kernel_output_to_dict(run_kernel(kernel_input_from_dict(data["input"])))
+    if "case_id" in data:
+        _require_str(data["case_id"], field="vector.case_id")
+    if "description" in data:
+        _require_str(data["description"], field="vector.description")
     expected = _require_dict(data["expected_output"], field="vector.expected_output")
+    _validate_strict_json(expected, field="vector.expected_output")
+    actual = kernel_output_to_dict(run_kernel(kernel_input_from_dict(data["input"])))
+    _validate_strict_json(actual, field="actual_output")
     actual_json = json.dumps(
         actual, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )

@@ -48,7 +48,7 @@ from .kernel_projection import KernelJudgment
 # #960 canonical claim identity（見 docs/plans/ISSUE-959-...CONTRACT-2026-07-31.md §2.1）。
 # `canonical_source` 採用與 repo-wide 同一口徑（trustforge_core.source_identity），
 # 與 scoring._canonical_source / evidence_grouper._normalize_source 完全一致。
-from trustforge_core.source_identity import canonical_source as _core_canonical_source
+from trustforge_core.source_identity import canonical_source
 
 # Step 4 最低剩餘預算門檻（秒）：低於此值直接跳過，確保在 15 分鐘內完成
 _STEP4_MIN_BUDGET_SEC = 60.0
@@ -195,7 +195,7 @@ def _claim_fingerprint16(sc: ScoredClaim) -> str:
         _CLAIM_ID_PURPOSE,
         claim.claim_type,
         claim.direction,
-        _core_canonical_source(doc.source),
+        canonical_source(doc.source),
         doc.id,
         suffix,
         text,
@@ -419,7 +419,7 @@ def _stance_consensus_direction(supporting: list[ScoredClaim]) -> str | None:
     設計意圖：
     - 獨立來源門檻（≥2）確保不是單一來源的方向判斷就主導結論。
     - 1.3 倍閾值確保多空差異有足夠顯著性，避免微弱優勢下硬給方向。
-    - 使用 `_core_canonical_source` 去重（repo-wide 唯一來源正規化），與
+    - 使用 `canonical_source` 去重（repo-wide 唯一來源正規化），與
       核心評分的獨立性 invariant 一致。
     """
     bullish_weight = 0.0
@@ -430,7 +430,7 @@ def _stance_consensus_direction(supporting: list[ScoredClaim]) -> str | None:
         direction = sc.claim.direction
         if direction not in ("bullish", "bearish"):
             continue
-        source_key = _core_canonical_source(sc.claim.doc.source)
+        source_key = canonical_source(sc.claim.doc.source)
         directional_sources.add(source_key)
         if direction == "bullish":
             bullish_weight += sc.trust
@@ -823,9 +823,9 @@ def _normalize_source_key(source: str) -> str:
     收斂（如 `coindesk.com` → `coindesk`、`twitter` → `x`）。**只用於比對**，
     顯示一律用原始 `source` 字串，不改寫使用者看到的來源名稱。
 
-    保留此函式名僅為向後相容既有呼叫端；新程式碼可直接用 `_core_canonical_source`。
+    保留此函式名僅為向後相容既有呼叫端；新程式碼可直接用 `canonical_source`。
     """
-    return _core_canonical_source(source)
+    return canonical_source(source)
 
 
 def _independent_source_keys(sources: Iterable[str | None]) -> set[str]:

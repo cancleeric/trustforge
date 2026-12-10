@@ -1,6 +1,6 @@
 {
   "case_id": "sparse_evidence",
-  "commit": "d821774191fd4b9de766eae14dd5bc4907860040",
+  "commit": "ae7dbacb266ddbe0e3838ce9f0b39e567c093ba9",
   "description": "Only one neutral claim",
   "expected_kernel_output": {
     "abstain": true,

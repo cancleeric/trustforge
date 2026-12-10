@@ -1,9 +1,12 @@
 """Extraction Gate 4 (#1442): exclusive run_kernel() entry + golden vectors.
 
 Covers:
-1. App → core boundary: orchestrator / pipeline / analysis_flow / manual_service
-   never import ``trust.scoring`` or call core scoring internals directly.
-2. Resolved + compatibility golden vectors (strict JSON, exact byte equality).
+1. App → core boundary: orchestrator / pipeline / analysis_flow / manual_service /
+   claim_adapter never bypass ``run_kernel()`` or re-export scoring internals.
+2. Resolved + compatibility golden vectors (strict JSON, exact byte equality)
+   that genuinely exercise every claimed branch (real stance contradictions,
+   multi-window heterogeneous Dawid-Skene consensus, static vs dynamic priors,
+   and explicit isotonic calibration).
 3. Old (``trust.scoring.score`` + ``aggregate``) vs new (``run_kernel`` /
    ``run_authoritative_judgment``) bit-for-bit regression across all branches.
 4. Independent ``trustforge_core`` execution in a clean subprocess with no app,
@@ -18,7 +21,6 @@ from __future__ import annotations
 
 import ast
 import json
-import math
 import os
 import shutil
 import struct
@@ -36,11 +38,13 @@ from trustforge.agent.authoritative_kernel_mapper import (
     run_authoritative_judgment,
     to_kernel_input as to_resolved_kernel_input,
 )
-from trustforge.agent.kernel_mapper import to_kernel_input as to_unresolved_kernel_input
+from trustforge.agent.kernel_mapper import to_kernel_claim, to_kernel_input as to_unresolved_kernel_input
+from trustforge.agent.kernel_projection import project
 from trustforge.direction_resolution import DIRECTION_POLICY_VERSION, ResolvedDirection
 from trustforge.ingestion.base import Document
 from trustforge.manual_service import score_run
-from trustforge.trust.scoring import Claim, aggregate, score
+from trustforge.trust import scoring as legacy_scoring
+from trustforge.trust.scoring import Claim, aggregate, resolve_kernel_run_resolution, score
 from trustforge_core import (
     DEFAULT_HALF_LIVES,
     DEFAULT_SCORE_WEIGHTS,
@@ -48,8 +52,11 @@ from trustforge_core import (
     FIXED_HEURISTIC_VERSION,
     ISOTONIC_VERSION,
     KERNEL_CONTRACT_VERSION,
+    KernelClaim,
+    KernelDocument,
     KernelInput,
     KernelRunResolution,
+    canonical_source,
     run_kernel,
 )
 from trustforge_core.golden import (
@@ -92,6 +99,7 @@ class KernelCase:
     resolved_direction: str = "bullish"
     stance_fn: Callable[[str, str], str] | None = None
     offline: bool = False
+    dynamic_reputation: bool = True
     calibration_model_version: str = FIXED_HEURISTIC_VERSION
     calibration_table: tuple[tuple[float, float], ...] = ()
     unresolved: bool = False
@@ -136,21 +144,51 @@ def _contradiction_guard(a: str, b: str) -> str:
     return "entailment"
 
 
-def _cases() -> list[KernelCase]:
-    support_docs = [
+def _support_claims() -> list[Claim]:
+    docs = [
         _doc("d1", "news", "Reuters", "BTC ETF inflows expanded demand improved", 900.0),
         _doc("d2", "onchain", "Glassnode", "BTC exchange reserves fell demand improved", 910.0),
         _doc("d3", "price", "CoinGecko", "BTC price broke resistance demand improved", 920.0),
         _doc("d4", "regulatory", "SEC", "BTC institutional accumulation demand improved", 930.0),
     ]
-    support_claims = [
-        _claim(f"{doc.id}#0", doc.text, doc) for doc in support_docs
-    ]
+    return [_claim(f"{doc.id}#0", doc.text, doc) for doc in docs]
+
+
+def _ds_em_claims() -> list[Claim]:
+    """4 day-windows × 4 heterogeneous-prior sources with majority consensus.
+
+    Majority covers bullish / bearish / neutral across windows so Dawid-Skene
+    estimates r=1.0 for consensus sources (lifting the 0.35 social prior) and
+    r=0.0 for the persistent dissenter (clamped back to its prior).
+    """
+    specs = (
+        ("social", "social-alice"),
+        ("news", "news-bob"),
+        ("onchain", "chain-carol"),
+        ("regulatory", "reg-dave"),
+    )
+    pattern = (
+        ("bullish", "bullish", "bullish", "bearish"),
+        ("bearish", "bearish", "bearish", "bullish"),
+        ("neutral", "neutral", "neutral", "bullish"),
+        ("bullish", "bullish", "bullish", "bullish"),
+    )
+    claims: list[Claim] = []
+    for window, labels in enumerate(pattern):
+        for idx, ((kind, source), label) in enumerate(zip(specs, labels, strict=True)):
+            ts = 86400.0 * (10 + window) + 60.0 * idx
+            doc = _doc(f"ds-w{window}-s{idx}", kind, source, f"BTC day {window} observation {idx}", ts)
+            claims.append(_claim(f"{doc.id}#0", doc.text, doc, direction=label))
+    return claims
+
+
+def _cases() -> list[KernelCase]:
+    support_claims = _support_claims()
     contra_docs = [
         _doc("d1", "news", "Reuters", "BTC ETF inflows expanded demand improved", 900.0),
         _doc("d2", "onchain", "Glassnode", "BTC exchange reserves fell demand improved", 910.0),
         _doc("d3", "regulatory", "SEC", "BTC ETF inflows stalled demand weakened", 920.0),
-        _doc("d4", "social", "anon", "BTC dump incoming sell pressure", 930.0),
+        _doc("d4", "social", "anon", "BTC ETF demand dump incoming sell pressure", 930.0),
     ]
     manip_docs = [
         _doc("m1", "social", "shill_acct", "BTC to the moon shill pump now", 950.0),
@@ -164,10 +202,6 @@ def _cases() -> list[KernelCase]:
         _doc("p2", "news", "src-two-half", "BTC two half-lives old", pit_now - 24.0 * 3600.0),
         _doc("p3", "news", "src-future", "BTC future timestamp", pit_now + 3600.0),
         _doc("p4", "news", "src-unknown", "BTC unknown timestamp", 0.0),
-    ]
-    ds_docs = [
-        _doc(f"s{i}", kind, f"consensus-{i}", f"BTC signal variant {i}", 980.0 + i)
-        for i, kind in enumerate(("news", "onchain", "price", "regulatory"))
     ]
     iso_docs = [
         _doc("i1", "news", "iso-news", "BTC ETF inflows expanded", 950.0),
@@ -186,18 +220,19 @@ def _cases() -> list[KernelCase]:
     return [
         KernelCase(
             "support",
-            "Four diverse high-trust sources with corroboration → normal bullish",
+            "Four diverse high-trust sources with static priors (dynamic_reputation=False)",
             support_claims,
             stance_fn=_entailment,
+            dynamic_reputation=False,
         ),
         KernelCase(
             "contradiction",
-            "Stance-resolved contradiction excludes opposing sources from corroboration",
+            "Neutral-direction opposing claims pass overlap/direction gates into stance contradiction",
             [
                 _claim("c1", contra_docs[0].text, contra_docs[0], direction="bullish"),
                 _claim("c2", contra_docs[1].text, contra_docs[1], direction="bullish"),
-                _claim("c3", contra_docs[2].text, contra_docs[2], direction="bearish"),
-                _claim("c4", contra_docs[3].text, contra_docs[3], ctype="opinion", direction="bearish"),
+                _claim("c3", contra_docs[2].text, contra_docs[2], direction="neutral"),
+                _claim("c4", contra_docs[3].text, contra_docs[3], ctype="opinion", direction="neutral"),
             ],
             resolved_direction="bearish",
             stance_fn=_contradiction_guard,
@@ -263,11 +298,14 @@ def _cases() -> list[KernelCase]:
             "Entailment-verified cross-source agreement boosts dynamic reputation",
             support_claims,
             stance_fn=_entailment,
+            dynamic_reputation=True,
         ),
         KernelCase(
             "ds_em_offline",
-            "Offline run without entailment falls back to deterministic Dawid-Skene EM",
-            [_claim(f"{doc.id}#0", doc.text, doc) for doc in ds_docs],
+            "Offline 4-window heterogeneous-prior consensus lifts social prior via Dawid-Skene EM",
+            _ds_em_claims(),
+            pit_epoch=86400.0 * 14,
+            query="BTC",
             stance_fn=_neutral,
             offline=True,
         ),
@@ -307,15 +345,32 @@ def _build_input(case: KernelCase) -> KernelInput:
             coin=case.coin,
             query=case.query,
         )
-    inp = to_resolved_kernel_input(
-        case.claims,
-        pit_epoch=case.pit_epoch,
-        coin=case.coin,
-        query=case.query,
-        direction=_direction(case.resolved_direction),
-        stance_fn=case.stance_fn,
-        offline=case.offline,
-    )
+    if case.dynamic_reputation:
+        inp = to_resolved_kernel_input(
+            case.claims,
+            pit_epoch=case.pit_epoch,
+            coin=case.coin,
+            query=case.query,
+            direction=_direction(case.resolved_direction),
+            stance_fn=case.stance_fn,
+            offline=case.offline,
+        )
+    else:
+        resolution = resolve_kernel_run_resolution(
+            case.claims,
+            case.pit_epoch,
+            resolved_direction=case.resolved_direction,
+            stance_fn=case.stance_fn,
+            dynamic_reputation=False,
+            offline=case.offline,
+        )
+        inp = KernelInput(
+            claims=tuple(to_kernel_claim(claim) for claim in case.claims),
+            pit_epoch=float(case.pit_epoch),
+            coin=case.coin,
+            query=case.query,
+            resolution=resolution,
+        )
     if case.calibration_model_version == FIXED_HEURISTIC_VERSION:
         return inp
     assert inp.resolution is not None
@@ -334,6 +389,17 @@ def _build_input(case: KernelCase) -> KernelInput:
         coin=inp.coin,
         query=inp.query,
         resolution=resolution,
+    )
+
+
+def _enable_app_isotonic_cache(monkeypatch: pytest.MonkeyPatch, case: KernelCase) -> None:
+    """Configure the app calibration cache so legacy aggregate & run_authoritative_judgment
+    resolve the exact same isotonic table as the explicit golden vector."""
+    monkeypatch.setenv("TRUSTFORGE_ENABLE_CALIBRATION_MODEL", "1")
+    monkeypatch.setitem(
+        legacy_scoring._CALIBRATION_MODEL_CACHE,
+        "model",
+        [{"confidence": x, "calibrated": y} for x, y in case.calibration_table],
     )
 
 
@@ -390,56 +456,204 @@ def _load_vectors() -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# 1. Exclusive app → core entry boundary
+# 1. Exclusive app → core entry boundary (AST guard)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "relative",
-    (
-        "src/trustforge/agent/orchestrator.py",
-        "src/trustforge/pipeline.py",
-        "src/trustforge/analysis_flow.py",
-        "src/trustforge/manual_service.py",
-    ),
+_CORE_INTERNAL_MODULES = frozenset(
+    {
+        "trustforge_core.scoring",
+        "trustforge_core.aggregation",
+        "trustforge_core.corroboration",
+        "trustforge_core.pure_scoring",
+    }
 )
-def test_app_entrypoints_never_import_trust_scoring_or_core_internals(relative: str) -> None:
-    tree = ast.parse((ROOT / relative).read_text(encoding="utf-8"), filename=relative)
-    forbidden_calls = {
+_LEGACY_FACADE_MODULE = "trustforge.trust.kernel"
+_APP_SCORING_MODULE = "trustforge.trust.scoring"
+_CORE_FORBIDDEN_SYMBOLS = frozenset(
+    {
         "score",
         "aggregate",
         "score_claim",
         "aggregate_scored_claims",
         "resolve_kernel_run_resolution",
-        "_corroboration",
-        "_corroboration_detail",
-        "_iterate_source_reputation",
+        "corroborate",
+        "evidence_strength",
+        "manipulation_penalty",
+        "manipulation_hits",
+        "manipulation_flags",
+        "recency_decay",
+        "source_reputation",
+        "reputation_floor",
+        "corroboration_score",
+        "stable_sigmoid",
+        "interpolate_calibration",
+        "classify_decision_state",
     }
+)
+_APP_FORBIDDEN_CALLS = _CORE_FORBIDDEN_SYMBOLS | {
+    "_corroboration",
+    "_corroboration_detail",
+    "_iterate_source_reputation",
+}
+# claim_adapter is the sole app seam allowed to re-export Step 1 / stance / DTOs.
+_CLAIM_ADAPTER_ALLOWED_SCORING_EXPORTS = frozenset(
+    {
+        "Claim",
+        "ScoredClaim",
+        "TrustedBrief",
+        "KIND_REPUTATION",
+        "DEFAULT_STANCE_PAIR_BUDGET",
+        "build_stance_fn",
+        "extract_claims",
+    }
+)
+
+
+def _resolve_from_module(module_name: str, node: ast.ImportFrom) -> str:
+    if node.level == 0:
+        return node.module or ""
+    parts = module_name.split(".")[:-1]
+    if node.level > len(parts):
+        return ""
+    base = parts[: len(parts) - node.level + 1]
+    if node.module:
+        base.extend(node.module.split("."))
+    return ".".join(base)
+
+
+def _is_within(module: str, root: str) -> bool:
+    return module == root or module.startswith(root + ".")
+
+
+def _find_boundary_violations(
+    source: str, *, module_name: str, allow_claim_adapter_seam: bool = False
+) -> list[str]:
+    tree = ast.parse(source, filename=module_name)
     violations: list[str] = []
+
+    def check_module(module: str, lineno: int, *, symbol: str | None = None) -> None:
+        if _is_within(module, _APP_SCORING_MODULE):
+            if (
+                allow_claim_adapter_seam
+                and symbol is not None
+                and module == f"{_APP_SCORING_MODULE}.{symbol}"
+                and symbol in _CLAIM_ADAPTER_ALLOWED_SCORING_EXPORTS
+            ):
+                return
+            violations.append(f"line {lineno}: forbidden app scoring import {module}")
+        elif _is_within(module, _LEGACY_FACADE_MODULE):
+            violations.append(f"line {lineno}: legacy v1 facade import {module}")
+        elif any(_is_within(module, internal) for internal in _CORE_INTERNAL_MODULES):
+            violations.append(f"line {lineno}: core internal import {module}")
+        elif module.startswith("trustforge_core.") and module.removeprefix("trustforge_core.") in _CORE_FORBIDDEN_SYMBOLS:
+            violations.append(f"line {lineno}: core scoring symbol import {module}")
+
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            if module == "trust.scoring" or module.endswith(".trust.scoring"):
-                violations.append(f"line {node.lineno}: from {module} import ...")
-            if module in {
-                "trustforge_core.scoring",
-                "trustforge_core.aggregation",
-                "trustforge_core.corroboration",
-            }:
-                violations.append(f"line {node.lineno}: core internal import {module}")
+            resolved = _resolve_from_module(module_name, node)
+            if not (allow_claim_adapter_seam and resolved == _APP_SCORING_MODULE):
+                check_module(resolved, node.lineno)
+            for alias in node.names:
+                if alias.name != "*":
+                    check_module(f"{resolved}.{alias.name}", node.lineno, symbol=alias.name)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "trustforge.trust.scoring" or alias.name.startswith(
-                    "trustforge.trust.scoring."
-                ):
-                    violations.append(f"line {node.lineno}: import {alias.name}")
+                check_module(alias.name, node.lineno)
         elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in forbidden_calls:
-                violations.append(f"line {node.lineno}: call {node.func.id}()")
-            elif isinstance(node.func, ast.Attribute) and node.func.attr in forbidden_calls:
-                violations.append(f"line {node.lineno}: call .{node.func.attr}()")
+            if isinstance(node.func, ast.Name):
+                name = node.func.id
+                if name in _APP_FORBIDDEN_CALLS or name.startswith("_core_"):
+                    violations.append(f"line {node.lineno}: forbidden call {name}()")
+            elif isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if attr in _APP_FORBIDDEN_CALLS or attr.startswith("_core_"):
+                    violations.append(f"line {node.lineno}: forbidden call .{attr}()")
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _APP_FORBIDDEN_CALLS or node.attr.startswith("_core_"):
+                violations.append(f"line {node.lineno}: forbidden attribute .{node.attr}")
+    return violations
+
+
+@pytest.mark.parametrize(
+    ("relative", "module_name", "allow_seam"),
+    (
+        ("src/trustforge/agent/orchestrator.py", "trustforge.agent.orchestrator", False),
+        ("src/trustforge/pipeline.py", "trustforge.pipeline", False),
+        ("src/trustforge/analysis_flow.py", "trustforge.analysis_flow", False),
+        ("src/trustforge/manual_service.py", "trustforge.manual_service", False),
+        ("src/trustforge/agent/claim_adapter.py", "trustforge.agent.claim_adapter", True),
+    ),
+)
+def test_app_entrypoints_never_import_trust_scoring_or_core_internals(
+    relative: str, module_name: str, allow_seam: bool
+) -> None:
+    violations = _find_boundary_violations(
+        (ROOT / relative).read_text(encoding="utf-8"),
+        module_name=module_name,
+        allow_claim_adapter_seam=allow_seam,
+    )
     assert violations == [], f"{relative} bypasses exclusive run_kernel() entry:\n" + "\n".join(
         violations
+    )
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    (
+        "from trustforge.trust import scoring\n",
+        "from trustforge.trust import scoring as s\n",
+        "from ..trust import scoring\n",
+        "from ..trust.scoring import score as s\n",
+        "from trustforge.trust.kernel import run_kernel\n",
+        "from trustforge.trust import kernel as legacy_kernel\n",
+        "from trustforge_core import score_claim\n",
+        "from trustforge_core import aggregate_scored_claims as agg\n",
+        "import trustforge_core.scoring as cs\n",
+        "import trustforge_core.aggregation\n",
+        "import trustforge_core.corroboration\n",
+        "import trustforge_core.pure_scoring as ps\n",
+        "from trustforge_core.pure_scoring import compute_consensus_weight\n",
+        "def f(_core_score):\n    return _core_score()\n",
+        "def f(core):\n    return core._core_aggregate([])\n",
+        "def f(scoring):\n    return scoring.score([], 0.0)\n",
+    ),
+)
+def test_ast_guard_catches_bypass_variants(snippet: str) -> None:
+    assert _find_boundary_violations(snippet, module_name="trustforge.agent.orchestrator")
+    assert _find_boundary_violations(
+        snippet,
+        module_name="trustforge.agent.claim_adapter",
+        allow_claim_adapter_seam=True,
+    )
+
+
+def test_ast_guard_allows_public_kernel_and_claim_adapter_seam() -> None:
+    clean_orchestrator = (
+        "from trustforge_core import KernelInput, run_kernel\n"
+        "from trustforge_core.source_identity import canonical_source\n"
+        "from .claim_adapter import extract_claims, build_stance_fn\n"
+        "from .authoritative_kernel_mapper import run_authoritative_judgment\n"
+    )
+    assert _find_boundary_violations(clean_orchestrator, module_name="trustforge.agent.orchestrator") == []
+    clean_adapter = (
+        "from ..trust.scoring import Claim, ScoredClaim, TrustedBrief, KIND_REPUTATION\n"
+        "from ..trust.scoring import build_stance_fn as _build_stance_fn\n"
+        "from ..trust.scoring import extract_claims as _extract_claims\n"
+    )
+    assert (
+        _find_boundary_violations(
+            clean_adapter,
+            module_name="trustforge.agent.claim_adapter",
+            allow_claim_adapter_seam=True,
+        )
+        == []
+    )
+    # The adapter seam must still reject re-exporting core scoring functions.
+    assert _find_boundary_violations(
+        "from ..trust.scoring import score\n",
+        module_name="trustforge.agent.claim_adapter",
+        allow_claim_adapter_seam=True,
     )
 
 
@@ -452,7 +666,7 @@ def test_orchestrator_delegates_to_single_authoritative_kernel_call(monkeypatch)
         return real_run_kernel(inp)
 
     monkeypatch.setattr(kernel_mapper, "run_kernel", spy)
-    claims = _cases()[0].claims
+    claims = _support_claims()
     output, scored, brief, judgment = run_authoritative_judgment(
         claims,
         pit_epoch=1000.0,
@@ -471,7 +685,6 @@ def test_orchestrator_delegates_to_single_authoritative_kernel_call(monkeypatch)
 
 def test_claim_adapter_preserves_step1_and_stance_seams() -> None:
     from trustforge.agent import claim_adapter
-    from trustforge.trust import scoring as legacy_scoring
 
     docs = [_doc("d1", "news", "Reuters", "BTC rises 3%. Demand improves.", 100.0)]
     assert claim_adapter.extract_claims(docs) == legacy_scoring.extract_claims(docs)
@@ -480,7 +693,7 @@ def test_claim_adapter_preserves_step1_and_stance_seams() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Golden vectors: branch coverage + exact byte equality
+# 2. Golden vectors: genuine branch coverage + exact byte equality
 # ---------------------------------------------------------------------------
 
 
@@ -489,12 +702,26 @@ def test_golden_vectors_cover_all_required_branches() -> None:
     assert {v["case_id"] for v in vectors} == REQUIRED_CASE_IDS
     by_id = {v["case_id"]: v["expected_output"] for v in vectors}
 
+    # Static-prior baseline vs dynamic-reputation boost must be distinct.
     assert by_id["support"]["decision_state"] == "normal"
     assert by_id["support"]["abstain"] is False
     assert by_id["support"]["independent_sources"] == 4
+    assert all(c["reputation_trace"] is None for c in by_id["support"]["scored_claims"])
+    dyn_traces = [c["reputation_trace"] for c in by_id["dynamic_reputation_entailment"]["scored_claims"]]
+    assert all(t is not None and t["mode"] == "entailment" and t["final"] != t["prior"] for t in dyn_traces)
+    assert any(t["final"] > t["prior"] for t in dyn_traces)
+    assert by_id["support"] != by_id["dynamic_reputation_entailment"]
 
-    assert by_id["contradiction"]["contrarian"]
-    assert by_id["contradiction"]["direction"] == "bearish"
+    # Contradiction: opposing neutral-direction claims really reach stance_fn and
+    # are excluded from corroboration while recorded in contradict_n.
+    contra = by_id["contradiction"]
+    assert contra["contrarian"]
+    assert contra["direction"] == "bearish"
+    contra_traces = [c["reputation_trace"] for c in contra["scored_claims"]]
+    assert any(t["contradict_n"] >= 1 for t in contra_traces)
+    contra_by_id = {c["claim"]["id"]: c for c in contra["scored_claims"]}
+    assert dict(contra_by_id["c3"]["components"])["corroboration"] == 0.0
+    assert contra_by_id["c1"]["reputation_trace"]["contradict_n"] >= 1
 
     assert by_id["abstain"]["decision_state"] == "abstain"
     assert by_id["abstain"]["abstain"] is True
@@ -512,7 +739,7 @@ def test_golden_vectors_cover_all_required_branches() -> None:
     manip_claims = {c["claim"]["id"]: c for c in by_id["manipulation"]["scored_claims"]}
     assert manip_claims["m1#0"]["manip_flags"] == ["to the moon", "shill", "pump"]
     assert manip_claims["m2#0"]["manip_flags"] == ["暴漲", "翻倍", "穩賺", "快上車"]
-    assert manip_claims["m3#0"]["manip_flags"] == []  # negated 「不會/不...暴漲」 guard
+    assert manip_claims["m3#0"]["manip_flags"] == []  # negated 「不會暴漲」 guard
     assert manip_claims["m1#0"]["trust"] == 0.0
 
     pit_recency = {
@@ -525,12 +752,13 @@ def test_golden_vectors_cover_all_required_branches() -> None:
     assert pit_recency["p3#0"] == 0.5  # future timestamp → neutral, never full score
     assert pit_recency["p4#0"] == 0.5  # unknown ts=0 → neutral
 
-    dyn = by_id["dynamic_reputation_entailment"]["scored_claims"][0]["reputation_trace"]
-    assert dyn["mode"] == "entailment"
-    assert dyn["final"] > dyn["prior"]
-
-    ds = by_id["ds_em_offline"]["scored_claims"][0]["reputation_trace"]
-    assert ds["mode"] == "ds_em"
+    # Dawid-Skene offline: multi-window heterogeneous priors, consensus uplift,
+    # and >1 bounded reputation iteration.
+    ds_traces = [c["reputation_trace"] for c in by_id["ds_em_offline"]["scored_claims"]]
+    assert all(t["mode"] == "ds_em" for t in ds_traces)
+    assert len({t["prior"] for t in ds_traces}) >= 3  # heterogeneous priors
+    assert any(t["final"] > t["prior"] for t in ds_traces)
+    assert any(t["iterations_run"] > 1 for t in ds_traces)
 
     assert by_id["coordination_info_flags"]["scored_claims"][0]["info_flags"]
     assert all(
@@ -539,6 +767,84 @@ def test_golden_vectors_cover_all_required_branches() -> None:
     )
 
     assert by_id["unresolved_compat"]["direction"] == "偏多"
+
+
+def test_contradiction_vector_invokes_stance_and_records_contradicting_sources() -> None:
+    case = next(c for c in _cases() if c.case_id == "contradiction")
+    labels: list[str] = []
+
+    def recording_stance(a: str, b: str) -> str:
+        label = case.stance_fn(a, b)  # type: ignore[misc]
+        labels.append(label)
+        return label
+
+    kernel_input = to_resolved_kernel_input(
+        case.claims,
+        pit_epoch=case.pit_epoch,
+        coin=case.coin,
+        query=case.query,
+        direction=_direction(case.resolved_direction),
+        stance_fn=recording_stance,
+    )
+    assert labels.count("contradiction") >= 2, "stance_fn must actually classify contradictions"
+    assert kernel_input.resolution is not None
+    c1_resolution = kernel_input.resolution.claim_resolutions[0]
+    assert "sec-gov" not in c1_resolution.independent_sources
+    assert "anon" not in c1_resolution.independent_sources
+    assert c1_resolution.reputation_trace is not None
+    assert c1_resolution.reputation_trace.contradict_n >= 1
+
+
+def test_isotonic_calibration_matches_independent_interpolation_and_projection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = next(c for c in _cases() if c.case_id == "isotonic_calibration")
+    kernel_input = _build_input(case)
+    assert kernel_input.resolution is not None
+    assert kernel_input.resolution.calibration_model_version == "isotonic-v1"
+    assert kernel_input.resolution.calibration_table == ((0.0, 0.05), (0.5, 0.4), (1.0, 0.95))
+
+    output = run_kernel(kernel_input)
+    # Independent semantic calculation (no core aggregation/interpolation calls):
+    # strength = 0.35*trust + 0.30*indep + 0.15*diversity + 0.20*dominance.
+    n_indep = len({canonical_source(sc.claim.document.source) for sc in output.supporting})
+    n_kinds = len({sc.claim.document.kind for sc in output.supporting})
+    n_contra = len({canonical_source(sc.claim.document.source) for sc in output.contrarian})
+    indep_factor = max(0.0, min((n_indep - 1) / 3.0, 1.0))
+    diversity_factor = max(0.0, min((n_kinds - 1) / 2.0, 1.0))
+    dominance = n_indep / (n_indep + n_contra) if (n_indep + n_contra) else 0.0
+    strength = (
+        0.35 * output.trust_score
+        + 0.30 * indep_factor
+        + 0.15 * diversity_factor
+        + 0.20 * dominance
+    )
+    if strength <= 0.5:
+        expected_confidence = round(0.05 + (strength / 0.5) * (0.40 - 0.05), 4)
+    else:
+        expected_confidence = round(0.40 + ((strength - 0.5) / 0.5) * (0.95 - 0.40), 4)
+    assert output.confidence == expected_confidence
+
+    # Fixed heuristic on the same claims yields a different calibrated value.
+    fixed_confidence = aggregate(score(case.claims, now=case.pit_epoch, stance_fn=_entailment), case.query, coin=case.coin).calibrated_confidence
+    assert output.confidence != fixed_confidence
+
+    # End-to-end app facade + KernelJudgment projection with the same isotonic table.
+    _enable_app_isotonic_cache(monkeypatch, case)
+    _, _, projected_brief, judgment = run_authoritative_judgment(
+        case.claims,
+        pit_epoch=case.pit_epoch,
+        coin=case.coin,
+        query=case.query,
+        direction=_direction(case.resolved_direction),
+        stance_fn=case.stance_fn,
+    )
+    assert _float_bytes(judgment.confidence) == _float_bytes(output.confidence)
+    assert _float_bytes(projected_brief.calibrated_confidence) == _float_bytes(output.confidence)
+    assert judgment.decision_state == output.decision_state
+    assert judgment.abstain == output.abstain
+    direct_projection = project(output, coin=case.coin)
+    assert _float_bytes(direct_projection.confidence) == _float_bytes(expected_confidence)
 
 
 @pytest.mark.parametrize("vector", _load_vectors(), ids=lambda v: v["case_id"])
@@ -564,12 +870,18 @@ def test_golden_vector_matches_exact_bytes_and_roundtrips(vector: dict[str, Any]
     [case for case in _cases() if not case.unresolved],
     ids=lambda c: c.case_id,
 )
-def test_old_vs_new_scoring_path_produces_identical_results(case: KernelCase) -> None:
+def test_old_vs_new_scoring_path_produces_identical_results(
+    case: KernelCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if case.calibration_model_version == ISOTONIC_VERSION:
+        _enable_app_isotonic_cache(monkeypatch, case)
+
     # Old path: app scoring facade (score + aggregate).
     legacy_scored = score(
         case.claims,
         now=case.pit_epoch,
         stance_fn=case.stance_fn,
+        dynamic_reputation=case.dynamic_reputation,
         offline=case.offline,
     )
     legacy_brief = aggregate(
@@ -583,24 +895,7 @@ def test_old_vs_new_scoring_path_produces_identical_results(case: KernelCase) ->
     output = run_kernel(kernel_input)
 
     assert _float_bytes(output.trust_score) == _float_bytes(legacy_brief.confidence)
-    if case.calibration_model_version == FIXED_HEURISTIC_VERSION:
-        assert _float_bytes(output.confidence) == _float_bytes(
-            legacy_brief.calibrated_confidence
-        )
-    else:
-        # Legacy aggregate() reads calibration from app env; explicit isotonic
-        # vectors pass the table through KernelRunResolution into core instead.
-        from trustforge_core import aggregate_scored_claims
-
-        expected_iso = aggregate_scored_claims(
-            output.scored_claims,
-            query=case.query,
-            coin=case.coin,
-            calibration_model_version=case.calibration_model_version,
-            calibration_table=case.calibration_table,
-            resolved_direction=case.resolved_direction,
-        )
-        assert _float_bytes(output.confidence) == _float_bytes(expected_iso.confidence)
+    assert _float_bytes(output.confidence) == _float_bytes(legacy_brief.calibrated_confidence)
     assert [sc.claim.id for sc in output.supporting] == [
         sc.claim.id for sc in legacy_brief.supporting
     ]
@@ -634,8 +929,16 @@ def test_old_vs_new_scoring_path_produces_identical_results(case: KernelCase) ->
             assert round(core_sc.reputation_trace.prior, 4) == legacy_sc.reputation_trace["prior"]
             assert round(core_sc.reputation_trace.final, 4) == legacy_sc.reputation_trace["final"]
 
-    if case.calibration_model_version == FIXED_HEURISTIC_VERSION:
-        _, projected_scored, projected_brief, judgment = run_authoritative_judgment(
+    # KernelJudgment projection consistency for every resolved vector.
+    judgment = project(output, coin=case.coin)
+    assert judgment.direction == output.direction
+    assert judgment.abstain == output.abstain
+    assert judgment.decision_state == output.decision_state
+    assert _float_bytes(judgment.confidence) == _float_bytes(output.confidence)
+    assert _float_bytes(judgment.raw_confidence) == _float_bytes(output.trust_score)
+
+    if case.dynamic_reputation:
+        _, projected_scored, projected_brief, facade_judgment = run_authoritative_judgment(
             case.claims,
             pit_epoch=case.pit_epoch,
             coin=case.coin,
@@ -644,11 +947,10 @@ def test_old_vs_new_scoring_path_produces_identical_results(case: KernelCase) ->
             stance_fn=case.stance_fn,
             offline=case.offline,
         )
-        assert judgment.direction == output.direction
-        assert judgment.abstain == output.abstain
-        assert judgment.decision_state == output.decision_state
-        assert _float_bytes(judgment.confidence) == _float_bytes(output.confidence)
-        assert _float_bytes(judgment.raw_confidence) == _float_bytes(output.trust_score)
+        assert facade_judgment.direction == output.direction
+        assert facade_judgment.abstain == output.abstain
+        assert facade_judgment.decision_state == output.decision_state
+        assert _float_bytes(facade_judgment.confidence) == _float_bytes(output.confidence)
         assert _float_bytes(projected_brief.confidence) == _float_bytes(legacy_brief.confidence)
         assert _float_bytes(projected_brief.calibrated_confidence) == _float_bytes(
             legacy_brief.calibrated_confidence
@@ -690,8 +992,6 @@ def test_manual_service_uses_run_kernel_with_identical_score_claim_results(monke
     result = score_run(payload, now=now)
     from datetime import datetime, timezone
 
-    from trustforge_core import KernelClaim, KernelDocument
-
     doc_epoch = datetime(2023, 11, 14, 21, 0, tzinfo=timezone.utc).timestamp()
     claim = KernelClaim(
         f"{fixed_uuid}-c0",
@@ -727,8 +1027,22 @@ def test_manual_service_uses_run_kernel_with_identical_score_claim_results(monke
 
 
 # ---------------------------------------------------------------------------
-# 4. Independent core testability in a clean subprocess
+# 4. Codec fail-closed contract + independent clean-subprocess execution
 # ---------------------------------------------------------------------------
+
+
+def _nested_list(depth: int) -> list[Any]:
+    value: list[Any] = ["leaf"]
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def _nested_tuple(depth: int) -> tuple[Any, ...]:
+    value: tuple[Any, ...] = ("leaf",)
+    for _ in range(depth):
+        value = (value,)
+    return value
 
 
 def test_golden_codec_fails_closed_on_malformed_inputs() -> None:
@@ -778,6 +1092,99 @@ def test_golden_codec_fails_closed_on_malformed_inputs() -> None:
     coerced["expected_output"]["scored_claims"][0]["components"][0][1] = 1
     with pytest.raises(ValueError, match="golden vector output mismatch"):
         run_golden_vector(coerced)
+
+
+def test_golden_codec_enforces_depth_limit_without_recursion_error() -> None:
+    valid = _load_vectors()[0]["input"]
+    too_deep = json.loads(json.dumps(valid))
+    too_deep["claims"][0]["document"]["metadata"] = [["nested", _nested_list(40)]]
+    with pytest.raises(ValueError, match="nesting depth"):
+        kernel_input_from_dict(too_deep)
+
+    # Depth 40 tuple passes contracts.py validation (< Python recursion limit)
+    # but must be rejected by kernel_input_to_dict's bounded serializer.
+    clean_input = kernel_input_from_dict(valid)
+    tampered_doc = clean_input.claims[0].document
+    object.__setattr__(tampered_doc, "metadata", (("nested", _nested_tuple(40)),))
+    with pytest.raises(ValueError, match="nesting depth"):
+        kernel_input_to_dict(clean_input)
+
+    deep_vector = _load_vectors()[0]
+    deep_vector["expected_output"]["extra"] = _nested_list(40)
+    with pytest.raises(ValueError, match="nesting depth"):
+        run_golden_vector(deep_vector)
+
+
+def test_golden_vector_rejects_non_strict_json_and_bad_labels_with_value_error() -> None:
+    base = _load_vectors()[0]
+    for bad_value in (
+        {1: "mixed-key", "a": "b"},
+        {True: "bool-key"},
+        {"s": {1, 2}},
+        {"b": b"bytes"},
+        {"t": (1, 2)},
+        {"nan": float("nan")},
+        {"inf": float("inf")},
+        {"big": 10**100},
+    ):
+        vector = json.loads(json.dumps(base))
+        vector["expected_output"]["bad"] = bad_value
+        with pytest.raises(ValueError):
+            run_golden_vector(vector)
+
+    for field in ("case_id", "description"):
+        vector = json.loads(json.dumps(base))
+        vector[field] = 123
+        with pytest.raises(ValueError, match=field):
+            run_golden_vector(vector)
+
+
+def test_codec_enforces_claim_ids_metadata_keys_and_exact_trace_ints() -> None:
+    valid = next(v for v in _load_vectors() if v["case_id"] == "support")["input"]
+
+    empty_id = json.loads(json.dumps(valid))
+    empty_id["claims"][0]["id"] = ""
+    with pytest.raises(ValueError, match="nonempty"):
+        kernel_input_from_dict(empty_id)
+
+    dup_id = json.loads(json.dumps(valid))
+    dup_id["resolution"] = None  # exercise codec-level uniqueness (no order check)
+    dup_id["claims"][1]["id"] = dup_id["claims"][0]["id"]
+    with pytest.raises(ValueError, match="unique"):
+        kernel_input_from_dict(dup_id)
+
+    dup_meta = json.loads(json.dumps(valid))
+    dup_meta["claims"][0]["document"]["metadata"] = [["coin", "BTC"], ["coin", "ETH"]]
+    with pytest.raises(ValueError, match="metadata keys must be unique"):
+        kernel_input_from_dict(dup_meta)
+
+    clean_input = kernel_input_from_dict(valid)
+    dup_meta_input = kernel_input_from_dict(valid)
+    object.__setattr__(
+        dup_meta_input.claims[0].document,
+        "metadata",
+        (("coin", "BTC"), ("coin", "ETH")),
+    )
+    with pytest.raises(ValueError, match="metadata keys must be unique"):
+        kernel_input_to_dict(dup_meta_input)
+
+    no_res_input = KernelInput(
+        claims=clean_input.claims,
+        pit_epoch=clean_input.pit_epoch,
+        coin=clean_input.coin,
+        query=clean_input.query,
+    )
+    object.__setattr__(no_res_input.claims[1], "id", no_res_input.claims[0].id)
+    with pytest.raises(ValueError, match="unique"):
+        kernel_input_to_dict(no_res_input)
+
+    # Exact-int trace counters: reject float, bool, negative, and unsafe ints.
+    trace_vector = next(v for v in _load_vectors() if v["case_id"] == "dynamic_reputation_entailment")
+    for bad_count in (1.0, True, -1, 10**100):
+        bad_trace = json.loads(json.dumps(trace_vector["input"]))
+        bad_trace["resolution"]["claim_resolutions"][0]["reputation_trace"]["agree_n"] = bad_count
+        with pytest.raises(ValueError):
+            kernel_input_from_dict(bad_trace)
 
 
 def test_core_golden_vectors_pass_in_clean_subprocess_without_app(tmp_path: Path) -> None:
