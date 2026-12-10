@@ -41,15 +41,20 @@ from trustforge.investigation_recovery import (
     ReproductionInput,
     recover_request,
 )
-from trustforge.investigation_relations import SourceDescriptor, analyze_report
+from trustforge.investigation_relations import (
+    RelationAnalysis, SourceDescriptor, SourceGroup, analyze_report, analyze_sources,
+)
 from trustforge.investigation_report import (
     REPORT_SCHEMA,
+    AttemptSummary,
     ClaimConclusion,
     ClaimReport,
     EvidenceSummary,
     InvestigationReportDocument,
     InvestigationReportError,
+    RecoverySummary,
     ReportSummary,
+    bridge_recovery_relations,
     build_investigation_report,
     build_report_from_recovery,
     render_markdown,
@@ -86,162 +91,98 @@ def _snap(
     sid: str, src: str, kind: str, ts: str, excerpt: str, uri: str | None = None
 ) -> tuple[SourceSnapshot, bytes]:
     payload = f"<html><body>{excerpt}</body></html>".encode("utf-8")
-    return (
-        SourceSnapshot(
-            snapshot_id=sid,
-            source_id=src,
-            uri=uri or f"https://{src}.fixture.invalid/{sid}",
-            captured_at=ts,
-            content_hash=sha256_digest(payload),
-            kind=kind,
-            excerpt=excerpt,
-        ),
-        payload,
+    snap = SourceSnapshot(
+        snapshot_id=sid, source_id=src, uri=uri or f"https://{src}.fixture.invalid/{sid}",
+        captured_at=ts, content_hash=sha256_digest(payload), kind=kind, excerpt=excerpt,
     )
+    return snap, payload
 
 
 def _captured(
-    fid: str,
-    cat: str,
-    method: str,
-    avail: str,
-    level: str,
-    pair: tuple[SourceSnapshot, bytes],
-    ts: str,
-    *,
-    canon: str = "",
-    archived: str = "",
+    fid: str, cat: str, method: str, avail: str, level: str,
+    pair: tuple[SourceSnapshot, bytes], ts: str, *, canon: str = "", archived: str = "",
 ) -> SourceFixture:
     snap, payload = pair
     fixture = SourceFixture(
-        fixture_id=fid,
-        category=cat,
-        retrieval_method=method,
-        availability=avail,
-        evidence_level=level,
-        requested_url=snap.uri,
-        retrieved_at=ts,
-        canonical_url=canon or snap.uri,
-        http_status=200,
-        content_type="text/html; charset=utf-8",
-        content_file=f"pages/{fid}.html",
-        content_sha256=snap.content_hash,
-        archived_at=archived,
-        snapshot=snap,
+        fixture_id=fid, category=cat, retrieval_method=method, availability=avail,
+        evidence_level=level, requested_url=snap.uri, retrieved_at=ts,
+        canonical_url=canon or snap.uri, http_status=200, content_type="text/html; charset=utf-8",
+        content_file=f"pages/{fid}.html", content_sha256=snap.content_hash,
+        archived_at=archived, snapshot=snap,
     )
     return fixture.with_payload(payload)
 
 
 def _gone(fid: str, ts: str, url: str, status: int, reason: str) -> SourceFixture:
     return SourceFixture(
-        fixture_id=fid,
-        category="unresolved_source",
-        retrieval_method="unresolved",
-        availability="deleted",
-        evidence_level="E0",
-        requested_url=url,
-        retrieved_at=ts,
-        http_status=status,
-        failure_reason=reason,
+        fixture_id=fid, category="unresolved_source", retrieval_method="unresolved",
+        availability="deleted", evidence_level="E0", requested_url=url,
+        retrieved_at=ts, http_status=status, failure_reason=reason,
     )
 
 
-def _golden_bundle() -> FixtureBundle:
+def _golden_bundle(*, with_corrob_edge: bool = True) -> FixtureBundle:
+    # (fid, cat, method, avail, level, sid, src, kind, ts, excerpt, uri, canon, archived)
+    rows = [
+        ("fx-live", "live_original", "live_http", "available", "E3", "snap-live", "src-aurora", "primary",
+         "2026-10-02T09:00:00Z", "Aurora v2.5 activates on 2026-11-15T00:00:00Z.", LIVE_URL, "", ""),
+        ("fx-mirror", "official_mirror", "official_mirror", "available", "E3", "snap-mirror", "src-aurora-mirror", "primary",
+         "2026-10-02T09:05:00Z", "Legacy v1.9 maintenance window starts 2026-08-15T02:00:00Z.",
+         "https://mirror.aurora.fixture.invalid/legacy", GONE_URL, ""),
+        ("fx-arch", "archive_snapshot", "web_archive", "available", "E3", "snap-arch", "src-archive", "primary",
+         "2026-10-02T09:10:00Z", "Aurora v2.0 maintenance completed at block 8,100,000.",
+         "https://web.archive.fixture.invalid/maintenance", ARCH_URL, "2026-07-01T10:00:00Z"),
+        ("fx-qb", "secondary_quotation", "secondary_quote", "available", "E1", "snap-quote-b", "src-press-b", "secondary",
+         "2026-10-02T10:00:00Z", "Independent telemetry confirms 94% readiness for 2026-11-15 activation.", QB_URL, "", ""),
+        ("fx-qc", "secondary_quotation", "secondary_quote", "available", "E1", "snap-quote-c", "src-press-c", "secondary",
+         "2026-10-02T10:05:00Z", "Validator collective confirms 94% readiness for 2026-11-15 activation.", QC_URL, "", ""),
+        ("fx-repost", "secondary_quotation", "secondary_quote", "available", "E1", "snap-repost", "src-aggregator", "secondary",
+         "2026-10-02T10:10:00Z", "Independent telemetry confirms 94% readiness for 2026-11-15 activation.", REPOST_URL, "", ""),
+        ("fx-idx", "index_metadata", "search_index", "metadata_only", "E1", "snap-idx", "src-search", "tertiary",
+         "2026-10-02T10:55:00Z", "Draft schedule proposes 2026-10-15 pending sign-off...",
+         "https://search.fixture.invalid/?q=draft", DRAFT_URL, ""),
+        ("fx-oct", "secondary_quotation", "secondary_quote", "available", "E1", "snap-oct", "src-press-oct", "secondary",
+         "2026-10-02T11:00:00Z", "Press reports Aurora draft targets 2026-10-15 for activation.", OCT_URL, "", ""),
+        ("fx-nov", "secondary_quotation", "secondary_quote", "available", "E1", "snap-nov", "src-critique-nov", "secondary",
+         "2026-10-02T11:05:00Z", "Critique desk reports Aurora draft delayed to 2026-11-01 after objections.", NOV_URL, "", ""),
+        ("fx-thin", "secondary_quotation", "secondary_quote", "available", "E1", "snap-thin", "src-blog", "secondary",
+         "2026-10-02T12:00:00Z", "Blog claims roadmap ships in Q4 without primary confirmation.", THIN_URL, "", ""),
+    ]
     fixtures = [
-        _captured(
-            "fx-live", "live_original", "live_http", "available", "E3",
-            _snap("snap-live", "src-aurora", "primary", "2026-10-02T09:00:00Z",
-                  "Aurora v2.5 activates on 2026-11-15T00:00:00Z.", LIVE_URL),
-            "2026-10-02T09:00:00Z",
-        ),
+        _captured(fid, cat, method, avail, lvl, _snap(sid, src, kind, ts, text, uri), ts, canon=canon, archived=arch)
+        for fid, cat, method, avail, lvl, sid, src, kind, ts, text, uri, canon, arch in rows
+    ]
+    fixtures += [
         _gone("fx-gone", "2026-10-02T09:01:00Z", GONE_URL, 410, "http_410_gone"),
-        _captured(
-            "fx-mirror", "official_mirror", "official_mirror", "available", "E3",
-            _snap("snap-mirror", "src-aurora-mirror", "primary", "2026-10-02T09:05:00Z",
-                  "Legacy v1.9 maintenance window starts 2026-08-15T02:00:00Z.",
-                  "https://mirror.aurora.fixture.invalid/legacy"),
-            "2026-10-02T09:05:00Z", canon=GONE_URL,
-        ),
         _gone("fx-arch-gone", "2026-10-02T09:06:00Z", ARCH_URL, 404, "http_404_not_found"),
-        _captured(
-            "fx-arch", "archive_snapshot", "web_archive", "available", "E3",
-            _snap("snap-arch", "src-archive", "primary", "2026-10-02T09:10:00Z",
-                  "Aurora v2.0 maintenance completed at block 8,100,000.",
-                  "https://web.archive.fixture.invalid/maintenance"),
-            "2026-10-02T09:10:00Z", canon=ARCH_URL, archived="2026-07-01T10:00:00Z",
-        ),
-        _captured(
-            "fx-qb", "secondary_quotation", "secondary_quote", "available", "E1",
-            _snap("snap-quote-b", "src-press-b", "secondary", "2026-10-02T10:00:00Z",
-                  "Independent telemetry confirms 94% readiness for 2026-11-15 activation.", QB_URL),
-            "2026-10-02T10:00:00Z",
-        ),
-        _captured(
-            "fx-qc", "secondary_quotation", "secondary_quote", "available", "E1",
-            _snap("snap-quote-c", "src-press-c", "secondary", "2026-10-02T10:05:00Z",
-                  "Validator collective confirms 94% readiness for 2026-11-15 activation.", QC_URL),
-            "2026-10-02T10:05:00Z",
-        ),
-        _captured(
-            "fx-repost", "secondary_quotation", "secondary_quote", "available", "E1",
-            _snap("snap-repost", "src-aggregator", "secondary", "2026-10-02T10:10:00Z",
-                  "Independent telemetry confirms 94% readiness for 2026-11-15 activation.", REPOST_URL),
-            "2026-10-02T10:10:00Z",
-        ),
         _gone("fx-draft-gone", "2026-10-02T10:50:00Z", DRAFT_URL, 404, "http_404_not_found"),
-        _captured(
-            "fx-idx", "index_metadata", "search_index", "metadata_only", "E1",
-            _snap("snap-idx", "src-search", "tertiary", "2026-10-02T10:55:00Z",
-                  "Draft schedule proposes 2026-10-15 pending sign-off...",
-                  "https://search.fixture.invalid/?q=draft"),
-            "2026-10-02T10:55:00Z", canon=DRAFT_URL,
-        ),
-        _captured(
-            "fx-oct", "secondary_quotation", "secondary_quote", "available", "E1",
-            _snap("snap-oct", "src-press-oct", "secondary", "2026-10-02T11:00:00Z",
-                  "Press reports Aurora draft targets 2026-10-15 for activation.", OCT_URL),
-            "2026-10-02T11:00:00Z",
-        ),
-        _captured(
-            "fx-nov", "secondary_quotation", "secondary_quote", "available", "E1",
-            _snap("snap-nov", "src-critique-nov", "secondary", "2026-10-02T11:05:00Z",
-                  "Critique desk reports Aurora draft delayed to 2026-11-01 after objections.", NOV_URL),
-            "2026-10-02T11:05:00Z",
-        ),
-        _captured(
-            "fx-thin", "secondary_quotation", "secondary_quote", "available", "E1",
-            _snap("snap-thin", "src-blog", "secondary", "2026-10-02T12:00:00Z",
-                  "Blog claims roadmap ships in Q4 without primary confirmation.", THIN_URL),
-            "2026-10-02T12:00:00Z",
-        ),
         _gone("fx-infer-gone", "2026-10-02T12:05:00Z", INFER_URL, 404, "http_404_not_found"),
     ]
     relations = [
-        SourceRelation(
-            relation_id="rel-qb-qc", from_snapshot="snap-quote-b", to_snapshot="snap-quote-c",
-            relation="corroborates", independence="independent", note="Independent outlets",
-        ),
         SourceRelation(
             relation_id="rel-nov-oct", from_snapshot="snap-nov", to_snapshot="snap-oct",
             relation="contradicts", independence="independent", note="Conflicting activation dates",
         ),
     ]
+    if with_corrob_edge:
+        relations.append(
+            SourceRelation(
+                relation_id="rel-qb-qc", from_snapshot="snap-quote-b", to_snapshot="snap-quote-c",
+                relation="corroborates", independence="independent", note="Independent outlets",
+            )
+        )
     return FixtureBundle(
         bundle_id="bundle-i5-golden",
         description="I5 golden bundle: live, mirror, archive, E2, contradiction, thin, E0, empty, E4",
-        created_at="2026-10-02T12:30:00Z",
-        fixtures=tuple(fixtures),
-        relations=tuple(relations),
+        created_at="2026-10-02T12:30:00Z", fixtures=tuple(fixtures), relations=tuple(relations),
     )
 
 
 def _request() -> InvestigationRequest:
     return InvestigationRequest(
-        request_id="req-i5-golden",
-        subject="Aurora Protocol status | Q4",
+        request_id="req-i5-golden", subject="Aurora Protocol status | Q4",
         question="Which Aurora claims are verified as of 2026-10-02?",
-        created_at="2026-10-02T12:00:00Z",
-        scope_tags=("aurora", "i5-golden"),
+        created_at="2026-10-02T12:00:00Z", scope_tags=("aurora", "i5-golden"),
     )
 
 
@@ -260,36 +201,27 @@ def _claims() -> tuple[Claim, ...]:
     return tuple(Claim(claim_id=cid, investigation_id="inv-i5-golden", text=text) for cid, text in rows)
 
 
-def _golden_batch(bundle: FixtureBundle | None = None) -> RecoveryBatchResult:
+def _recover_kwargs(*, shuffle_targets: bool = False) -> dict[str, Any]:
+    urls = {
+        "c-live": (LIVE_URL,), "c-mirror": (GONE_URL,), "c-archive": (ARCH_URL,),
+        "c-corrob": (REPOST_URL, QB_URL, QC_URL) if shuffle_targets else (QB_URL, QC_URL, REPOST_URL),
+        "c-contra": (NOV_URL, DRAFT_URL, OCT_URL) if shuffle_targets else (DRAFT_URL, OCT_URL, NOV_URL),
+        "c-thin": (THIN_URL,), "c-infer": (INFER_URL,), "c-empty": (EMPTY_URL,), "c-repro": (LIVE_URL,),
+    }
+    return {
+        "target_urls_by_claim": urls,
+        "inferences": {"c-infer": InferenceInput(rationale="No public announcement yet; inferred from 2026 roadmap cadence.")},
+        "reproductions_by_claim": {"c-repro": (ReproductionInput(
+            reproduced_from=REPRO_DIGEST, snapshot_ids=("snap-live",),
+            note="Recomputed readiness ratio from raw validator telemetry.",
+        ),)},
+    }
+
+
+def _golden_batch(bundle: FixtureBundle | None = None, *, claims: list[Claim] | None = None) -> RecoveryBatchResult:
     return recover_request(
-        _request(),
-        _claims(),
-        bundle=bundle or _golden_bundle(),
-        target_urls_by_claim={
-            "c-live": (LIVE_URL,),
-            "c-mirror": (GONE_URL,),
-            "c-archive": (ARCH_URL,),
-            "c-corrob": (QB_URL, QC_URL, REPOST_URL),
-            "c-contra": (DRAFT_URL, OCT_URL, NOV_URL),
-            "c-thin": (THIN_URL,),
-            "c-infer": (INFER_URL,),
-            "c-empty": (EMPTY_URL,),
-            "c-repro": (LIVE_URL,),
-        },
-        inferences={
-            "c-infer": InferenceInput(
-                rationale="No public announcement yet; inferred from 2026 roadmap cadence."
-            )
-        },
-        reproductions_by_claim={
-            "c-repro": (
-                ReproductionInput(
-                    reproduced_from=REPRO_DIGEST,
-                    snapshot_ids=("snap-live",),
-                    note="Recomputed readiness ratio from raw validator telemetry.",
-                ),
-            )
-        },
+        _request(), claims if claims is not None else list(_claims()),
+        bundle=bundle or _golden_bundle(), **_recover_kwargs(shuffle_targets=claims is not None),
     )
 
 
@@ -381,13 +313,9 @@ def test_bare_primary_snapshot_never_guesses_original_or_availability() -> None:
         claims=(Claim(claim_id="c-bare", investigation_id="inv-bare", text="bare"),),
         snapshots=(snap,), generated_at=AS_OF,
     )
-    doc = build_investigation_report(report, as_of=AS_OF)
-    entry = doc.timeline[0]
-    assert entry.is_original_source is False
-    assert entry.category == "unknown"
-    assert entry.availability == "unknown"
-    assert entry.retrieved_at == snap.captured_at
-    assert entry.archived_at == ""
+    entry = build_investigation_report(report, as_of=AS_OF).timeline[0]
+    assert (entry.is_original_source, entry.category, entry.availability) == (False, "unknown", "unknown")
+    assert (entry.retrieved_at, entry.archived_at) == (snap.captured_at, "")
 
 
 def test_e2_corroboration_dedupes_repost_and_preserves_relations() -> None:
@@ -474,18 +402,15 @@ def test_timeline_tie_breaks_deterministically_on_archived_at_and_snapshot_id() 
         for sid in ("snap-c", "snap-a", "snap-b")
     )
     descs = [
-        replace(
-            SourceDescriptor.from_snapshot(s),
-            archived_at="2026-10-01T00:00:00Z" if s.snapshot_id == "snap-b" else "",
-        )
+        replace(SourceDescriptor.from_snapshot(s), archived_at="2026-10-01T00:00:00Z" if s.snapshot_id == "snap-b" else "")
         for s in snaps
     ]
     report = InvestigationReport(
-        report_id="rep-tie", investigation_id="inv-tie", request=_request(),
-        snapshots=snaps, generated_at=AS_OF,
+        report_id="rep-tie", investigation_id="inv-tie", request=_request(), snapshots=snaps, generated_at=AS_OF,
     )
-    doc = build_investigation_report(report, as_of=AS_OF, descriptors=descs)
-    assert [t.snapshot_id for t in doc.timeline] == ["snap-a", "snap-c", "snap-b"]
+    assert [t.snapshot_id for t in build_investigation_report(report, as_of=AS_OF, descriptors=descs).timeline] == [
+        "snap-a", "snap-c", "snap-b",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -535,26 +460,19 @@ def test_refuted_claim_is_settled_but_not_affirmative() -> None:
         snapshot_id="snap-r", source_id="src-r", uri="https://r.fixture.invalid/x",
         captured_at="2026-10-02T09:00:00Z", content_hash=sha256_digest(b"r"),
     )
-    claim = Claim(
-        claim_id="c-ref", investigation_id="inv-ref", text="False statement",
-        status="refuted", evidence_ids=("ev-r",),
-    )
+    claim = Claim(claim_id="c-ref", investigation_id="inv-ref", text="False statement", status="refuted", evidence_ids=("ev-r",))
     ev = Evidence(evidence_id="ev-r", claim_id="c-ref", level="E1", snapshot_ids=("snap-r",))
     report = InvestigationReport(
         report_id="rep-ref", investigation_id="inv-ref", request=_request(),
         claims=(claim,), evidences=(ev,), snapshots=(snap,), generated_at=AS_OF,
     )
     doc = build_investigation_report(report, as_of=AS_OF)
-    cr = doc.claims[0]
-    assert cr.conclusion.is_settled is True and cr.conclusion.is_affirmative is False
+    assert doc.claims[0].conclusion.is_settled is True and doc.claims[0].conclusion.is_affirmative is False
     assert doc.summary.affirmative_conclusions == 0
 
 
 def test_empty_report_renders_valid_json_and_markdown() -> None:
-    report = InvestigationReport(
-        report_id="rep-zero", investigation_id="inv-zero", request=_request(),
-        generated_at=AS_OF,
-    )
+    report = InvestigationReport(report_id="rep-zero", investigation_id="inv-zero", request=_request(), generated_at=AS_OF)
     doc = build_investigation_report(report, as_of=AS_OF)
     assert doc.summary.total_claims == 0 and doc.timeline == ()
     assert InvestigationReportDocument.from_canonical_bytes(doc.to_canonical_bytes()) == doc
@@ -573,31 +491,14 @@ def test_input_order_permutations_produce_byte_identical_output() -> None:
     rng = random.Random(1462)
     expected = _golden_document().to_canonical_bytes()
     for _ in range(5):
-        claims = list(_claims())
-        fixtures = list(bundle.fixtures)
-        relations = list(bundle.relations)
+        claims, fixtures, relations = list(_claims()), list(bundle.fixtures), list(bundle.relations)
         rng.shuffle(claims)
         rng.shuffle(fixtures)
         rng.shuffle(relations)
         perm_bundle = replace(bundle, fixtures=tuple(fixtures), relations=tuple(relations))
-        perm_batch = recover_request(
-            _request(), claims, bundle=perm_bundle,
-            target_urls_by_claim={
-                "c-live": (LIVE_URL,), "c-mirror": (GONE_URL,), "c-archive": (ARCH_URL,),
-                "c-corrob": (REPOST_URL, QB_URL, QC_URL), "c-contra": (NOV_URL, DRAFT_URL, OCT_URL),
-                "c-thin": (THIN_URL,), "c-infer": (INFER_URL,),
-                "c-empty": (EMPTY_URL,), "c-repro": (LIVE_URL,),
-            },
-            inferences={"c-infer": InferenceInput(rationale="No public announcement yet; inferred from 2026 roadmap cadence.")},
-            reproductions_by_claim={"c-repro": (ReproductionInput(
-                reproduced_from=REPRO_DIGEST, snapshot_ids=("snap-live",),
-                note="Recomputed readiness ratio from raw validator telemetry.",
-            ),)},
-        )
+        perm_batch = _golden_batch(perm_bundle, claims=claims)
         assert perm_batch.results[0].claim.claim_id == claims[0].claim_id
-        doc = build_report_from_recovery(
-            perm_batch, report_id=REPORT_ID, as_of=AS_OF, fixtures=fixtures
-        )
+        doc = build_report_from_recovery(perm_batch, report_id=REPORT_ID, as_of=AS_OF, fixtures=fixtures)
         assert doc.to_canonical_bytes() == expected
 
 
@@ -629,48 +530,37 @@ def test_cross_process_hash_seed_determinism() -> None:
 
 
 def test_scope_mismatched_precomputed_analyses_rejected() -> None:
-    batch = _golden_batch()
-    report = batch.to_report(report_id=REPORT_ID, generated_at=AS_OF)
+    report = _golden_batch().to_report(report_id=REPORT_ID, generated_at=AS_OF)
     # Report-wide analysis is NOT a valid claim-scoped analysis for c-thin.
     with pytest.raises(InvestigationReportError, match="snapshot scope mismatch"):
-        build_investigation_report(
-            report, as_of=AS_OF,
-            claim_relations={"c-thin": analyze_report(report)},
-        )
+        build_investigation_report(report, as_of=AS_OF, claim_relations={"c-thin": analyze_report(report)})
     partial = analyze_report(report, claim_id="c-thin")
     with pytest.raises(InvestigationReportError, match="snapshot scope mismatch"):
         build_investigation_report(report, as_of=AS_OF, relations=partial)
     with pytest.raises(InvestigationReportError, match="unknown claims"):
-        build_investigation_report(
-            report, as_of=AS_OF, claim_relations={"c-absent": partial}
-        )
+        build_investigation_report(report, as_of=AS_OF, claim_relations={"c-absent": partial})
 
 
 def test_recovery_mismatch_and_fixture_descriptor_conflict_rejected() -> None:
     bundle = _golden_bundle()
     batch = _golden_batch(bundle)
-    other_req = replace(_request(), request_id="req-other")
     other_report = InvestigationReport(
-        report_id="rep-x", investigation_id="inv-i5-golden", request=other_req,
-        generated_at=AS_OF,
+        report_id="rep-x", investigation_id="inv-i5-golden",
+        request=replace(_request(), request_id="req-other"), generated_at=AS_OF,
     )
     with pytest.raises(InvestigationReportError, match="request does not match"):
         build_investigation_report(other_report, as_of=AS_OF, recovery=batch)
 
     single = next(r for r in batch.results if r.claim.claim_id == "c-live")
-    tampered_claim = replace(single.claim, text="tampered text")
-    tampered = replace(single, claim=tampered_claim)
+    tampered = replace(single, claim=replace(single.claim, text="tampered text"))
     report = batch.to_report(report_id=REPORT_ID, generated_at=AS_OF)
     with pytest.raises(InvestigationReportError, match="does not match report claim"):
         build_investigation_report(report, as_of=AS_OF, recovery=tampered)
 
     live_fx = next(f for f in bundle.fixtures if f.fixture_id == "fx-live")
-    desc = SourceDescriptor.from_fixture(live_fx)
-    conflicting = replace(desc, category="official_mirror")
+    conflicting = replace(SourceDescriptor.from_fixture(live_fx), category="official_mirror")
     with pytest.raises(InvestigationReportError, match="disagree on category"):
-        build_investigation_report(
-            report, as_of=AS_OF, descriptors=(conflicting,), fixtures=(live_fx,)
-        )
+        build_investigation_report(report, as_of=AS_OF, descriptors=(conflicting,), fixtures=(live_fx,))
 
 
 @pytest.mark.parametrize("bad_ts", [
@@ -706,13 +596,17 @@ def test_dto_gates_block_unsourced_settled_or_missing_unknowns() -> None:
         status="unverified", headline="Unknown (no evidence)",
         detail="none", is_settled=False, is_affirmative=False,
     )
+    zero_gs = {
+        "article_count": 0, "independent_group_count": 0, "origin_group_count": 0,
+        "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0,
+    }
     with pytest.raises(InvestigationReportError, match="requires at least one explicit unknown"):
         ClaimReport(
             claim_id="c-1", text="t", status="unverified", conclusion=empty_conc,
             has_evidence=False, has_sourced_evidence=False, evidence_level="",
             evidence_ids=(), linked_evidence_ids=(), supporting_evidence_ids=(),
             contradicting_evidence_ids=(), unknown_evidence_ids=(), evidences=(),
-            groups=(), group_summary={}, snapshot_ids=(), relations=(),
+            groups=(), group_summary=zero_gs, snapshot_ids=(), relations=(),
             classifications=(), unknowns=(),
         )
 
@@ -738,7 +632,7 @@ def test_from_dict_rejects_unknown_fields_wrong_shapes_and_unsorted_collections(
         with pytest.raises(InvestigationReportError, match="must be a list of objects"):
             InvestigationReportDocument.from_dict({**base, field: ["not-object"]})
     reversed_claims = {**base, "claims": list(reversed(base["claims"]))}
-    with pytest.raises(InvestigationReportError, match="claims must be sorted"):
+    with pytest.raises(InvestigationReportError, match="claims must have unique claim_ids sorted"):
         InvestigationReportDocument.from_dict(reversed_claims)
     reversed_tl = {**base, "timeline": list(reversed(base["timeline"]))}
     with pytest.raises(InvestigationReportError, match="timeline must be sorted"):
@@ -828,3 +722,228 @@ def test_fresh_interpreter_offline_build_matches_golden_digest() -> None:
     )
     assert res.returncode == 0, res.stderr
     assert f"SHA256={sha256_digest(_golden_document().to_canonical_bytes()).split(':', 1)[1]}" in res.stdout
+
+
+# ---------------------------------------------------------------------------
+# Review hardening: I3->I4 E2 bridge, deserialization parity, injection, scope
+# ---------------------------------------------------------------------------
+
+
+def test_i3_e2_without_corroborates_edge_is_bridged_for_i4() -> None:
+    bundle = _golden_bundle(with_corrob_edge=False)
+    batch = _golden_batch(bundle)
+    raw_report = batch.to_report(report_id=REPORT_ID, generated_at=AS_OF)
+    assert analyze_report(raw_report, claim_id="c-corrob").independent_group_count == 1
+
+    doc = build_report_from_recovery(batch, report_id=REPORT_ID, as_of=AS_OF, fixtures=bundle.fixtures)
+    claim = _claims_by_id(doc)["c-corrob"]
+    assert claim.status == "corroborated"
+    assert claim.group_summary["independent_group_count"] == 2
+    assert claim.group_summary["contradicting_group_count"] == 0
+    assert "across 2 independent, non-contradicting source groups." in claim.conclusion.detail
+    assert any(r.relation_id.startswith("rel-i5-e2-") for r in doc.effective_relations)
+
+    manual = build_investigation_report(raw_report, as_of=AS_OF, recovery=batch, fixtures=bundle.fixtures)
+    assert manual.to_canonical_bytes() == doc.to_canonical_bytes()
+    descs = [SourceDescriptor.from_fixture(f) for f in bundle.fixtures if f.snapshot is not None]
+    bridged = bridge_recovery_relations(raw_report, batch, descriptors=descs)
+    pre = build_investigation_report(
+        bridged, as_of=AS_OF, recovery=batch,
+        relations=analyze_report(bridged, descriptors=descs),
+        claim_relations={"c-corrob": analyze_report(bridged, claim_id="c-corrob", descriptors=descs)},
+        fixtures=bundle.fixtures,
+    )
+    assert pre.to_canonical_bytes() == doc.to_canonical_bytes()
+
+
+@pytest.mark.parametrize("kind,match", [("quote", "same-origin"), ("contradiction", "contradicting")])
+def test_i3_e2_bridge_fails_closed_on_i4_same_origin_or_contradiction(kind: str, match: str) -> None:
+    bundle = _golden_bundle(with_corrob_edge=False)
+    batch = _golden_batch(bundle)
+    descs = [
+        SourceDescriptor.from_fixture(f).with_declaration(kind=kind, target="snap-quote-b")
+        if f.fixture_id == "fx-qc" else SourceDescriptor.from_fixture(f)
+        for f in bundle.fixtures if f.snapshot is not None
+    ]
+    with pytest.raises(InvestigationReportError, match=match):
+        build_report_from_recovery(batch, report_id=REPORT_ID, as_of=AS_OF, descriptors=descs)
+
+
+def test_deserialization_enforces_affirmative_group_thresholds_and_headlines() -> None:
+    base = _golden_document().to_dict()
+    for role, counts in [
+        ("unknown", {"independent_group_count": 1, "unknown_group_count": 1}),
+        ("contradicting", {"independent_group_count": 1, "contradicting_group_count": 1}),
+    ]:
+        data = json.loads(json.dumps(base))
+        target = next(c for c in data["claims"] if c["claim_id"] == "c-corrob")
+        target["groups"][0]["role"] = role
+        target["group_summary"].update(counts)
+        with pytest.raises(InvestigationReportError, match="corroborated claim requires linked E2\\+"):
+            InvestigationReportDocument.from_dict(data)
+
+    verified = json.loads(json.dumps(base))
+    live = next(c for c in verified["claims"] if c["claim_id"] == "c-live")
+    live["groups"][0]["role"] = "contradicting"
+    live["group_summary"].update(independent_group_count=0, contradicting_group_count=1)
+    with pytest.raises(InvestigationReportError, match="verified claim requires linked E3/E4 and zero contradicting"):
+        InvestigationReportDocument.from_dict(verified)
+
+    for headline in ("Verified", "  corroborated by one outlet"):
+        spoof = json.loads(json.dumps(base))
+        thin = next(c for c in spoof["claims"] if c["claim_id"] == "c-thin")
+        thin["conclusion"].update(headline=headline)
+        with pytest.raises(InvestigationReportError, match="non-affirmative conclusion must not use an affirmative headline"):
+            InvestigationReportDocument.from_dict(spoof)
+
+
+def _e1_summary(**overrides: Any) -> EvidenceSummary:
+    kwargs: dict[str, Any] = {
+        "evidence_id": "ev-x", "claim_id": "c-x", "level": "E1",
+        "level_description": "single captured snapshot; not independently checked",
+        "independence": "unknown", "stance": "supporting", "is_linked": True,
+        "is_sourced": True, "is_original_source": False, "snapshot_ids": ("s1",),
+        "group_roles": ("corroborating",),
+    }
+    return EvidenceSummary(**{**kwargs, **overrides})
+
+
+def test_evidence_e2_e4_and_group_summary_key_gates() -> None:
+    with pytest.raises(InvestigationReportError, match=">=2 unique snapshots"):
+        _e1_summary(level="E2", level_description="two or more independent snapshots corroborate the claim",
+                    independence="independent", snapshot_ids=("s1",))
+    with pytest.raises(InvestigationReportError, match=">=2 unique snapshots"):
+        _e1_summary(level="E2", level_description="two or more independent snapshots corroborate the claim",
+                    independence="unknown", snapshot_ids=("s1", "s2"))
+    with pytest.raises(InvestigationReportError, match="duplicates"):
+        _e1_summary(snapshot_ids=("s1", "s1"))
+    with pytest.raises(InvestigationReportError, match="sha256:<64 hex>"):
+        _e1_summary(level="E4", level_description="independently reproduced from raw inputs (reproducible artifact)",
+                    reproduced_from="sha256:bad", note="method")
+
+    base = _golden_document().to_dict()
+    missing_key = json.loads(json.dumps(base))
+    thin = next(c for c in missing_key["claims"] if c["claim_id"] == "c-thin")
+    del thin["group_summary"]["unknown_group_count"]
+    with pytest.raises(InvestigationReportError, match="group_summary must contain exactly"):
+        InvestigationReportDocument.from_dict(missing_key)
+    bad_count = json.loads(json.dumps(base))
+    next(c for c in bad_count["claims"] if c["claim_id"] == "c-thin")["group_summary"]["article_count"] = 9
+    with pytest.raises(InvestigationReportError, match="do not match claim groups"):
+        InvestigationReportDocument.from_dict(bad_count)
+
+
+def test_markdown_injection_neutralized_across_cells_headlines_and_failures() -> None:
+    bundle = _golden_bundle()
+    batch = _golden_batch(bundle)
+    report = batch.to_report(report_id=REPORT_ID, generated_at=AS_OF)
+    hostile = '<script>alert("x")</script> [click](https://evil.invalid) ` <!-- injected -->'
+    ev = next(e for e in report.evidences if e.claim_id == "c-thin")
+    tampered_ev = replace(ev, note=hostile)
+    report = replace(
+        report,
+        request=replace(report.request, subject=hostile),
+        claims=tuple(replace(c, text=hostile) if c.claim_id == "c-thin" else c for c in report.claims),
+        evidences=tuple(tampered_ev if e.evidence_id == ev.evidence_id else e for e in report.evidences),
+    )
+    single = next(r for r in batch.results if r.claim.claim_id == "c-thin")
+    fail_attempt = replace(
+        single.attempts[0], failure_reason="http_404`\n<!-- injected -->",
+        failures=(replace(single.attempts[0].failures[0], failure_reason="http_404`\n<!-- injected -->"),),
+    )
+    tampered = replace(
+        single, request=report.request, evidences=(tampered_ev,),
+        claim=next(c for c in report.claims if c.claim_id == "c-thin"),
+        attempts=(fail_attempt, *single.attempts[1:]),
+    )
+    doc = build_investigation_report(report, as_of=AS_OF, recovery=tampered, fixtures=bundle.fixtures)
+    md = doc.to_markdown()
+    assert "<script>" not in md and "&lt;script&gt;" in md
+    assert "[click](https://evil.invalid)" not in md and "\\[click\\](https://evil.invalid)" in md
+    assert "<!-- injected -->" not in md and "&quot;" in md
+    assert "\n<!--" not in md
+
+
+def test_recovery_request_snapshot_attempt_and_analysis_scope_cross_checks() -> None:
+    bundle = _golden_bundle()
+    batch = _golden_batch(bundle)
+    report = batch.to_report(report_id=REPORT_ID, generated_at=AS_OF)
+    thin = next(r for r in batch.results if r.claim.claim_id == "c-thin")
+    wrong_req = replace(thin, request=replace(_request(), request_id="req-other"))
+    with pytest.raises(InvestigationReportError, match="request does not match"):
+        build_investigation_report(thin.to_report(report_id="r1", generated_at=AS_OF), as_of=AS_OF, recovery=wrong_req)
+
+    # Foreign batch claims are filtered to the I1 report's claim subset.
+    single_doc = build_investigation_report(thin.to_report(report_id="r1", generated_at=AS_OF), as_of=AS_OF, recovery=batch)
+    assert [c.claim_id for c in single_doc.claims] == ["c-thin"]
+
+    bad_snap = replace(thin, snapshots=(replace(thin.snapshots[0], uri="https://other.fixture.invalid/x"),))
+    with pytest.raises(InvestigationReportError, match="disagrees with report"):
+        build_investigation_report(report, as_of=AS_OF, recovery=bad_snap)
+    unres_fx = next(f for f in bundle.fixtures if f.fixture_id == "fx-gone")
+    live_attempt = next(r for r in batch.results if r.claim.claim_id == "c-live").attempts[0]
+    with pytest.raises(InvestigationReportError, match="unresolved fixture must not enrich"):
+        AttemptSummary.from_attempt(live_attempt, replace(unres_fx, fixture_id=live_attempt.fixture_id))
+    with pytest.raises(InvestigationReportError, match="disagrees with attempt"):
+        AttemptSummary.from_attempt(live_attempt, replace(next(f for f in bundle.fixtures if f.fixture_id == "fx-live"), http_status=201))
+
+    # Stale claim analysis missing an in-scope relation (rel-nov-oct).
+    stale_bundle = FixtureBundle(
+        bundle_id="b-stale", description="stale", created_at="2026-10-02T12:30:00Z",
+        fixtures=bundle.fixtures, relations=tuple(r for r in bundle.relations if r.relation_id != "rel-nov-oct"),
+    )
+    stale_batch = _golden_batch(stale_bundle)
+    stale_report = stale_batch.to_report(report_id=REPORT_ID, generated_at=AS_OF)
+    with pytest.raises(InvestigationReportError, match="missing in-scope report relation"):
+        build_investigation_report(
+            report, as_of=AS_OF,
+            claim_relations={"c-contra": analyze_report(stale_report, claim_id="c-contra")},
+        )
+    # Out-of-scope endpoint in a supplied report-wide analysis.
+    full = analyze_report(report)
+    dangling = replace(full, relations=(*full.relations, SourceRelation(
+        relation_id="rel-out", from_snapshot="snap-live", to_snapshot="snap-outside", relation="contradicts",
+    )))
+    with pytest.raises(InvestigationReportError, match="out-of-scope endpoint"):
+        build_investigation_report(report, as_of=AS_OF, relations=dangling)
+    # Partition mismatch: forged same-origin merge of c-corrob's two independent groups.
+    raw_report = _golden_batch(_golden_bundle(with_corrob_edge=False)).to_report(report_id=REPORT_ID, generated_at=AS_OF)
+    b_snap, c_snap = (next(s for s in raw_report.snapshots if s.snapshot_id == sid) for sid in ("snap-quote-b", "snap-quote-c"))
+    merged = analyze_sources(
+        (b_snap, c_snap),
+        (SourceRelation(relation_id="rel-merge", from_snapshot="snap-quote-b", to_snapshot="snap-quote-c", relation="same_source_group"),),
+    )
+    with pytest.raises(InvestigationReportError, match="origin partition does not equal"):
+        build_investigation_report(raw_report, as_of=AS_OF, claim_relations={"c-corrob": merged})
+
+
+def test_large_20x20_report_round_trips_and_same_rung_attempt_order_canonical() -> None:
+    snaps = tuple(
+        SourceSnapshot(snapshot_id=f"s-{i:02d}", source_id=f"src-{i:02d}", uri=f"https://s{i}.fixture.invalid/x",
+                       captured_at="2026-10-02T09:00:00Z", content_hash=sha256_digest(str(i).encode()))
+        for i in range(20)
+    )
+    rels = tuple(
+        SourceRelation(relation_id=f"rel-{i:02d}-{j:02d}", from_snapshot=f"s-{i:02d}", to_snapshot=f"s-{j:02d}",
+                       relation="corroborates", independence="independent")
+        for i in range(20) for j in range(i + 1, 20)
+    )
+    claims, evs = [], []
+    for c in range(20):
+        eids = tuple(f"ev-{c:02d}-{k:02d}" for k in range(20))
+        claims.append(Claim(claim_id=f"c-{c:02d}", investigation_id="inv-big", text=f"claim {c}", evidence_ids=eids))
+        evs.extend(Evidence(evidence_id=eid, claim_id=f"c-{c:02d}", level="E1", snapshot_ids=(f"s-{k:02d}",)) for k, eid in enumerate(eids))
+    rep = InvestigationReport(
+        report_id="rep-big", investigation_id="inv-big", request=_request(),
+        claims=tuple(claims), evidences=tuple(evs), snapshots=snaps, relations=rels, generated_at=AS_OF,
+    )
+    doc = build_investigation_report(rep, as_of=AS_OF)
+    payload = doc.to_canonical_bytes()
+    assert len(payload) > 500_000  # exceeds I1's 50k-node budget, well under 4 MiB
+    assert InvestigationReportDocument.from_canonical_bytes(payload).to_canonical_bytes() == payload
+
+    corrob = next(r for r in _golden_batch().results if r.claim.claim_id == "c-corrob")
+    swapped = corrob.attempts[:4] + corrob.attempts[5:7] + corrob.attempts[4:5] + corrob.attempts[7:]
+    assert RecoverySummary.from_result(replace(corrob, attempts=swapped), {}).to_dict() == RecoverySummary.from_result(corrob, {}).to_dict()
+    rs = RecoverySummary.from_result(corrob, {})
+    assert replace(rs, attempts=tuple(reversed(rs.attempts))).to_dict() == rs.to_dict()

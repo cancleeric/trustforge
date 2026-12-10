@@ -16,14 +16,25 @@ from trustforge.investigation_report_models import (
 
 
 def _md_cell(value: object) -> str:
-    """Escape pipes and flatten newlines so free text cannot break tables."""
-    text = str(value).replace("\\", "\\\\").replace("|", "\\|")
-    return text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    """Neutralize HTML, Markdown links, code spans, and table pipes in free text."""
+    text = str(value).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    text = (
+        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace('"', "&quot;").replace("\\", "\\\\")
+    )
+    return (
+        text.replace("|", "\\|").replace("[", "\\[")
+        .replace("]", "\\]").replace("`", "\\`")
+    )
 
 
 def _code(value: object) -> str:
-    """Inline-code formatting for ids/timestamps (backticks stripped)."""
-    return f"`{str(value).replace('`', '')}`"
+    """Single-line inline-code span; backticks replaced and HTML angles escaped."""
+    cleaned = (
+        str(value).replace("`", "'").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        .replace("<", "&lt;").replace(">", "&gt;")
+    )
+    return f"`{cleaned}`"
 
 
 def _yes_no(flag: bool) -> str:
@@ -39,13 +50,12 @@ def _text_or_dash(value: str) -> str:
 
 
 def _evidence_table(evidences: list[EvidenceSummary]) -> list[str]:
+    if not evidences:
+        return ["_None._"]
     lines = [
         "| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
-    if not evidences:
-        lines.append("| — | — | — | — | — | — | — | — | _None_ |")
-        return lines
     for ev in evidences:
         lines.append(
             f"| {_code(ev.evidence_id)} | {_code(ev.level)} | {_yes_no(ev.is_linked)} "
@@ -80,10 +90,10 @@ def _render_recovery(recovery: RecoverySummary) -> list[str]:
         lines.extend(["", "Failures:", ""])
         for f in recovery.failures:
             http = f", HTTP {f.http_status}" if f.http_status is not None else ""
-            provider = f", provider `{_md_cell(f.provider)}`" if f.provider else ""
+            provider = f", provider {_code(f.provider)}" if f.provider else ""
             suffix = f" — {_md_cell(f.detail)}" if f.detail else ""
             lines.append(
-                f"- {_code(f.rung)}: `{_md_cell(f.failure_reason)}` "
+                f"- {_code(f.rung)}: {_code(f.failure_reason)} "
                 f"({_code(f.availability)}{http}{provider}){suffix}"
             )
     lines.append("")
@@ -97,7 +107,7 @@ def _render_claim(claim: ClaimReport) -> list[str]:
         "",
         f"> {_md_cell(claim.text)}",
         "",
-        f"- **Conclusion:** {claim.conclusion.headline} — {_md_cell(claim.conclusion.detail)}",
+        f"- **Conclusion:** {_md_cell(claim.conclusion.headline)} — {_md_cell(claim.conclusion.detail)}",
         f"- **Settled:** {_yes_no(claim.conclusion.is_settled)} | "
         f"**Affirmative:** {_yes_no(claim.conclusion.is_affirmative)}",
         f"- **Highest linked evidence level:** "

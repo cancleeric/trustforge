@@ -49,15 +49,11 @@
 
 #### Contradicting evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Unknown / unclassified evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Origin groups & source relations
 
@@ -141,8 +137,8 @@ Effective I1 relations:
 | `official_mirror` | `failed` | `not_found` | `official_mirror` | — | — | — | no | — |
 | `index_cache` | `partial` | `metadata_only` | `search_index` | `ev-c-contra-index_cache-fx-idx` | `snap-idx` | 200 | no | metadata/snippet only; continuing ladder for full source |
 | `archive` | `failed` | `not_found` | `web_archive` | — | — | — | no | — |
-| `secondary_quote` | `partial` | `available` | `secondary_quote` | `ev-c-contra-secondary_quote-fx-oct` | `snap-oct` | 200 | no | single secondary quotation (E1); not original source |
 | `secondary_quote` | `partial` | `available` | `secondary_quote` | `ev-c-contra-secondary_quote-fx-nov` | `snap-nov` | 200 | no | contradicts recovered source group(s): snap-oct |
+| `secondary_quote` | `partial` | `available` | `secondary_quote` | `ev-c-contra-secondary_quote-fx-oct` | `snap-oct` | 200 | no | single secondary quotation (E1); not original source |
 | `inference` | `skipped` | `not_attempted` | `inference` | — | — | — | no | captured_source_recovered |
 | `unresolved` | `skipped` | `not_attempted` | `unresolved` | — | — | — | no | evidence_recovered:E1 |
 
@@ -175,15 +171,11 @@ Failures:
 
 #### Contradicting evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Unknown / unclassified evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Origin groups & source relations
 
@@ -236,21 +228,15 @@ Failures:
 
 #### Supporting evidence (corroborating)
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Contradicting evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Unknown / unclassified evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Origin groups & source relations
 
@@ -300,15 +286,11 @@ Failures:
 
 #### Supporting evidence (corroborating)
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Contradicting evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Unknown / unclassified evidence
 
@@ -367,15 +349,11 @@ Failures:
 
 #### Contradicting evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Unknown / unclassified evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Origin groups & source relations
 
@@ -420,15 +398,11 @@ Failures:
 
 #### Contradicting evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Unknown / unclassified evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Origin groups & source relations
 
@@ -478,15 +452,11 @@ Failures:
 
 #### Contradicting evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Unknown / unclassified evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Origin groups & source relations
 
@@ -531,15 +501,11 @@ Failures:
 
 #### Contradicting evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Unknown / unclassified evidence
 
-| Evidence | Level | Linked | Independence | Original | Groups | Group roles | Snapshots | Note |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| — | — | — | — | — | — | — | — | _None_ |
+_None._
 
 #### Origin groups & source relations
 
@@ -571,7 +537,7 @@ Failures:
 
 #### Unknowns
 
-- **`insufficient_evidence`:** Only E1 linked sourced evidence is available; E2 requires >=2 independent non-contradicting origin groups and E3/E4 requires a primary source or reproduced artifact. Recovery failures: live:no_candidate (not_found); official_mirror:no_candidate (not_found); index_cache:no_candidate (not_found); archive:no_candidate (not_found). (evidence: `ev-c-thin-secondary_quote-fx-thin`)
+- **`insufficient_evidence`:** Only E1 linked sourced evidence is available; E2 requires &gt;=2 independent non-contradicting origin groups and E3/E4 requires a primary source or reproduced artifact. Recovery failures: live:no_candidate (not_found); official_mirror:no_candidate (not_found); index_cache:no_candidate (not_found); archive:no_candidate (not_found). (evidence: `ev-c-thin-secondary_quote-fx-thin`)
 
 ## Source Timeline
 
@@ -615,7 +581,7 @@ Ordered by `captured_at`, then `archived_at`, then `retrieved_at`, then `snapsho
 - `c-empty` — **`no_evidence`:** No evidence items are attached to this claim.
 - `c-empty` — **`unresolved_source`:** Source could not be recovered to a verifiable captured original. Recovery failures: live:no_candidate (not_found); official_mirror:no_candidate (not_found); index_cache:no_candidate (not_found); archive:no_candidate (not_found); secondary_quote:no_candidate (not_found); inference:no_inference_available (not_found); unresolved:no_source_found (not_found).
 - `c-infer` — **`no_captured_source`:** No linked captured-source evidence (E1+); only E0 inference/markers or unlinked items. Recovery failures: live:http_404_not_found (deleted HTTP 404); official_mirror:no_candidate (not_found); index_cache:no_candidate (not_found); archive:no_candidate (not_found); secondary_quote:no_candidate (not_found). (evidence: `ev-c-infer-inference`)
-- `c-thin` — **`insufficient_evidence`:** Only E1 linked sourced evidence is available; E2 requires >=2 independent non-contradicting origin groups and E3/E4 requires a primary source or reproduced artifact. Recovery failures: live:no_candidate (not_found); official_mirror:no_candidate (not_found); index_cache:no_candidate (not_found); archive:no_candidate (not_found). (evidence: `ev-c-thin-secondary_quote-fx-thin`)
+- `c-thin` — **`insufficient_evidence`:** Only E1 linked sourced evidence is available; E2 requires &gt;=2 independent non-contradicting origin groups and E3/E4 requires a primary source or reproduced artifact. Recovery failures: live:no_candidate (not_found); official_mirror:no_candidate (not_found); index_cache:no_candidate (not_found); archive:no_candidate (not_found). (evidence: `ev-c-thin-secondary_quote-fx-thin`)
 
 ## Artifact Digests
 
