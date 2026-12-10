@@ -116,6 +116,28 @@ def invalidate_cache() -> None:
         _cache_generation += 1
 
 
+def _evict_cached(expected_generation: int | None = None) -> None:
+    """Evict only a populated cache unchanged since expected_generation.
+
+    Unlike public invalidate_cache() (which always bumps the generation to abort
+    in-flight cold reads), a failing reader must not advance the generation when
+    the cache is already empty or was replaced since its snapshot — otherwise it
+    would abort a concurrent put_api_key() round-trip verification (R3-1).
+    """
+    global _cached_value, _cached_epoch, _cached_at, _cache_generation
+    with _lock:
+        if (
+            expected_generation is not None
+            and _cache_generation != expected_generation
+        ):
+            return
+        if _cached_value is not None or _cached_epoch is not None:
+            _cached_value = None
+            _cached_epoch = None
+            _cached_at = 0.0
+            _cache_generation += 1
+
+
 def _error_code(exc: Exception) -> str | None:
     response = getattr(exc, "response", None)
     if not isinstance(response, dict):
@@ -262,7 +284,7 @@ def resolve_api_key(
     try:
         client = _ssm_client()
     except Exception:
-        invalidate_cache()
+        _evict_cached(generation)
         return None, "unavailable"
 
     if cache_hit:
@@ -270,7 +292,7 @@ def resolve_api_key(
             shared_epoch = _read_shared_epoch(client, epoch_parameter)
             parsed = _parse_epoch(shared_epoch)
         except Exception:
-            invalidate_cache()
+            _evict_cached(generation)
             return None, "unavailable"
         with _lock:
             still_current = (
@@ -291,20 +313,20 @@ def resolve_api_key(
         # Revoked, rotated, or legacy/unversioned epoch: evict immediately and
         # fail closed for this call rather than serving or re-reading a secret
         # that SSM propagation may still return from before the transition.
-        invalidate_cache()
+        _evict_cached(generation)
         return None, "unavailable"
 
     try:
         before_epoch = _read_shared_epoch(client, epoch_parameter)
         before_parsed = _parse_epoch(before_epoch)
     except Exception:
-        invalidate_cache()
+        _evict_cached(generation)
         return None, "unavailable"
 
     if before_parsed is not None and before_parsed[0] == _STATE_REVOKED:
         # Tombstone (#1170 Adv-F1/F2): once revoked, NEVER read the SSM secret
         # (which may still be visible during delete/overwrite propagation).
-        invalidate_cache()
+        _evict_cached(generation)
         if allow_env_fallback_on_missing_ssm:
             return _fallback_local_or_env()
         return None, "unavailable"
@@ -315,7 +337,7 @@ def resolve_api_key(
             WithDecryption=True,
         )
     except Exception as exc:
-        invalidate_cache()
+        _evict_cached(generation)
         # ParameterNotFound = SSM 參數尚未建立（部署升級遷移中）→ 回落
         # env/file 保既有安裝不停料；其他錯誤（含 epoch 讀取的網路/權限/解密失敗）
         # = 真故障 → fail-closed unavailable，絕不退回舊快取。
@@ -330,11 +352,11 @@ def resolve_api_key(
         return None, "unavailable"
     param = _response_parameter(response)
     if param is None:
-        invalidate_cache()
+        _evict_cached(generation)
         return None, "unavailable"
     value = param.get("Value")
     if not isinstance(value, str) or not value.strip():
-        invalidate_cache()
+        _evict_cached(generation)
         return None, "unconfigured"
     clean = value.strip()
 
@@ -343,19 +365,19 @@ def resolve_api_key(
         # put_parameter(); an older Version means overwrite propagation lags.
         version = param.get("Version")
         if type(version) is not int or version != before_parsed[1]:
-            invalidate_cache()
+            _evict_cached(generation)
             return None, "unavailable"
 
     try:
         after_epoch = _read_shared_epoch(client, epoch_parameter)
         after_parsed = _parse_epoch(after_epoch)
     except Exception:
-        invalidate_cache()
+        _evict_cached(generation)
         return None, "unavailable"
     if after_epoch != before_epoch or after_parsed != before_parsed:
         # clear/put happened while reading the secret: never cache or return a
         # value read across a revocation boundary.
-        invalidate_cache()
+        _evict_cached(generation)
         return None, "unavailable"
 
     with _lock:

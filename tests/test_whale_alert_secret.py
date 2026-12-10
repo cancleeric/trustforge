@@ -945,6 +945,135 @@ def test_stale_warm_reader_does_not_abort_concurrent_put_verification(monkeypatc
     assert whale_alert_secret.resolve_api_key() == (new_key, "ssm")
 
 
+def _exercise_cold_reader_vs_put_race(monkeypatch, *, reader_version: int) -> None:
+    """冷讀 R 取得 before_epoch 後阻塞於 secret 讀取 → W 完成 put_api_key 寫入
+    並阻塞於 round-trip after_epoch → 放行 R → 檢驗 R 的自我驅逐是否干擾 W。"""
+    class CoordinatedColdReadSSM(FakeSSM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reader_thread: threading.Thread | None = None
+            self.writer_thread: threading.Thread | None = None
+            self.stale_for_reader: dict | None = None
+            self.reader_blocked = threading.Event()
+            self.allow_reader_return = threading.Event()
+            self.writer_in_after_epoch = threading.Event()
+            self.reader_finished = threading.Event()
+
+        def get_parameter(self, **kwargs):
+            current = threading.current_thread()
+            if (
+                kwargs["Name"] == _TEST_PARAMETER
+                and current is self.reader_thread
+            ):
+                self.reader_blocked.set()
+                if not self.allow_reader_return.wait(timeout=5):
+                    raise RuntimeError("timed out waiting to release cold reader")
+                if self.stale_for_reader is not None:
+                    return {"Parameter": dict(self.stale_for_reader)}
+            if (
+                kwargs["Name"] == _TEST_EPOCH_PARAMETER
+                and current is self.writer_thread
+            ):
+                # W 在 put_api_key 中唯一的 epoch get 即 round-trip after_epoch。
+                self.writer_in_after_epoch.set()
+                if not self.reader_finished.wait(timeout=5):
+                    raise RuntimeError("timed out waiting for cold reader to finish")
+            return super().get_parameter(**kwargs)
+
+    fake = CoordinatedColdReadSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    keys = {
+        1: "r3-v1-whale-key-1234567890ab",
+        2: "r3-v2-whale-key-1234567890cd",
+        3: "r3-v3-whale-key-1234567890ef",
+    }
+    whale_alert_secret.put_api_key(keys[1])
+    v1_param = dict(fake.parameters[_TEST_PARAMETER])
+    if reader_version == 2:
+        whale_alert_secret.put_api_key(keys[2])
+    whale_alert_secret.invalidate_cache()
+    fake.stale_for_reader = v1_param
+
+    reader_outcome: list[tuple[str | None, str]] = []
+    writer_outcome: list[whale_alert_secret.SecretStatus] = []
+    writer_errors: list[Exception] = []
+
+    def run_reader() -> None:
+        try:
+            reader_outcome.append(whale_alert_secret.resolve_api_key())
+        finally:
+            fake.reader_finished.set()
+
+    def run_writer() -> None:
+        try:
+            writer_outcome.append(whale_alert_secret.put_api_key(keys[3]))
+        except Exception as exc:
+            writer_errors.append(exc)
+
+    reader = threading.Thread(target=run_reader)
+    writer = threading.Thread(target=run_writer)
+    fake.reader_thread = reader
+    fake.writer_thread = writer
+
+    reader.start()
+    assert fake.reader_blocked.wait(timeout=5)
+    writer.start()
+    assert fake.writer_in_after_epoch.wait(timeout=5)
+
+    fake.allow_reader_return.set()
+    reader.join(timeout=5)
+    writer.join(timeout=5)
+    assert not reader.is_alive() and not writer.is_alive()
+
+    assert reader_outcome == [(None, "unavailable")]
+    assert writer_errors == []
+    assert writer_outcome == [whale_alert_secret.SecretStatus(True, "ssm", None)]
+    assert whale_alert_secret.resolve_api_key() == (keys[3], "ssm")
+
+
+def test_stale_cold_reader_epoch_change_does_not_abort_put_verification(monkeypatch):
+    """R3-1（after_epoch != before_epoch）：冷讀 R 取得 E1 後阻塞於 secret 讀取
+    → W 完成 put_api_key 並進入 round-trip after_epoch → 放行 R →
+    R 驅逐不得推進 generation 而中止 W 的 round-trip。"""
+    _exercise_cold_reader_vs_put_race(monkeypatch, reader_version=1)
+
+
+def test_stale_version_mismatch_reader_does_not_abort_put_verification(monkeypatch):
+    """R3-1 變體（version mismatch）：R 以 E2 為 before_epoch，讀到舊 Version 1
+    觸發版本不符自我驅逐時，不得中止正在 round-trip 的 W。"""
+    _exercise_cold_reader_vs_put_race(monkeypatch, reader_version=2)
+
+
+def test_evict_cached_only_evicts_matching_populated_generation(monkeypatch):
+    """_evict_cached(expected_generation) 僅在 generation 相符且快取非空時清空並
+    遞增 generation；空快取或舊快照皆為 no-op，不干擾新快取或進行中的驗證。"""
+    fake = FakeSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    key = "evict-helper-whale-key-123456"
+    whale_alert_secret.put_api_key(key)
+
+    # 空快取：no-op，不遞增 generation。
+    whale_alert_secret.invalidate_cache()
+    empty_gen = whale_alert_secret._cache_generation
+    whale_alert_secret._evict_cached(empty_gen)
+    whale_alert_secret._evict_cached()
+    assert whale_alert_secret._cache_generation == empty_gen
+
+    # 非空快取 + 舊快照：no-op，不清除新快取。
+    assert whale_alert_secret.resolve_api_key() == (key, "ssm")
+    warm_gen = whale_alert_secret._cache_generation
+    assert whale_alert_secret._cached_value is not None
+    whale_alert_secret._evict_cached(warm_gen - 1)
+    assert whale_alert_secret._cached_value is not None
+    assert whale_alert_secret._cache_generation == warm_gen
+
+    # 非空快取 + 相符快照：清空並遞增 generation。
+    whale_alert_secret._evict_cached(warm_gen)
+    assert whale_alert_secret._cached_value is None
+    assert whale_alert_secret._cached_epoch is None
+    assert whale_alert_secret._cache_generation == warm_gen + 1
+
+
 def test_ssm_client_init_failure_fails_closed_and_clears_cache(monkeypatch):
     """_ssm_client() 建構失敗（憑證/endpoint 錯誤）必須 fail-closed 並清快取。"""
     fake = FakeSSM()
