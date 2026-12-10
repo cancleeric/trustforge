@@ -56,13 +56,56 @@ trustforge-core     ✗ 不得依賴 →  agent-platform-kit
 - **回歸證明**：`tests/test_provider_runtime_wiring_1446.py` 驗證預設路徑與注入
   `ModelProvider` 路徑的 Report / Evidence / 成本事件 / Step log 完全一致。
 
+## Phase 3 交付（#1447 / Extraction Gate 3）
+
+- **通用合約零產品詞彙**：`agent_platform_kit` 不含 coin / stance / Evidence /
+  Hermes / Gyre / Bedrock 等產品語意，由 `tests/test_domain_decoupling_1447.py`
+  與 `tests/test_import_boundaries.py` 自動強制。
+- **七項 domain decoupling**（kit 通用機制 ← app 注入實作）：
+  1. **Completion vs Stance**：kit `LLMProvider` / `ModelProvider` 只保留通用補全；
+     `classify_stance()` 與 `StanceClassifier` port 留在 `trustforge.ports`。
+  2. **Source envelope**：kit `SourceConnector.fetch(SourceRequest) -> SourceResult`；
+     app `SourceProvider.fetch(query, coin)` 透過 `as_source_connector()` 轉譯
+     （`coin` 放 `parameters`，`Document` dict 放 `records`）。
+  3. **Event log vs Projector**：通用 `ExecutionEventLog` / `ExecutionEventRecord` /
+     `ExecutionStepRecord` / `ExecutionRunRecord` / `redact_secrets` 移至
+     `agent_platform_kit.events`（含 `EventProjector` port）；Hermes 節點映射
+     （`execlog.py`）與公開 allowlist 投影（`HermesEventProjector`）留在 app，
+     `trustforge.execution_event_log` re-export 保持向後相容。
+  4. **Skill registry**：kit `SkillCatalog` / `SkillFamilySpec` / `CatalogSkillRegistry`
+     無固定 families；app `TRUSTFORGE_SKILL_CATALOG`（`skills.py`）注入五個 outer families。
+  5. **Policy compiler**：kit `compile_typed_policy(schemas=...)`；app
+     `policy/compiler.py` 注入 `FAMILY_SCHEMA` 與 fail-closed guards。
+  6. **Upgrade control**：純 state machine 移至 `agent_platform_kit.upgrade`（含
+     `ModuleDescriptor` / `ModuleCatalog` / `StaticModuleCatalog`）；app
+     `upgrade_control.py` 注入 `TRUSTFORGE_MODULE_CATALOG`（31 個模組）。
+  7. **Budget & Security**：kit `budget.py` 提供 `QuotaReservationProvider` /
+     `ProviderPricing`（自 `trustforge/quota.py` 收斂並 re-export）與
+     `MicrosReservation` / `InMemoryQuotaGuard` / `PricingAdapter`
+     （Bedrock 定價表與 fail-closed `BedrockPricingAdapter` 留在 app
+     `budget_guard.py` / `ledger.py`）；kit `security.py` 提供 `PolicyRequest` /
+     `PolicyDecision`（通用審計主欄位為 `details`；舊 `evidence` 保留唯讀 property
+     與建構子關鍵字別名，遷移方式為直接改讀／傳 `details`，單點允許清單見
+     `tests/test_import_boundaries.py::KIT_DOMAIN_TERM_ALLOWLIST`）/
+     `SecurityDecisionProvider` / `evaluate_security_decision`（產品 Web/API
+     規則留在 app）。
+- **接線債收斂**：`analysis_flow.py` 3 處 `BedrockClient(...)` 硬構造改走
+  `_resolve_analysis_client()` → `resolve_providers()`，保留
+  `analysis_flow.BedrockClient` patch 相容接縫，預設 Bedrock／離線／AgentCore
+  路徑輸出、成本計量與日誌事件結構零漂移。
+- **三審強化**：子類別（`OrderedDict` / `defaultdict`）秘密遮罩不可繞過；
+  `narrate_synthesis` / `as_model_provider` 保留 provider 權威成本；純 regex
+  Step 1 免 live 預留；Step 3 wrapper/provider offline 狀態一致；定價、配額
+  uncertain 結算/釋放與 policy guard 均 fail-closed。
+
 ## 留待後續 Phase
 
-- Phase 3（#1447）：`LLMProvider.classify_stance()`、claim extraction 與
-  `SourceProvider.fetch(query, coin)` 等 domain-shaped 合約解耦。
+- **Runtime port 注入消費**：Phase 3 交付通用契約與 app 注入目錄／adapter；
+  將 `SkillRegistry` / `PolicyResolver` / `ModuleCatalog` /
+  `QuotaReservationProvider` / `EventProjector` 全面接入 live pipeline 與
+  Brain Cloud runtime 的消費端接線留待 Phase 4（#1442）／Phase 5（#1443）。
 - Phase 4（#1442）：`run_kernel()` 成為 application-to-core 唯一入口。
-- `analysis_flow.py` 內部 multi-angle daemon 的 **3 處 `BedrockClient(...)` 硬構造**
-  （`_complete_claimed_synthesis`、`_stage_claim_extraction` 的 blocked／live 兩分支）
-  遷移至 `resolve_providers()`（Phase 3 / #1447，連同既有測試的 patch 點一併遷移）。
+- Phase 5（#1443）：Brain Cloud adapter + Gyre 第二消費者驗證。
+- Phase 6（#1444）：版本相容矩陣與 rollback plan。
 
-後續 Phase 3-6 見 #1442 epic。
+後續 Phase 4-6 見 #1442 epic。

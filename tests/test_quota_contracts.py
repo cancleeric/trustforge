@@ -37,9 +37,10 @@ def test_reserve_commit_and_release_bound_expensive_work():
 
     second = provider.reserve(QuotaRequest(account_id="acct", operation="llm", units=4))
     assert second.reservation is not None
+    assert second.reservation.reservation_id == "reservation-2"
     provider.release(second.reservation, reason="cancelled")
     assert provider.reserved_units == 0
-    assert provider.released == [{"reservation_id": "reservation-1", "reason": "cancelled"}]
+    assert provider.released == [{"reservation_id": "reservation-2", "reason": "cancelled"}]
 
 
 def test_quota_backend_uncertainty_denies_fail_closed():

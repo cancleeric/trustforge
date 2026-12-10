@@ -780,18 +780,31 @@ def narrate_synthesis(
     # The accounting context records the conservative reservation before release;
     # `_complete_claimed_synthesis` owns the structural-summary fallback.
     result = client.complete(system=_NARRATION_SYSTEM, prompt=prompt)
-    if log is not None and getattr(result, "model_id", None):
+    if log is not None:
         from .ledger import estimate_cost
-        log.record_llm_cost(
-            result.model_id,
-            result.input_tokens,
-            result.output_tokens,
-            estimate_cost(
-                result.model_id,
-                result.input_tokens,
-                result.output_tokens,
-            ),
+        from .ports import authoritative_call_cost
+
+        authoritative = authoritative_call_cost(client)
+        model_id = (
+            getattr(result, "model_id", None)
+            or getattr(client, "last_model", None)
         )
+        if model_id or authoritative is not None:
+            cost_usd = (
+                authoritative
+                if authoritative is not None
+                else estimate_cost(
+                    model_id,
+                    getattr(result, "input_tokens", 0),
+                    getattr(result, "output_tokens", 0),
+                )
+            )
+            log.record_llm_cost(
+                model_id,
+                getattr(result, "input_tokens", 0),
+                getattr(result, "output_tokens", 0),
+                cost_usd,
+            )
     narration = result.text.strip() if hasattr(result, "text") else str(result).strip()
     if narration and len(narration) > 10:
         # A generated rewrite may not erase the deterministic limitation: with

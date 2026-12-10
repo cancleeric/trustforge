@@ -29,7 +29,7 @@ from .execlog import ExecutionLog
 from .ingestion.base import collect, execution_log_context
 from .ledger import append_run, estimate_cost
 from .policy import PolicyExecutor
-from .ports import LLMProvider, NullLLMAdapter, resolve_providers
+from .ports import LLMProvider, ModelUsage, NullLLMAdapter, resolve_providers
 from .schema import COIN_POOL, Evidence, QuestionType, Report, iso_utc
 from .skills import run_skill_manifest
 
@@ -40,6 +40,9 @@ _LLM_MODES = ("off", "bedrock")
 
 class _ProviderClient:
     """Adapt an LLMProvider to the BedrockClient duck type used by orchestrator."""
+
+    # Claim extraction on this bridge is deterministic regex, never LLM (#1447).
+    supports_llm_claim_extraction = False
 
     def __init__(self, provider: LLMProvider, *, offline: bool, stance_offline: bool):
         self._provider = provider
@@ -53,28 +56,40 @@ class _ProviderClient:
             "_ProviderClientConfig", (),
             {"model_id": getattr(provider, "model_id", None)},
         )()
-        # Claim extraction on this bridge is deterministic regex, never LLM.
         self.last_claim_extraction_model_invoked = False
         # Provider-authoritative cost of the most recent complete() call
         # (e.g. AgentCore conservative bound or runtime cost_usd; #1446 R4-1).
         self.last_cost_usd: float | None = None
+        self.last_usage: ModelUsage | None = None
+        self.last_model: str | None = None
 
     def complete(self, system: str, prompt: str) -> LLMResult:
         if self.offline:
             self.last_cost_usd = None
+            self.last_usage = None
+            self.last_model = None
             return LLMResult(text="[offline]", input_tokens=0, output_tokens=0, model_id=None)
         text = self._provider.complete(system, prompt)
         usage = getattr(self._provider, "last_usage", None)
         raw_cost = getattr(usage, "cost_usd", None)
         self.last_cost_usd = float(raw_cost) if raw_cost is not None else None
+        input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+        output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+        self.last_model = getattr(self._provider, "last_model", None)
+        self.last_usage = ModelUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
+            cost_usd=self.last_cost_usd or 0.0,
+        )
         return LLMResult(
             text=text,
-            input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
-            output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
-            model_id=getattr(self._provider, "last_model", None),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            model_id=self.last_model,
         )
 
-    def extract_claims_with_llm(self, docs, log=None):
+    def extract_claims_with_llm(self, docs, log=None, *, mode=None, question=None):
         from .trust.scoring import extract_claims
 
         self.last_claim_extraction_model_invoked = False

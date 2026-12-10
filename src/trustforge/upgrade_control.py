@@ -13,6 +13,12 @@ import os
 from pathlib import Path
 from typing import Any
 
+from agent_platform_kit.upgrade import (
+    ModuleCatalog,
+    ModuleDescriptor,
+    StaticModuleCatalog,
+)
+
 from . import __version__
 from .historical_sources import historical_source_capabilities
 from .module_status import observability_snapshot
@@ -58,6 +64,20 @@ CORE_CONTROLS = (
     "Point-in-time 時間邊界", "Evidence 必填契約", "正式 run 隔離",
     "可重現性與稽核鏈", "歷史結論不得冒充新 Evidence", "禁止自動部署與遞回升級",
 )
+
+# Application-owned module catalog injected into the generic kit descriptor contract.
+TRUSTFORGE_MODULE_CATALOG = StaticModuleCatalog(tuple(
+    ModuleDescriptor(
+        module_id=module_id,
+        label=label,
+        plane=plane,
+        channel=channel,
+        family=family,
+        paths=tuple(paths),
+        proposal_areas=tuple(areas),
+    )
+    for module_id, label, plane, channel, family, paths, areas in MODULES
+))
 
 
 def _root() -> Path:
@@ -128,7 +148,11 @@ def _historical_coverage() -> dict[str, Any]:
     return {"status": "measured", **value}
 
 
-def upgrade_status(catalog: ControlPlaneCatalog) -> dict[str, Any]:
+def upgrade_status(
+    catalog: ControlPlaneCatalog,
+    *,
+    module_catalog: ModuleCatalog | None = None,
+) -> dict[str, Any]:
     """Project versioned core/outer modules and approval-gated candidates."""
     manifest = catalog.manifest()
     outer = {row["family"]: row for row in manifest["outer_skills"]}
@@ -149,7 +173,13 @@ def upgrade_status(catalog: ControlPlaneCatalog) -> dict[str, Any]:
         durable_queue = {"durable": False, "proposal_count": 0, "proposals": [], "reviews": []}
     proposals = diagnostic.get("proposals") if isinstance(diagnostic.get("proposals"), list) else []
     modules = []
-    for module_id, name, plane, channel, family, paths, areas in MODULES:
+    resolved_module_catalog = module_catalog or TRUSTFORGE_MODULE_CATALOG
+    for descriptor in resolved_module_catalog.modules():
+        module_id, name, plane, channel, family, paths, areas = (
+            descriptor.module_id, descriptor.label, descriptor.plane,
+            descriptor.channel, descriptor.family, descriptor.paths,
+            descriptor.proposal_areas,
+        )
         related = [p for p in proposals if isinstance(p, dict) and p.get("area") in areas]
         if family is not None:
             resolved = outer[family]
