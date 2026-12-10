@@ -102,9 +102,11 @@ class _ProviderClient:
             return "neutral"
         try:
             result = self._provider.classify_stance(claim_a, claim_b)
-            self.last_stance_failed = self.last_stance_failed or bool(
-                getattr(self._provider, "last_stance_failed", False)
-            )
+            if bool(getattr(self._provider, "last_stance_failed", False)):
+                # Transfer ownership to the bridge and clear the underlying flag so
+                # repeated harvests never emit duplicate llm.usage_uncertain (#1563).
+                self.last_stance_failed = True
+                self._provider.last_stance_failed = False
             return result
         except Exception:
             self.last_stance_failed = True

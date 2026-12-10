@@ -1024,6 +1024,7 @@ class AgentCoreLLMAdapter:
         self.last_usage: ModelUsage | None = None
         self.last_model: str | None = None
         self.cost_events: list[dict] = []
+        self.last_stance_failed = False
 
     @property
     def transport(self) -> _AgentCoreTransport:
@@ -1069,6 +1070,7 @@ class AgentCoreLLMAdapter:
                 },
             )
             if result.get("status") != "succeeded":
+                self.last_stance_failed = True
                 return "neutral"
             output = result.get("output") or {}
             usage, model = _agentcore_usage_and_cost(
@@ -1088,6 +1090,8 @@ class AgentCoreLLMAdapter:
             label = (structured or {}).get("label")
             return label if label in _STANCE_LABELS else "neutral"
         except Exception:
+            # Sticky until orchestrator harvest clears it (#1563 PENDING-3).
+            self.last_stance_failed = True
             return "neutral"
 
 
