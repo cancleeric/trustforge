@@ -93,6 +93,17 @@ _RUNG_LEVELS: Mapping[str, tuple[str, ...]] = MappingProxyType(
         "unresolved": ("", "E0"),
     }
 )
+_RUNG_CAPTURED_AVAILABILITY: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "live": ("available",), "official_mirror": ("available",),
+    "index_cache": ("metadata_only",), "archive": ("available",),
+    "secondary_quote": ("available",), "inference": ("not_found",),
+    "unresolved": ("deleted", "unresolved"),
+})
+_SETTLED_OUTCOMES: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "live": ("selected",), "official_mirror": ("selected",),
+    "index_cache": ("partial",), "archive": ("selected", "partial"),
+    "secondary_quote": ("selected", "partial"), "inference": ("selected",),
+})
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z", re.ASCII)
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z", re.ASCII)
 _ISO_UTC = re.compile(
@@ -572,6 +583,14 @@ class RecoveryAttempt:
                 raise InvestigationRecoveryError(f"{self.outcome} attempt requires linked evidence")
             if not self.fixture_id and not (self.rung == "inference" and self.outcome == "selected"):
                 raise InvestigationRecoveryError(f"{self.outcome} attempt requires a fixture_id")
+            allowed_avail = _RUNG_CAPTURED_AVAILABILITY[self.rung]
+            if self.availability not in allowed_avail:
+                raise InvestigationRecoveryError(
+                    f"{self.rung} {self.outcome} attempt requires availability in "
+                    f"{allowed_avail}, got {self.availability!r}"
+                )
+            if self.rung not in {"inference", "unresolved"} and not self.snapshot_id:
+                raise InvestigationRecoveryError(f"{self.rung} {self.outcome} attempt requires a snapshot_id")
         if self.is_original_source and not (
             self.rung == "live" and self.retrieval_method == "live_http"
             and self.outcome == "selected" and self.evidence_level == "E3" and self.snapshot_id
@@ -699,7 +718,26 @@ class ClaimRecoveryResult:
                 )
 
         linked_attempt_evs: set[str] = set()
+        backed_snapshots: set[tuple[str, str]] = set()
+        claimed_sids: dict[str, str] = {}
+        non_live_sids = {
+            a.snapshot_id
+            for a in attempts
+            if a.rung in {"official_mirror", "index_cache", "archive", "secondary_quote"}
+            and a.snapshot_id
+        }
         for attempt in attempts:
+            if attempt.outcome != "skipped" and attempt.snapshot_id:
+                prior = claimed_sids.get(attempt.snapshot_id)
+                if prior is not None and prior != attempt.rung:
+                    raise InvestigationRecoveryError(
+                        f"snapshot {attempt.snapshot_id!r} claimed by multiple rungs ({prior}, {attempt.rung})"
+                    )
+                claimed_sids[attempt.snapshot_id] = attempt.rung
+            if attempt.is_original_source and attempt.snapshot_id in non_live_sids:
+                raise InvestigationRecoveryError(
+                    "live original snapshot must not appear in any mirror/archive/index/quote attempt"
+                )
             if not attempt.evidence_id:
                 continue
             linked = ev_map.get(attempt.evidence_id)
@@ -709,12 +747,27 @@ class ClaimRecoveryResult:
                 )
             if attempt.evidence_level != linked.level:
                 raise InvestigationRecoveryError("attempt evidence_level does not match linked evidence")
-            if attempt.snapshot_id and attempt.snapshot_id not in linked.snapshot_ids:
-                raise InvestigationRecoveryError("attempt snapshot_id not cited by linked evidence")
+            if attempt.snapshot_id:
+                if attempt.snapshot_id not in linked.snapshot_ids:
+                    raise InvestigationRecoveryError("attempt snapshot_id not cited by linked evidence")
+                backed_snapshots.add((attempt.evidence_id, attempt.snapshot_id))
+            if attempt.is_original_source and linked.snapshot_ids != (attempt.snapshot_id,):
+                raise InvestigationRecoveryError(
+                    "live original attempt must link its standalone E3 snapshot"
+                )
             linked_attempt_evs.add(attempt.evidence_id)
         for ev in evidences:
             if ev.level != "E4" and ev.evidence_id not in linked_attempt_evs:
                 raise InvestigationRecoveryError(f"evidence {ev.evidence_id} has no backing attempt")
+            if ev.level in {"E1", "E2", "E3"}:
+                missing_sids = [
+                    sid for sid in ev.snapshot_ids if (ev.evidence_id, sid) not in backed_snapshots
+                ]
+                if missing_sids:
+                    raise InvestigationRecoveryError(
+                        f"evidence {ev.evidence_id} snapshots lack backing attempts: {missing_sids}"
+                    )
+        self._validate_settled_rung(attempts, evidences)
 
         group_of, forbidden = origin_groups(snapshots, relations)
         for ev in evidences:
@@ -739,6 +792,28 @@ class ClaimRecoveryResult:
                 "is_original_source must reflect a cited live_original E3 snapshot"
             )
         self._enforce_status_gate(snapshot_map, group_of, forbidden)
+
+    def _validate_settled_rung(
+        self, attempts: tuple[RecoveryAttempt, ...], evidences: tuple[Evidence, ...]
+    ) -> None:
+        """Mirror the recover_claim disposition table on deserialized results."""
+        rung = self.settled_rung
+        if rung == REPRODUCTION_RUNG:
+            if not any(e.level == "E4" for e in evidences):
+                raise InvestigationRecoveryError("settled_rung=reproduction requires E4 evidence")
+            return
+        if rung == "unresolved":
+            if self.claim.status != "unresolved" or not any(
+                a.rung == "unresolved" and a.outcome in {"selected", "failed", "skipped"}
+                for a in attempts
+            ):
+                raise InvestigationRecoveryError("settled_rung=unresolved requires unresolved claim/attempt")
+            return
+        expected = _SETTLED_OUTCOMES[rung]
+        if not any(a.rung == rung and a.outcome in expected for a in attempts):
+            raise InvestigationRecoveryError(
+                f"settled_rung={rung} requires a matching {expected} attempt"
+            )
 
     def _enforce_status_gate(
         self,

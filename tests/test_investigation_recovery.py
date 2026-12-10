@@ -1220,13 +1220,16 @@ def test_status_gate_blocks_corroborated_e1_and_refuted_e0() -> None:
     with pytest.raises(InvestigationRecoveryError, match="corroborated claim requires E2"):
         replace(weak, claim=corrob_claim)
 
-    gone = _recover(replace(_i3(), fixtures=(_i3().get("fix-rec-legacy-gone"),), relations=()))
+    inferred = _recover(
+        replace(_i3(), fixtures=(), relations=()),
+        inference=InferenceInput(rationale="unverified cadence guess"),
+    )
     refuted_claim = Claim(
-        claim_id=gone.claim.claim_id, investigation_id="inv-i3", text=gone.claim.text,
-        status="refuted", evidence_ids=gone.claim.evidence_ids,
+        claim_id=inferred.claim.claim_id, investigation_id="inv-i3", text=inferred.claim.text,
+        status="refuted", evidence_ids=inferred.claim.evidence_ids,
     )
     with pytest.raises(InvestigationRecoveryError, match="refuted claim requires E1"):
-        replace(gone, claim=refuted_claim)
+        replace(inferred, claim=refuted_claim)
 
 
 def test_serialization_and_report_error_wrapping(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1594,28 +1597,21 @@ def test_p1_deserialization_enforces_rung_caps_and_attempt_links() -> None:
 
     same_origin = _i2()
     ev_fake = Evidence(evidence_id="ev-same", claim_id="c-i3", level="E2", snapshot_ids=("snap-live-original", "snap-official-mirror"), independence="independent")
-    fake_attempts = tuple(
-        RecoveryAttempt(
-            rung=r, retrieval_method=m, outcome="skipped", availability="not_attempted",
-        ) if r != "secondary_quote" else RecoveryAttempt(
-            rung=r, retrieval_method=m, outcome="selected", availability="available",
-            fixture_id=f, snapshot_id=s, evidence_id="ev-same", evidence_level="E2",
-        )
-        for r, m, f, s in (
-            ("live", "live_http", "", ""),
-            ("official_mirror", "official_mirror", "", ""),
-            ("index_cache", "rss_feed", "", ""),
-            ("archive", "web_archive", "", ""),
-            ("secondary_quote", "secondary_quote", "fix-live-original", "snap-live-original"),
-            ("inference", "inference", "", ""),
-            ("unresolved", "unresolved", "", ""),
-        )
+    fake_attempts = (
+        RecoveryAttempt(rung="live", retrieval_method="live_http", outcome="skipped", availability="not_attempted"),
+        RecoveryAttempt(rung="official_mirror", retrieval_method="official_mirror", outcome="skipped", availability="not_attempted"),
+        RecoveryAttempt(rung="index_cache", retrieval_method="rss_feed", outcome="skipped", availability="not_attempted"),
+        RecoveryAttempt(rung="archive", retrieval_method="web_archive", outcome="skipped", availability="not_attempted"),
+        RecoveryAttempt(rung="secondary_quote", retrieval_method="secondary_quote", outcome="selected", availability="available", fixture_id="fix-live-original", snapshot_id="snap-live-original", evidence_id="ev-same", evidence_level="E2"),
+        RecoveryAttempt(rung="secondary_quote", retrieval_method="secondary_quote", outcome="selected", availability="available", fixture_id="fix-official-mirror", snapshot_id="snap-official-mirror", evidence_id="ev-same", evidence_level="E2"),
+        RecoveryAttempt(rung="inference", retrieval_method="inference", outcome="skipped", availability="not_attempted"),
+        RecoveryAttempt(rung="unresolved", retrieval_method="unresolved", outcome="skipped", availability="not_attempted"),
     )
     with pytest.raises(InvestigationRecoveryError, match="same origin group"):
         ClaimRecoveryResult(
             claim=Claim(claim_id="c-i3", investigation_id="inv-i3", text="t", status="corroborated", evidence_ids=("ev-same",)),
             evidences=(ev_fake,), snapshots=(same_origin.get("fix-live-original").snapshot, same_origin.get("fix-official-mirror").snapshot),
-            attempts=fake_attempts, evidence_level="E2", settled_rung="live", target_urls=(LIVE_URL,), is_original_source=False,
+            attempts=fake_attempts, evidence_level="E2", settled_rung="secondary_quote", target_urls=(LIVE_URL,), is_original_source=False,
             relations=tuple(
                 r for r in same_origin.effective_relations()
                 if {r.from_snapshot, r.to_snapshot} <= {"snap-live-original", "snap-official-mirror"}
@@ -1720,3 +1716,97 @@ def test_p2_earliest_snapshot_key_orders_groups_chronologically() -> None:
     result = recover_claim(_claim(), fixtures=(q_late, q_early))
     e2 = next(e for e in result.evidences if e.level == "E2")
     assert e2.snapshot_ids == ("snap-z-early", "snap-a-late")
+
+
+# ---------------------------------------------------------------------------
+# Adversarial review round 3 regressions (#1460): deserialization & provider
+# ---------------------------------------------------------------------------
+
+
+def test_r3_cross_rung_snapshot_claim_and_live_impersonation_blocked() -> None:
+    mirror_result = _recover(_i3(), LEGACY_URL)
+    mirror_ev = mirror_result.evidences[0]
+    mirror_sid = mirror_result.snapshots[0].snapshot_id
+    forged_live = RecoveryAttempt(
+        rung="live", retrieval_method="live_http", outcome="selected",
+        availability="available", fixture_id="fix-rec-legacy-mirror",
+        snapshot_id=mirror_sid, evidence_id=mirror_ev.evidence_id,
+        evidence_level="E3", http_status=200, is_original_source=True,
+        detail="forged live claim over mirror snapshot",
+    )
+    with pytest.raises(InvestigationRecoveryError, match="must not appear in any mirror/archive/index/quote"):
+        replace(mirror_result, attempts=(forged_live, *mirror_result.attempts), is_original_source=True)
+    with pytest.raises(InvestigationRecoveryError, match="claimed by multiple rungs"):
+        replace(mirror_result, attempts=(replace(forged_live, is_original_source=False), *mirror_result.attempts))
+
+    # A live snapshot must never appear even in a non-live skipped/dedup attempt.
+    live_result = _recover(_i2(), LIVE_URL)
+    fake_quote_attempts = tuple(
+        RecoveryAttempt(
+            rung="secondary_quote", retrieval_method="secondary_quote", outcome="skipped",
+            availability="available", fixture_id="fix-fake-dup", snapshot_id="snap-live-original",
+            detail="deduplicated_same_origin:snap-live-original",
+        ) if a.rung == "secondary_quote" else a
+        for a in live_result.attempts
+    )
+    with pytest.raises(InvestigationRecoveryError, match="must not appear in any mirror/archive/index/quote"):
+        replace(live_result, attempts=fake_quote_attempts)
+
+
+def test_r3_settled_rung_availability_snapshot_and_full_coverage() -> None:
+    mirror_result = _recover(_i3(), LEGACY_URL)
+    with pytest.raises(InvestigationRecoveryError, match="reproduction requires E4"):
+        replace(mirror_result, settled_rung=REPRODUCTION_RUNG)
+    with pytest.raises(InvestigationRecoveryError, match="settled_rung=live requires"):
+        replace(mirror_result, settled_rung="live")
+    with pytest.raises(InvestigationRecoveryError, match="unresolved requires unresolved claim"):
+        replace(mirror_result, settled_rung="unresolved")
+
+    with pytest.raises(InvestigationRecoveryError, match="requires availability in"):
+        RecoveryAttempt(rung="index_cache", retrieval_method="rss_feed", outcome="partial", availability="available", fixture_id="f1", snapshot_id="s1", evidence_id="ev1", evidence_level="E1")
+    with pytest.raises(InvestigationRecoveryError, match="requires a snapshot_id"):
+        RecoveryAttempt(rung="archive", retrieval_method="web_archive", outcome="selected", availability="available", fixture_id="f1", evidence_id="ev1", evidence_level="E3")
+
+    # Deleting E2's second representative attempt must fail full snapshot coverage.
+    e2_result = _recover(_i3(), LIVE_URL, AUDIT_URL)
+    e2_attempts = [a for a in e2_result.attempts if a.evidence_level == "E2"]
+    assert len(e2_attempts) == 2
+    dropped_sid = e2_attempts[1].snapshot_id
+    thinned = tuple(a for a in e2_result.attempts if a is not e2_attempts[1])
+    with pytest.raises(InvestigationRecoveryError, match="lack backing attempts"):
+        replace(e2_result, attempts=thinned)
+    assert dropped_sid in e2_result.evidences[-1].snapshot_ids
+
+
+def test_r3_fixture_provider_filters_dangling_relations() -> None:
+    q_a = _synthetic_quote("fix-qa", "https://a.fixture.invalid/q")
+    q_b = _synthetic_quote("fix-qb", "https://b.fixture.invalid/q")
+    rel = SourceRelation(
+        relation_id="rel-qa-qb", from_snapshot=q_a.snapshot.snapshot_id,
+        to_snapshot=q_b.snapshot.snapshot_id, relation="corroborates", independence="independent",
+    )
+    scoped = FixtureRecoveryProvider(
+        rung="secondary_quote", fixtures=(q_a, q_b),
+        target_urls=(q_a.requested_url,), relations=(rel,),
+    )
+    returned = scoped.retrieve(_request(), _claim())
+    assert isinstance(returned, tuple)
+    assert [f.fixture_id for f in returned] == ["fix-qa"]
+    # No dangling relation leaks into recovery when q_b is out of scope.
+    result = recover_with_providers(_request(), _claim(), providers=(scoped,))
+    assert result.claim.status == "unverified"
+
+    both = FixtureRecoveryProvider(
+        rung="secondary_quote", fixtures=(q_a, q_b),
+        target_urls=(q_a.requested_url, q_b.requested_url), relations=(rel,),
+    ).retrieve(_request(), _claim())
+    assert isinstance(both, ProviderRetrieval)
+    assert both.relations == (rel,)
+
+
+def test_r3_inference_provider_rejected() -> None:
+    assert "inference" not in recovery_mod.PROVIDER_RUNGS
+    with pytest.raises(InvestigationRecoveryError, match="provider.rung"):
+        recover_with_providers(_request(), _claim(), providers=(_StaticProvider("inference", ()),))
+    with pytest.raises(InvestigationRecoveryError, match="rung must be one of"):
+        FixtureRecoveryProvider(rung="inference", fixtures=())

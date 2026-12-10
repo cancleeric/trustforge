@@ -105,6 +105,7 @@ __all__ = [
     "FixtureRecoveryProvider",
     "InferenceInput",
     "InvestigationRecoveryError",
+    "PROVIDER_RUNGS",
     "ProviderRetrieval",
     "RECOVERY_FAILURE_REASONS",
     "RECOVERY_RUNGS",
@@ -128,18 +129,24 @@ __all__ = [
 # Provider port (IO boundary) and offline fixture adapter
 # ---------------------------------------------------------------------------
 
+# Providers may serve the five retrieval rungs or the terminal unresolved
+# lookup.  ``inference`` is never a provider rung: callers supply it explicitly
+# via ``InferenceInput`` so no connector can silently mint E0 assertions.
+PROVIDER_RUNGS: tuple[str, ...] = (*RETRIEVAL_RUNGS, "unresolved")
+
 
 @runtime_checkable
 class RecoveryProvider(Protocol):
     """Boundary port wrapping an existing connector, archive, or fixture set.
 
-    ``rung`` must be one of ``RECOVERY_RUNGS``.  Optional ``retrieval_method``
-    overrides the rung's default method (must belong to that rung, e.g.
-    ``search_index`` for ``index_cache``).  ``retrieve`` returns either a
-    ``list``/``tuple`` of ``SourceFixture`` or a :class:`ProviderRetrieval`
-    bundling fixtures with deferred relations.  Transient exceptions are
-    recorded as structured ``provider_exception`` failures;
-    ``InvestigationContractError`` subclasses always abort recovery.
+    ``rung`` must be one of ``PROVIDER_RUNGS`` (``inference`` is rejected;
+    pass ``InferenceInput`` instead).  Optional ``retrieval_method`` overrides
+    the rung's default method (must belong to that rung, e.g. ``search_index``
+    for ``index_cache``).  ``retrieve`` returns either a ``list``/``tuple`` of
+    ``SourceFixture`` or a :class:`ProviderRetrieval` bundling fixtures with
+    deferred relations.  Transient exceptions are recorded as structured
+    ``provider_exception`` failures; ``InvestigationContractError`` subclasses
+    always abort recovery.
     """
 
     rung: str
@@ -162,7 +169,7 @@ class FixtureRecoveryProvider:
     retrieval_method: str = ""
 
     def __post_init__(self) -> None:
-        check_choice("rung", self.rung, RECOVERY_RUNGS)
+        check_choice("rung", self.rung, PROVIDER_RUNGS)
         fixtures = check_sequence("fixtures", self.fixtures, SourceFixture)
         object.__setattr__(self, "fixtures", fixtures)
         category = RUNG_CATEGORIES.get(self.rung)
@@ -183,6 +190,12 @@ class FixtureRecoveryProvider:
     def retrieve(
         self, request: InvestigationRequest, claim: Claim
     ) -> Sequence[SourceFixture] | ProviderRetrieval:
+        """Return in-scope fixtures plus relations whose endpoints are both in scope.
+
+        Relations with an endpoint outside ``target_urls`` are omitted so the
+        provider never emits dangling relations; include external contradicting
+        or corroborating URLs in ``target_urls`` (or leave it empty) to keep them.
+        """
         components = fixture_url_components(self.fixtures)
         targets = set(self.target_urls)
         selected = tuple(
@@ -191,8 +204,13 @@ class FixtureRecoveryProvider:
                 key=lambda f: (f.retrieved_at, f.fixture_id),
             )
         )
-        if self.relations:
-            return ProviderRetrieval(fixtures=selected, relations=self.relations)
+        selected_sids = {f.snapshot.snapshot_id for f in selected if f.snapshot is not None}
+        scoped_relations = tuple(
+            r for r in self.relations
+            if r.from_snapshot in selected_sids and r.to_snapshot in selected_sids
+        )
+        if scoped_relations:
+            return ProviderRetrieval(fixtures=selected, relations=scoped_relations)
         return selected
 
 
@@ -891,8 +909,10 @@ def recover_with_providers(
     adjudicates evidence levels and contradictions.  ``relations`` (and
     ``ProviderRetrieval.relations``) may reference provider snapshots that do
     not exist yet; all endpoints are validated strictly in the final pass.
-    Transient provider exceptions are recorded as ``provider_exception``
-    attempts; ``InvestigationContractError`` subclasses abort immediately.
+    Provider ``rung`` must belong to ``PROVIDER_RUNGS`` (``inference`` providers
+    are rejected; pass ``inference=InferenceInput(...)`` instead).  Transient
+    provider exceptions are recorded as ``provider_exception`` attempts;
+    ``InvestigationContractError`` subclasses abort immediately.
     """
     if not isinstance(request, InvestigationRequest):
         raise InvestigationRecoveryError("request must be an InvestigationRequest")
@@ -906,7 +926,7 @@ def recover_with_providers(
             raise InvestigationRecoveryError(
                 f"invalid RecoveryProvider {provider!r}: requires valid 'rung' and 'retrieve'"
             )
-        rung = check_choice("provider.rung", provider.rung, RECOVERY_RUNGS)
+        rung = check_choice("provider.rung", provider.rung, PROVIDER_RUNGS)
         method = getattr(provider, "retrieval_method", "") or RUNG_RETRIEVAL_METHODS[rung][0]
         check_choice("provider.retrieval_method", method, RUNG_RETRIEVAL_METHODS[rung])
         by_rung[rung].append((provider, method))
