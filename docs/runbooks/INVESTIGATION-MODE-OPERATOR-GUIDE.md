@@ -17,8 +17,8 @@ release checklist 的標準程序。
    獨立 `live_original` 的單一快照 E3 證據上（詳見第 4 節）。
 4. **禁止放入機敏資訊**：`--url` 與 fixture URL 禁止攜帶帳密（`user:pass@`）
    或常見憑證 query/fragment 參數（如 `access_token`、`api_key`、`X-Amz-Signature`、
-   `token`、`password` 等），違者於 CLI 邊界直接拒絕（exit code `2`），
-   錯誤診斷亦會自動遮蔽 token/私鑰。
+   `token`、`password` 等）。CLI `--url` 含 secret 回傳 exit code `2`；fixture
+   內含 secret URL 則屬合約錯誤，回傳 exit code `1`。錯誤診斷均會自動遮蔽 token/私鑰。
 5. **Market Analysis Mode 互不影響**：`trustforge.cli analyze` 行為不因
    Investigation Mode 改變；兩者共用 I1 合約但不共用結論。
 
@@ -72,8 +72,8 @@ python -c "import trustforge; print(trustforge.__file__)"
 | Exit code | 常數 | 含義 | Operator 處置 |
 | --- | --- | --- | --- |
 | `0` | `EXIT_OK` | 執行成功（包含 `verified`、`corroborated`、`unverified`，以及未加 `--fail-on-unresolved` 的 `unresolved`）。 | 檢查報告內各 claim 的 `status` 與 `unknowns`，勿僅看 exit code 就視為已證實。 |
-| `1` | `EXIT_EXECUTION_ERROR` | 執行期／合約／IO 錯誤：fixture 不存在或 SHA-256 不符、payload 竄改、bundle schema 錯誤、匯出路徑為 symlink 或不可寫、I3/I5 合約違規。 | 停止流程，檢查 stderr 的 `error:` 訊息與 bundle 完整性，禁止繞過雜湊檢查。 |
-| `2` | `EXIT_INPUT_ERROR` | CLI 輸入驗證失敗：`--url` 置於首個 `--claim` 前、URL 含憑證/控制字元、輸出檔覆盖輸入檔、`--subject` 與 `--request` 並用、參數超限。 | 修正指令參數後重跑；此時不會寫出報告。 |
+| `1` | `EXIT_EXECUTION_ERROR` | 執行期／合約／IO 錯誤：fixture payload SHA-256 不符或竄改、bundle schema 錯誤、fixture 內含 secret URL、匯出路徑為 symlink 或不可寫、I3/I5 合約違規。 | 停止流程，檢查 stderr 的 `error:` 訊息與 bundle 完整性，禁止繞過雜湊檢查。 |
+| `2` | `EXIT_INPUT_ERROR` | CLI 輸入驗證失敗：`--url` 置於首個 `--claim` 前、`--url` 含憑證/控制字元、`--fixtures` 或 `--request` 路徑不存在或為 symlink、輸出檔覆蓋輸入檔、`--subject` 與 `--request` 並用、參數超限。 | 修正指令參數或檔案路徑後重跑；此時不會寫出報告。 |
 | `3` | `EXIT_UNRESOLVED` | 已加上 `--fail-on-unresolved` 且至少一個 claim 為 `unresolved`；報告**已正常寫出**。 | 開啟 Markdown/JSON 檢視矛盾來源或 recovery failures，轉人工查證，不得當成肯定結論引用。 |
 
 ### 2.4 五個固定案例指令（可複製執行）
@@ -117,7 +117,7 @@ export PYTHONPATH=src:.
   --url "https://validators.fixture.invalid/reports/aurora-independent-audit" \
   --url "https://aggregator.fixture.invalid/aurora-independent-audit" \
   --fixtures tests/fixtures/investigation/golden_set_v1/bundles/dup-01/bundle.json \
-  --as-of 2026-12-11T00:00:00Z \
+  --as-of 2026-12-11T01:00:00Z \
   --out out/investigation-guide/case-3
 ```
 
@@ -142,10 +142,10 @@ export PYTHONPATH=src:.
 報告中 `Supporting evidence (corroborating)` 與 `Contradicting evidence` 並列，
 `unknowns` 含 `unresolved_contradiction`，`conclusion.is_affirmative=false`。
 
-**固定案例 5a/5b：證據不足（`unverified`，exit `0`）與完全無來源（`unresolved`，exit `3`）**
+**固定案例 5a：證據不足（`unverified`，exit `0`）**
 
 ```bash
-# fixed-case:5
+# fixed-case:5a
 export PYTHONPATH=src:.
 .venv/bin/python -m trustforge.cli investigate \
   --claim "Aurora v2.4 activation is confirmed." \
@@ -154,6 +154,13 @@ export PYTHONPATH=src:.
   --as-of 2026-09-26T02:00:00Z \
   --fail-on-unresolved \
   --out out/investigation-guide/case-5a-insufficient
+```
+
+**固定案例 5b：完全無來源（`unresolved`，exit `3`）**
+
+```bash
+# fixed-case:5b
+export PYTHONPATH=src:.
 .venv/bin/python -m trustforge.cli investigate \
   --claim "Aurora secret unannounced feature exists." \
   --url "https://unannounced.fixture.invalid/2099-feature" \
@@ -181,7 +188,7 @@ export PYTHONPATH=src:.
   --url "https://aurora.fixture.invalid/announcements/2026-08-01-legacy-notice" \
   --claim "Unbound claim without any URL." \
   --fixtures tests/fixtures/investigation/recovery_fixtures_v1.json \
-  --as-of 2026-12-11T00:00:00Z \
+  --as-of 2026-12-11T01:00:00Z \
   --fail-on-unresolved \
   --out out/investigation-guide/multi-claim
 ```
@@ -296,21 +303,23 @@ Golden set 位於 `tests/fixtures/investigation/golden_set_v1/`（`manifest.json
 ### 7.1 一鍵重跑 QA
 
 ```bash
-ln -s /Users/yinghaowang/HurricaneSoft/trustforge/.venv .venv  # 若 worktree 尚未連結 venv
+ln -sfn /path/to/main/trustforge/.venv .venv  # 若 worktree 尚未連結 venv，請替換為主 checkout 路徑
 PYTHONPATH=src:. .venv/bin/python scripts/run_investigation_golden_qa.py \
   --out out/investigation-golden-qa
 ```
 
 亦可直接執行模組：`PYTHONPATH=src:. .venv/bin/python -m trustforge.investigation_golden_qa`。
-所有 gate 通過時 exit code 為 `0`；任一案例、引用有效性、誤標、無證據肯定結論或
-digest 不符時回傳 `1`；manifest 路徑或格式錯誤回傳 `2`。
+Exit code：`0` = 所有 gate 通過；`1` = 案例斷言、引用有效性、誤標、無證據肯定結論或
+digest 不符（或 QA 證據寫入失敗）；`2` = manifest 路徑/格式錯誤，或 fixture 合約／
+payload 雜湊／時序錯誤。`default_as_of` 必須不早於所有 bundle 快照的擷取時間。
 
-產出證據（每次重跑覆寫，屬可重跑產物，不進版控）：
+產出證據（以 `safe_fs.write_atomic` 原子覆寫並預檢 symlink，屬可重跑產物，不進版控）：
 
 - `out/investigation-golden-qa/golden_qa_report.json`：機器可讀完整明細，含
   每類統計、每案 `status`/`evidence_level`/`group_summary`/`unknown_reasons`、
-  每筆 citation 五項檢核（`exists_in_bundle`（同時比對 bundle 與 report timeline）、
-  `hash_verified`、`uri_traceable`、`timestamp_valid`、`claim_relevant`）、
+  每筆 citation 檢核（`exists_in_bundle`、`exists_in_timeline`、`hash_verified`、
+  `uri_traceable`、`timestamp_valid`、`claim_relevant`，且每筆引用必須列名於
+  `required_citations` 並附非空 `excerpt_contains`、相符 URI 與 `captured_at`）、
   `latency_ms`、`expected_timeline` 同源閉包檢核、per-case `report_digest`
   與整體 `golden_set_digest`（QA 對 CLI 與 Python API 路徑皆執行 `audit_timeline_closure`）。
 - `out/investigation-golden-qa/golden_qa_report.md`：人類可讀摘要（Release Gates、

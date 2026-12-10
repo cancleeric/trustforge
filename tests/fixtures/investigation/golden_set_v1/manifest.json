@@ -2,15 +2,8 @@
   "schema": "trustforge.investigation.golden_set/v1",
   "golden_set_id": "investigation-golden-v1",
   "description": "Deterministic offline Investigation Mode I7 acceptance set: 20 cases across live (5), deleted/archive (5), duplicated coverage (3), contradictory (3), insufficient evidence (2), and unresolved (2).",
-  "default_as_of": "2026-12-11T00:00:00Z",
-  "category_targets": {
-    "live_source": 5,
-    "deleted_archive_source": 5,
-    "duplicated_coverage": 3,
-    "contradictory": 3,
-    "insufficient_evidence": 2,
-    "unresolved": 2
-  },
+  "default_as_of": "2026-12-11T01:00:00Z",
+  "category_targets": {"live_source": 5, "deleted_archive_source": 5, "duplicated_coverage": 3, "contradictory": 3, "insufficient_evidence": 2, "unresolved": 2},
   "cases": [
     {
       "case_id": "live-01",
@@ -24,37 +17,19 @@
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": true,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
-        "required_citations": [
-          {
-            "snapshot_id": "snap-g-live01-origin",
-            "uri": "https://aurora.fixture.invalid/announcements/2026-12-01-v24-upgrade",
-            "captured_at": "2026-12-11T00:01:00Z",
-            "stance": "supporting",
-            "is_original_source": true,
-            "excerpt_contains": ["2026-12-20T00:00:00Z", "8,400,000"]
-          }
-        ],
-        "required_attempts": [{"rung": "live", "outcome": "selected", "fixture_id": "fix-g-live01-origin"}],
-        "status": "verified",
-        "evidence_level": "E3",
-        "settled_rung": "live",
-        "group_summary": {
-          "article_count": 1,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
+        "status": "verified", "evidence_level": "E3", "settled_rung": "live", "exit_code": 0,
+        "is_original_source": true, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 1, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
         "unknown_reasons": [],
-        "report_digest": "sha256:ab512e8a4fb6a6453cccce207b3d01b536c8d7324ee303233b3bf9972e80b2e1",
-        "expected_timeline": ["snap-g-live01-origin"]
+        "expected_timeline": ["snap-g-live01-origin"],
+        "required_citations": [
+          {"snapshot_id": "snap-g-live01-origin", "uri": "https://aurora.fixture.invalid/announcements/2026-12-01-v24-upgrade", "captured_at": "2026-12-11T00:01:00Z", "stance": "supporting", "is_original_source": true, "excerpt_contains": ["2026-12-20T00:00:00Z", "8,400,000"]}
+        ],
+        "required_attempts": [
+          {"rung": "live", "outcome": "selected", "fixture_id": "fix-g-live01-origin"}
+        ],
+        "report_digest": "sha256:7e662e5e14fe1b99a15c4368cd8352f13dca4414c74fecaee81ae87055b15915"
       }
     },
     {
@@ -65,47 +40,24 @@
       "bundle": "bundles/live-02/bundle.json",
       "spec": {
         "claims": ["Aurora Protocol v2.5 upgrade activates on 2026-12-22T00:00:00Z at block 9,100,000."],
-        "target_urls": [
-          "https://Aurora.Fixture.Invalid:443/announcements/2026-12-02-v25-upgrade?utm_source=site#notice",
-          "https://mirror.aurora-fixture.invalid/announcements/2026-12-02-v25-upgrade"
-        ],
+        "target_urls": ["https://Aurora.Fixture.Invalid:443/announcements/2026-12-02-v25-upgrade?utm_source=site#notice", "https://mirror.aurora-fixture.invalid/announcements/2026-12-02-v25-upgrade"],
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": true,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
+        "status": "verified", "evidence_level": "E3", "settled_rung": "live", "exit_code": 0,
+        "is_original_source": true, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 1, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": [],
+        "expected_timeline": ["snap-g-live02-mirror", "snap-g-live02-origin"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-live02-origin",
-            "uri": "https://Aurora.Fixture.Invalid:443/announcements/2026-12-02-v25-upgrade?utm_source=site#notice",
-            "captured_at": "2026-12-11T00:02:00Z",
-            "stance": "supporting",
-            "is_original_source": true,
-            "excerpt_contains": ["2026-12-22T00:00:00Z"]
-          }
+          {"snapshot_id": "snap-g-live02-origin", "uri": "https://Aurora.Fixture.Invalid:443/announcements/2026-12-02-v25-upgrade?utm_source=site#notice", "captured_at": "2026-12-11T00:02:00Z", "stance": "supporting", "is_original_source": true, "excerpt_contains": ["2026-12-22T00:00:00Z"]}
         ],
         "required_attempts": [
           {"rung": "live", "outcome": "selected", "fixture_id": "fix-g-live02-origin"},
           {"rung": "official_mirror", "outcome": "skipped", "detail_contains": "settled_by:live"}
         ],
-        "status": "verified",
-        "evidence_level": "E3",
-        "settled_rung": "live",
-        "group_summary": {
-          "article_count": 1,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": [],
-        "report_digest": "sha256:78d21f252f08e796114f1e557bfd40fa6eb1e8aff6d2312415f9aee08dbed068",
-        "expected_timeline": ["snap-g-live02-mirror", "snap-g-live02-origin"]
+        "report_digest": "sha256:2a826eb28ae77e24ffe78ba835590d4430867cc8cc603263a12941f4d40c072f"
       }
     },
     {
@@ -118,46 +70,22 @@
         "claims": ["Aurora liquid staking launches on 2026-12-25T00:00:00Z."],
         "target_urls": ["https://aurora.fixture.invalid/announcements/2026-12-03-staking"],
         "fail_on_unresolved": true,
-        "request": {
-          "request_id": "req-golden-live03",
-          "subject": "Aurora liquid staking launch",
-          "question": "When does Aurora liquid staking launch?",
-          "created_at": "2026-12-11T00:00:00Z",
-          "scope_tags": ["aurora", "golden-v1"]
-        }
+        "request": {"request_id": "req-golden-live03", "subject": "Aurora liquid staking launch", "question": "When does Aurora liquid staking launch?", "created_at": "2026-12-11T00:00:00Z", "scope_tags": ["aurora", "golden-v1"]}
       },
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": true,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
-        "required_citations": [
-          {
-            "snapshot_id": "snap-g-live03-origin",
-            "uri": "https://aurora.fixture.invalid/announcements/2026-12-03-staking",
-            "captured_at": "2026-12-11T00:04:00Z",
-            "stance": "supporting",
-            "is_original_source": true,
-            "excerpt_contains": ["2026-12-25T00:00:00Z"]
-          }
-        ],
-        "required_attempts": [{"rung": "index_cache", "outcome": "skipped", "detail_contains": "settled_by:live"}],
-        "status": "verified",
-        "evidence_level": "E3",
-        "settled_rung": "live",
-        "group_summary": {
-          "article_count": 1,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
+        "status": "verified", "evidence_level": "E3", "settled_rung": "live", "exit_code": 0,
+        "is_original_source": true, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 1, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
         "unknown_reasons": [],
-        "report_digest": "sha256:3bd53a15868be48f523fd9003ef77d9f27522534e252ecd5e9fd715924f80ab1",
-        "expected_timeline": ["snap-g-live03-origin", "snap-g-live03-rss", "snap-g-live03-search"]
+        "expected_timeline": ["snap-g-live03-origin", "snap-g-live03-rss", "snap-g-live03-search"],
+        "required_citations": [
+          {"snapshot_id": "snap-g-live03-origin", "uri": "https://aurora.fixture.invalid/announcements/2026-12-03-staking", "captured_at": "2026-12-11T00:04:00Z", "stance": "supporting", "is_original_source": true, "excerpt_contains": ["2026-12-25T00:00:00Z"]}
+        ],
+        "required_attempts": [
+          {"rung": "index_cache", "outcome": "skipped", "detail_contains": "settled_by:live"}
+        ],
+        "report_digest": "sha256:3c9df0eb33461e64b09a09ac7fd35d168f6e6e00c4449adeda42bcf21d7181ae"
       }
     },
     {
@@ -168,52 +96,24 @@
       "bundle": "bundles/live-04/bundle.json",
       "spec": {
         "claims": ["Aurora Protocol v2.6 upgrade activates on 2026-12-28 with aurora-node v2.6.1."],
-        "target_urls": [
-          "https://aurora.fixture.invalid/announcements/2026-12-04-upgrade",
-          "https://aurora.fixture.invalid/announcements/2026-12-04-upgrade?utm_medium=email"
-        ],
+        "target_urls": ["https://aurora.fixture.invalid/announcements/2026-12-04-upgrade", "https://aurora.fixture.invalid/announcements/2026-12-04-upgrade?utm_medium=email"],
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": true,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
-        "required_citations": [
-          {
-            "snapshot_id": "snap-g-live04-origin",
-            "uri": "https://aurora.fixture.invalid/announcements/2026-12-04-upgrade",
-            "captured_at": "2026-12-11T00:07:00Z",
-            "stance": "supporting",
-            "is_original_source": true,
-            "excerpt_contains": ["2026-12-28T00:00:00Z"]
-          },
-          {
-            "snapshot_id": "snap-g-live04-update",
-            "uri": "https://aurora.fixture.invalid/announcements/2026-12-04-upgrade?utm_medium=email",
-            "captured_at": "2026-12-11T00:08:00Z",
-            "stance": "supporting",
-            "is_original_source": true,
-            "excerpt_contains": ["aurora-node v2.6.1"]
-          }
-        ],
-        "required_attempts": [{"rung": "live", "outcome": "selected", "fixture_id": "fix-g-live04-update"}],
-        "status": "verified",
-        "evidence_level": "E3",
-        "settled_rung": "live",
-        "group_summary": {
-          "article_count": 2,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 1,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
+        "status": "verified", "evidence_level": "E3", "settled_rung": "live", "exit_code": 0,
+        "is_original_source": true, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 2, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 1, "contradicting_group_count": 0, "unknown_group_count": 0},
         "unknown_reasons": [],
-        "report_digest": "sha256:1cf221ff4e0c39242315c063dfdfe7493b8fa8c2796133414804ede549166d19",
-        "expected_timeline": ["snap-g-live04-origin", "snap-g-live04-update"]
+        "expected_timeline": ["snap-g-live04-origin", "snap-g-live04-update"],
+        "required_citations": [
+          {"snapshot_id": "snap-g-live04-origin", "uri": "https://aurora.fixture.invalid/announcements/2026-12-04-upgrade", "captured_at": "2026-12-11T00:07:00Z", "stance": "supporting", "is_original_source": true, "excerpt_contains": ["2026-12-28T00:00:00Z"]},
+          {"snapshot_id": "snap-g-live04-update", "uri": "https://aurora.fixture.invalid/announcements/2026-12-04-upgrade?utm_medium=email", "captured_at": "2026-12-11T00:08:00Z", "stance": "supporting", "is_original_source": true, "excerpt_contains": ["aurora-node v2.6.1"]}
+        ],
+        "required_attempts": [
+          {"rung": "live", "outcome": "selected", "fixture_id": "fix-g-live04-update"}
+        ],
+        "report_digest": "sha256:5ef297156703516f016c28c6f18d5d50f7ca1cbd41cdf7e3391d696b8f2b50f7"
       }
     },
     {
@@ -227,46 +127,21 @@
         "target_urls": ["https://aurora.fixture.invalid/announcements/2026-12-05-treasury"],
         "fail_on_unresolved": true
       },
-      "reproductions": [
-        {
-          "claim_index": 0,
-          "reproduced_from": "sha256:f7a807093aa9e3338fc34d4a3b0f583c24ed51c8b7658aa3370170046e943c27",
-          "snapshot_ids": ["snap-g-live05-origin"],
-          "note": "Replayed epoch 420 treasury Merkle root from captured validator export; matched 12,500,000 AUR."
-        }
-      ],
+      "reproductions": [{"claim_index": 0, "reproduced_from": "sha256:f7a807093aa9e3338fc34d4a3b0f583c24ed51c8b7658aa3370170046e943c27", "snapshot_ids": ["snap-g-live05-origin"], "note": "Replayed epoch 420 treasury Merkle root from captured validator export; matched 12,500,000 AUR."}],
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": true,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
-        "required_citations": [
-          {
-            "snapshot_id": "snap-g-live05-origin",
-            "uri": "https://aurora.fixture.invalid/announcements/2026-12-05-treasury",
-            "captured_at": "2026-12-11T00:09:00Z",
-            "stance": "supporting",
-            "is_original_source": true,
-            "excerpt_contains": ["12,500,000 AUR"]
-          }
-        ],
-        "required_attempts": [{"rung": "live", "outcome": "selected", "fixture_id": "fix-g-live05-origin"}],
-        "status": "verified",
-        "evidence_level": "E4",
-        "settled_rung": "live",
-        "group_summary": {
-          "article_count": 1,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
+        "status": "verified", "evidence_level": "E4", "settled_rung": "live", "exit_code": 0,
+        "is_original_source": true, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 1, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
         "unknown_reasons": [],
-        "report_digest": "sha256:bd9efe08526ca369356800963873bea3734931681993c8ed77949fa308180768",
-        "expected_timeline": ["snap-g-live05-origin"]
+        "expected_timeline": ["snap-g-live05-origin"],
+        "required_citations": [
+          {"snapshot_id": "snap-g-live05-origin", "uri": "https://aurora.fixture.invalid/announcements/2026-12-05-treasury", "captured_at": "2026-12-11T00:09:00Z", "stance": "supporting", "is_original_source": true, "excerpt_contains": ["12,500,000 AUR"]}
+        ],
+        "required_attempts": [
+          {"rung": "live", "outcome": "selected", "fixture_id": "fix-g-live05-origin"}
+        ],
+        "report_digest": "sha256:1ce4d0170c64f990d6f22d00b60180ba0670132a98623bc9196b8f0d73d11ef2"
       }
     },
     {
@@ -281,41 +156,21 @@
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": false,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
+        "status": "verified", "evidence_level": "E3", "settled_rung": "official_mirror", "exit_code": 0,
+        "is_original_source": false, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 1, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": [],
+        "expected_timeline": ["snap-g-arch01-archive", "snap-g-arch01-mirror"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-arch01-mirror",
-            "uri": "https://mirror.aurora-fixture.invalid/announcements/2026-08-01-legacy-notice",
-            "captured_at": "2026-12-11T00:11:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-08-15T02:00:00Z"]
-          }
+          {"snapshot_id": "snap-g-arch01-mirror", "uri": "https://mirror.aurora-fixture.invalid/announcements/2026-08-01-legacy-notice", "captured_at": "2026-12-11T00:11:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["2026-08-15T02:00:00Z"]}
         ],
         "required_attempts": [
           {"rung": "live", "outcome": "failed", "fixture_id": "fix-g-arch01-gone", "failure_reason": "http_410_gone"},
           {"rung": "official_mirror", "outcome": "selected", "fixture_id": "fix-g-arch01-mirror"},
           {"rung": "archive", "outcome": "skipped", "detail_contains": "settled_by:official_mirror"}
         ],
-        "status": "verified",
-        "evidence_level": "E3",
-        "settled_rung": "official_mirror",
-        "group_summary": {
-          "article_count": 1,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": [],
-        "report_digest": "sha256:eb75dcc729288e390a86381fcc35569687e3ec536467b1daea08a55a17d83000",
-        "expected_timeline": ["snap-g-arch01-archive", "snap-g-arch01-mirror"]
+        "report_digest": "sha256:f9a3d27c96bd6e1963d6492c862bd63330d635355273c6a6e985c36131e1aa77"
       }
     },
     {
@@ -330,40 +185,20 @@
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": false,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
+        "status": "verified", "evidence_level": "E3", "settled_rung": "archive", "exit_code": 0,
+        "is_original_source": false, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 1, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": [],
+        "expected_timeline": ["snap-g-arch02-archive"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-arch02-archive",
-            "uri": "https://web.archive.fixture.invalid/web/20260910110000/https://aurora.fixture.invalid/announcements/2026-09-10-draft",
-            "captured_at": "2026-12-11T00:14:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-10-15T00:00:00Z"]
-          }
+          {"snapshot_id": "snap-g-arch02-archive", "uri": "https://web.archive.fixture.invalid/web/20260910110000/https://aurora.fixture.invalid/announcements/2026-09-10-draft", "captured_at": "2026-12-11T00:14:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["2026-10-15T00:00:00Z"]}
         ],
         "required_attempts": [
           {"rung": "live", "outcome": "failed", "fixture_id": "fix-g-arch02-gone", "failure_reason": "http_404_not_found"},
           {"rung": "archive", "outcome": "selected", "fixture_id": "fix-g-arch02-archive"}
         ],
-        "status": "verified",
-        "evidence_level": "E3",
-        "settled_rung": "archive",
-        "group_summary": {
-          "article_count": 1,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": [],
-        "report_digest": "sha256:d9f86932f649fecd60e120d630f85c6afada044928ecb41d46d15d8fa99a9532",
-        "expected_timeline": ["snap-g-arch02-archive"]
+        "report_digest": "sha256:5be3440fb679ce5d2e714c08686a3add348cc03e0b651dac18792e304648152e"
       }
     },
     {
@@ -378,49 +213,22 @@
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": false,
-        "conclusion_settled": false,
-        "is_original_source": false,
-        "min_supporting_evidence": 1,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
+        "status": "unverified", "evidence_level": "E1", "settled_rung": "archive", "exit_code": 0,
+        "is_original_source": false, "conclusion_affirmative": false, "conclusion_settled": false,
+        "min_supporting_evidence": 1, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 2, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 1, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": ["insufficient_evidence"],
+        "expected_timeline": ["snap-g-arch03-quote", "snap-g-arch03-toolbar"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-arch03-toolbar",
-            "uri": "https://web.archive.fixture.invalid/web/20260925100000/https://aurora.fixture.invalid/announcements/2026-09-25-upgrade",
-            "captured_at": "2026-12-11T00:16:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["8,400,000"]
-          },
-          {
-            "snapshot_id": "snap-g-arch03-quote",
-            "uri": "https://press.fixture.invalid/articles/aurora-upgrade-check",
-            "captured_at": "2026-12-11T00:17:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["8,400,000"]
-          }
+          {"snapshot_id": "snap-g-arch03-toolbar", "uri": "https://web.archive.fixture.invalid/web/20260925100000/https://aurora.fixture.invalid/announcements/2026-09-25-upgrade", "captured_at": "2026-12-11T00:16:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["8,400,000"]},
+          {"snapshot_id": "snap-g-arch03-quote", "uri": "https://press.fixture.invalid/articles/aurora-upgrade-check", "captured_at": "2026-12-11T00:17:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["8,400,000"]}
         ],
         "required_attempts": [
           {"rung": "live", "outcome": "failed", "failure_reason": "http_410_gone"},
           {"rung": "archive", "outcome": "partial", "fixture_id": "fix-g-arch03-toolbar"},
           {"rung": "secondary_quote", "outcome": "partial", "fixture_id": "fix-g-arch03-quote"}
         ],
-        "status": "unverified",
-        "evidence_level": "E1",
-        "settled_rung": "archive",
-        "group_summary": {
-          "article_count": 2,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 1,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": ["insufficient_evidence"],
-        "report_digest": "sha256:8588ae028a2758b1921dd76c3cb1ac63247e6509652d2a1f10a34e1e23fcec44",
-        "expected_timeline": ["snap-g-arch03-quote", "snap-g-arch03-toolbar"]
+        "report_digest": "sha256:d350af0d7a60655be6800f75f8bd38c4402f6c0af7bb8e2b22ef28e3ed2f3a64"
       }
     },
     {
@@ -435,40 +243,20 @@
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": false,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
+        "status": "verified", "evidence_level": "E3", "settled_rung": "official_mirror", "exit_code": 0,
+        "is_original_source": false, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 1, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": [],
+        "expected_timeline": ["snap-g-arch04-mirror", "snap-g-arch04-toolbar"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-arch04-mirror",
-            "uri": "https://mirror.aurora-fixture.invalid/announcements/2026-10-01-bridge",
-            "captured_at": "2026-12-11T00:20:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-10-02T04:00:00Z"]
-          }
+          {"snapshot_id": "snap-g-arch04-mirror", "uri": "https://mirror.aurora-fixture.invalid/announcements/2026-10-01-bridge", "captured_at": "2026-12-11T00:20:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["2026-10-02T04:00:00Z"]}
         ],
         "required_attempts": [
           {"rung": "official_mirror", "outcome": "selected", "fixture_id": "fix-g-arch04-mirror"},
           {"rung": "archive", "outcome": "skipped", "detail_contains": "settled_by:official_mirror"}
         ],
-        "status": "verified",
-        "evidence_level": "E3",
-        "settled_rung": "official_mirror",
-        "group_summary": {
-          "article_count": 1,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": [],
-        "report_digest": "sha256:6282ce78792083f36d9ac0756a43bbd6cfacf74e40e74d9eb1a4fe4aff7bc46a",
-        "expected_timeline": ["snap-g-arch04-mirror", "snap-g-arch04-toolbar"]
+        "report_digest": "sha256:575d5ab9f5e7eace836fe251bb60738ae1386bdf7e7d4c3e513376cb5300e81e"
       }
     },
     {
@@ -483,56 +271,22 @@
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": false,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
+        "status": "verified", "evidence_level": "E3", "settled_rung": "archive", "exit_code": 0,
+        "is_original_source": false, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 3, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 2, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": [],
+        "expected_timeline": ["snap-g-arch05-archive", "snap-g-arch05-rss", "snap-g-arch05-search"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-arch05-rss",
-            "uri": "https://aurora.fixture.invalid/security-feed.xml",
-            "captured_at": "2026-12-11T00:22:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["v2.4.1"]
-          },
-          {
-            "snapshot_id": "snap-g-arch05-search",
-            "uri": "https://search.fixture.invalid/search?q=aurora+v2.4.1",
-            "captured_at": "2026-12-11T00:23:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-09-18"]
-          },
-          {
-            "snapshot_id": "snap-g-arch05-archive",
-            "uri": "https://web.archive.fixture.invalid/web/20260918120000/https://aurora.fixture.invalid/announcements/2026-09-18-security",
-            "captured_at": "2026-12-11T00:24:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-09-18T12:00:00Z"]
-          }
+          {"snapshot_id": "snap-g-arch05-rss", "uri": "https://aurora.fixture.invalid/security-feed.xml", "captured_at": "2026-12-11T00:22:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["v2.4.1"]},
+          {"snapshot_id": "snap-g-arch05-search", "uri": "https://search.fixture.invalid/search?q=aurora+v2.4.1", "captured_at": "2026-12-11T00:23:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["2026-09-18"]},
+          {"snapshot_id": "snap-g-arch05-archive", "uri": "https://web.archive.fixture.invalid/web/20260918120000/https://aurora.fixture.invalid/announcements/2026-09-18-security", "captured_at": "2026-12-11T00:24:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["2026-09-18T12:00:00Z"]}
         ],
         "required_attempts": [
           {"rung": "index_cache", "outcome": "partial", "fixture_id": "fix-g-arch05-rss"},
           {"rung": "archive", "outcome": "selected", "fixture_id": "fix-g-arch05-archive"}
         ],
-        "status": "verified",
-        "evidence_level": "E3",
-        "settled_rung": "archive",
-        "group_summary": {
-          "article_count": 3,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 2,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": [],
-        "report_digest": "sha256:f698cfa492d84a420e21d1fd8f47a44b171c68a3185e9753abd32c3a5ddf5905",
-        "expected_timeline": ["snap-g-arch05-archive", "snap-g-arch05-rss", "snap-g-arch05-search"]
+        "report_digest": "sha256:05b1262ddc713475a42187c0adf7c36f833c61f34fc42e9213f8dca4b62b6365"
       }
     },
     {
@@ -543,69 +297,26 @@
       "bundle": "bundles/dup-01/bundle.json",
       "spec": {
         "claims": ["Independent telemetry confirms Aurora Protocol v2.4 activation on 2026-10-15."],
-        "target_urls": [
-          "https://aurora.fixture.invalid/announcements/2026-09-25-upgrade",
-          "https://validators.fixture.invalid/reports/aurora-independent-audit",
-          "https://aggregator.fixture.invalid/aurora-independent-audit"
-        ],
+        "target_urls": ["https://aurora.fixture.invalid/announcements/2026-09-25-upgrade", "https://validators.fixture.invalid/reports/aurora-independent-audit", "https://aggregator.fixture.invalid/aurora-independent-audit"],
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": false,
-        "min_supporting_evidence": 1,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
+        "status": "corroborated", "evidence_level": "E2", "settled_rung": "secondary_quote", "exit_code": 0,
+        "is_original_source": false, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 1, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 3, "independent_group_count": 2, "origin_group_count": 2, "same_origin_copy_count": 1, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": [],
+        "expected_timeline": ["snap-g-dup01-audit", "snap-g-dup01-press", "snap-g-dup01-repost", "snap-g-dup01-toolbar"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-dup01-toolbar",
-            "uri": "https://web.archive.fixture.invalid/web/20260925100000/https://aurora.fixture.invalid/announcements/2026-09-25-upgrade",
-            "captured_at": "2026-12-11T00:25:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["8,400,000"]
-          },
-          {
-            "snapshot_id": "snap-g-dup01-press",
-            "uri": "https://press.fixture.invalid/articles/aurora-upgrade-check",
-            "captured_at": "2026-12-11T00:26:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["8,400,000"]
-          },
-          {
-            "snapshot_id": "snap-g-dup01-audit",
-            "uri": "https://validators.fixture.invalid/reports/aurora-independent-audit",
-            "captured_at": "2026-12-11T00:27:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["Independent telemetry"]
-          }
+          {"snapshot_id": "snap-g-dup01-toolbar", "uri": "https://web.archive.fixture.invalid/web/20260925100000/https://aurora.fixture.invalid/announcements/2026-09-25-upgrade", "captured_at": "2026-12-11T00:25:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["8,400,000"]},
+          {"snapshot_id": "snap-g-dup01-press", "uri": "https://press.fixture.invalid/articles/aurora-upgrade-check", "captured_at": "2026-12-11T00:26:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["8,400,000"]},
+          {"snapshot_id": "snap-g-dup01-audit", "uri": "https://validators.fixture.invalid/reports/aurora-independent-audit", "captured_at": "2026-12-11T00:27:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["Independent telemetry"]}
         ],
         "required_attempts": [
           {"rung": "secondary_quote", "outcome": "selected", "fixture_id": "fix-g-dup01-audit"},
-          {
-            "rung": "secondary_quote",
-            "outcome": "skipped",
-            "fixture_id": "fix-g-dup01-repost",
-            "detail_contains": "deduplicated_same_origin:snap-g-dup01-audit"
-          }
+          {"rung": "secondary_quote", "outcome": "skipped", "fixture_id": "fix-g-dup01-repost", "detail_contains": "deduplicated_same_origin:snap-g-dup01-audit"}
         ],
-        "status": "corroborated",
-        "evidence_level": "E2",
-        "settled_rung": "secondary_quote",
-        "group_summary": {
-          "article_count": 3,
-          "independent_group_count": 2,
-          "origin_group_count": 2,
-          "same_origin_copy_count": 1,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": [],
-        "report_digest": "sha256:65b17a994b3042f0b292345497f6d147dc06d3424b43d2834aae9e51914f2c44",
-        "expected_timeline": ["snap-g-dup01-audit", "snap-g-dup01-press", "snap-g-dup01-repost", "snap-g-dup01-toolbar"]
+        "report_digest": "sha256:333d019030cfc6e8d74de85d1169d19982055437c16a1f012f611342188d32ba"
       }
     },
     {
@@ -616,57 +327,25 @@
       "bundle": "bundles/dup-02/bundle.json",
       "spec": {
         "claims": ["Aurora Protocol v2.5 upgrade activates on 2026-11-15T00:00:00Z at block 9,100,000."],
-        "target_urls": [
-          "https://aurora.fixture.invalid/announcements/2026-11-01-v25",
-          "https://aurora.fixture.invalid/announcements/2026-11-01-v25?utm_medium=email",
-          "https://mirror.aurora-fixture.invalid/announcements/2026-11-01-v25",
-          "https://wire.fixture.invalid/reposts/aurora-v25"
-        ],
+        "target_urls": ["https://aurora.fixture.invalid/announcements/2026-11-01-v25", "https://aurora.fixture.invalid/announcements/2026-11-01-v25?utm_medium=email", "https://mirror.aurora-fixture.invalid/announcements/2026-11-01-v25", "https://wire.fixture.invalid/reposts/aurora-v25"],
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": true,
-        "conclusion_settled": true,
-        "is_original_source": true,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
+        "status": "verified", "evidence_level": "E3", "settled_rung": "live", "exit_code": 0,
+        "is_original_source": true, "conclusion_affirmative": true, "conclusion_settled": true,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 2, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 1, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": [],
+        "expected_timeline": ["snap-g-dup02-mirror", "snap-g-dup02-origin", "snap-g-dup02-update", "snap-g-dup02-wire"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-dup02-origin",
-            "uri": "https://aurora.fixture.invalid/announcements/2026-11-01-v25",
-            "captured_at": "2026-12-11T00:29:00Z",
-            "stance": "supporting",
-            "is_original_source": true,
-            "excerpt_contains": ["9,100,000"]
-          },
-          {
-            "snapshot_id": "snap-g-dup02-update",
-            "uri": "https://aurora.fixture.invalid/announcements/2026-11-01-v25?utm_medium=email",
-            "captured_at": "2026-12-11T00:30:00Z",
-            "stance": "supporting",
-            "is_original_source": true,
-            "excerpt_contains": ["v2.5.1"]
-          }
+          {"snapshot_id": "snap-g-dup02-origin", "uri": "https://aurora.fixture.invalid/announcements/2026-11-01-v25", "captured_at": "2026-12-11T00:29:00Z", "stance": "supporting", "is_original_source": true, "excerpt_contains": ["9,100,000"]},
+          {"snapshot_id": "snap-g-dup02-update", "uri": "https://aurora.fixture.invalid/announcements/2026-11-01-v25?utm_medium=email", "captured_at": "2026-12-11T00:30:00Z", "stance": "supporting", "is_original_source": true, "excerpt_contains": ["v2.5.1"]}
         ],
         "required_attempts": [
           {"rung": "official_mirror", "outcome": "skipped", "detail_contains": "settled_by:live"},
           {"rung": "secondary_quote", "outcome": "skipped", "detail_contains": "settled_by:live"}
         ],
-        "status": "verified",
-        "evidence_level": "E3",
-        "settled_rung": "live",
-        "group_summary": {
-          "article_count": 2,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 1,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": [],
-        "report_digest": "sha256:51c83c187c48b3b204fbb3a5e6a21b62bed27e365514c39a8b5d8eefffbbb82d",
-        "expected_timeline": ["snap-g-dup02-mirror", "snap-g-dup02-origin", "snap-g-dup02-update", "snap-g-dup02-wire"]
+        "report_digest": "sha256:ff277a8340bee4b1d32e9723bb6115c20ad2097a4981a8e2cda05062da23eeaa"
       }
     },
     {
@@ -677,61 +356,25 @@
       "bundle": "bundles/dup-03/bundle.json",
       "spec": {
         "claims": ["The Aurora Protocol v2.4 upgrade activates on 2026-10-15T00:00:00Z at block 8,400,000."],
-        "target_urls": [
-          "https://press.fixture.invalid/articles/aurora-upgrade-analysis",
-          "https://wire-a.fixture.invalid/reposts/aurora-upgrade",
-          "https://wire-b.fixture.invalid/reposts/aurora-upgrade"
-        ],
+        "target_urls": ["https://press.fixture.invalid/articles/aurora-upgrade-analysis", "https://wire-a.fixture.invalid/reposts/aurora-upgrade", "https://wire-b.fixture.invalid/reposts/aurora-upgrade"],
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": false,
-        "conclusion_settled": false,
-        "is_original_source": false,
-        "min_supporting_evidence": 1,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
-        "required_citations": [
-          {
-            "snapshot_id": "snap-g-dup03-press",
-            "uri": "https://press.fixture.invalid/articles/aurora-upgrade-analysis",
-            "captured_at": "2026-12-11T00:33:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["8,400,000"]
-          },
-          {
-            "snapshot_id": "snap-g-dup03-wire-a",
-            "uri": "https://wire-a.fixture.invalid/reposts/aurora-upgrade",
-            "captured_at": "2026-12-11T00:34:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["8,400,000"]
-          },
-          {
-            "snapshot_id": "snap-g-dup03-wire-b",
-            "uri": "https://wire-b.fixture.invalid/reposts/aurora-upgrade",
-            "captured_at": "2026-12-11T00:35:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["8,400,000"]
-          }
-        ],
-        "required_attempts": [{"rung": "secondary_quote", "outcome": "partial", "fixture_id": "fix-g-dup03-wire-b"}],
-        "status": "unverified",
-        "evidence_level": "E1",
-        "settled_rung": "secondary_quote",
-        "group_summary": {
-          "article_count": 3,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 2,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
+        "status": "unverified", "evidence_level": "E1", "settled_rung": "secondary_quote", "exit_code": 0,
+        "is_original_source": false, "conclusion_affirmative": false, "conclusion_settled": false,
+        "min_supporting_evidence": 1, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 3, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 2, "contradicting_group_count": 0, "unknown_group_count": 0},
         "unknown_reasons": ["insufficient_evidence"],
-        "report_digest": "sha256:c277732e6072168dbf801b79a01582c338571e07928dc9cdcc9a8f570397470c",
-        "expected_timeline": ["snap-g-dup03-press", "snap-g-dup03-wire-a", "snap-g-dup03-wire-b"]
+        "expected_timeline": ["snap-g-dup03-press", "snap-g-dup03-wire-a", "snap-g-dup03-wire-b"],
+        "required_citations": [
+          {"snapshot_id": "snap-g-dup03-press", "uri": "https://press.fixture.invalid/articles/aurora-upgrade-analysis", "captured_at": "2026-12-11T00:33:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["8,400,000"]},
+          {"snapshot_id": "snap-g-dup03-wire-a", "uri": "https://wire-a.fixture.invalid/reposts/aurora-upgrade", "captured_at": "2026-12-11T00:34:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["8,400,000"]},
+          {"snapshot_id": "snap-g-dup03-wire-b", "uri": "https://wire-b.fixture.invalid/reposts/aurora-upgrade", "captured_at": "2026-12-11T00:35:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["8,400,000"]}
+        ],
+        "required_attempts": [
+          {"rung": "secondary_quote", "outcome": "partial", "fixture_id": "fix-g-dup03-wire-b"}
+        ],
+        "report_digest": "sha256:8200ed4a4d27aef89acc320fa18fee0703ce4c4391334a15e691e2c937b142d4"
       }
     },
     {
@@ -742,68 +385,26 @@
       "bundle": "bundles/contra-01/bundle.json",
       "spec": {
         "claims": ["Aurora draft schedule activates on 2026-10-15."],
-        "target_urls": [
-          "https://aurora.fixture.invalid/announcements/2026-09-10-draft",
-          "https://critique.fixture.invalid/articles/aurora-draft-nov"
-        ],
+        "target_urls": ["https://aurora.fixture.invalid/announcements/2026-09-10-draft", "https://critique.fixture.invalid/articles/aurora-draft-nov"],
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": false,
-        "conclusion_settled": false,
-        "is_original_source": false,
-        "min_supporting_evidence": 1,
-        "min_contradicting_evidence": 1,
-        "exit_code": 3,
+        "status": "unresolved", "evidence_level": "E1", "settled_rung": "unresolved", "exit_code": 3,
+        "is_original_source": false, "conclusion_affirmative": false, "conclusion_settled": false,
+        "min_supporting_evidence": 1, "min_contradicting_evidence": 1,
+        "group_summary": {"article_count": 3, "independent_group_count": 1, "origin_group_count": 2, "same_origin_copy_count": 1, "contradicting_group_count": 1, "unknown_group_count": 0},
+        "unknown_reasons": ["unresolved_contradiction"],
+        "expected_timeline": ["snap-g-contra01-quote-a", "snap-g-contra01-quote-b", "snap-g-contra01-search"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-contra01-search",
-            "uri": "https://search.fixture.invalid/search?q=aurora+draft",
-            "captured_at": "2026-12-11T00:37:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-10-15"]
-          },
-          {
-            "snapshot_id": "snap-g-contra01-quote-a",
-            "uri": "https://press.fixture.invalid/articles/aurora-draft-oct",
-            "captured_at": "2026-12-11T00:38:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-10-15T00:00:00Z"]
-          },
-          {
-            "snapshot_id": "snap-g-contra01-quote-b",
-            "uri": "https://critique.fixture.invalid/articles/aurora-draft-nov",
-            "captured_at": "2026-12-11T00:39:00Z",
-            "stance": "contradicting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-11-01T00:00:00Z"]
-          }
+          {"snapshot_id": "snap-g-contra01-search", "uri": "https://search.fixture.invalid/search?q=aurora+draft", "captured_at": "2026-12-11T00:37:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["2026-10-15"]},
+          {"snapshot_id": "snap-g-contra01-quote-a", "uri": "https://press.fixture.invalid/articles/aurora-draft-oct", "captured_at": "2026-12-11T00:38:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["2026-10-15T00:00:00Z"]},
+          {"snapshot_id": "snap-g-contra01-quote-b", "uri": "https://critique.fixture.invalid/articles/aurora-draft-nov", "captured_at": "2026-12-11T00:39:00Z", "stance": "contradicting", "is_original_source": false, "excerpt_contains": ["2026-11-01T00:00:00Z"]}
         ],
         "required_attempts": [
           {"rung": "live", "outcome": "failed", "failure_reason": "http_404_not_found"},
-          {
-            "rung": "secondary_quote",
-            "outcome": "partial",
-            "fixture_id": "fix-g-contra01-quote-b",
-            "detail_contains": "contradicts recovered source group"
-          }
+          {"rung": "secondary_quote", "outcome": "partial", "fixture_id": "fix-g-contra01-quote-b", "detail_contains": "contradicts recovered source group"}
         ],
-        "status": "unresolved",
-        "evidence_level": "E1",
-        "settled_rung": "unresolved",
-        "group_summary": {
-          "article_count": 3,
-          "independent_group_count": 1,
-          "origin_group_count": 2,
-          "same_origin_copy_count": 1,
-          "contradicting_group_count": 1,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": ["unresolved_contradiction"],
-        "report_digest": "sha256:e509916e48cb0c1ea13a867be0a2f24efa512d0d8b729a665930543e19b825d5",
-        "expected_timeline": ["snap-g-contra01-quote-a", "snap-g-contra01-quote-b", "snap-g-contra01-search"]
+        "report_digest": "sha256:4834092317b869d9c6a3084e64cd97bb7bc0a4e993870b144828c2fe2c8eb6a0"
       }
     },
     {
@@ -818,52 +419,20 @@
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": false,
-        "conclusion_settled": false,
-        "is_original_source": true,
-        "min_supporting_evidence": 1,
-        "min_contradicting_evidence": 1,
-        "exit_code": 3,
+        "status": "unresolved", "evidence_level": "E3", "settled_rung": "unresolved", "exit_code": 3,
+        "is_original_source": true, "conclusion_affirmative": false, "conclusion_settled": false,
+        "min_supporting_evidence": 1, "min_contradicting_evidence": 1,
+        "group_summary": {"article_count": 2, "independent_group_count": 1, "origin_group_count": 2, "same_origin_copy_count": 0, "contradicting_group_count": 1, "unknown_group_count": 0},
+        "unknown_reasons": ["unresolved_contradiction"],
+        "expected_timeline": ["snap-g-contra02-critique", "snap-g-contra02-live"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-contra02-live",
-            "uri": "https://aurora.fixture.invalid/announcements/2026-11-01-v25",
-            "captured_at": "2026-12-11T00:40:00Z",
-            "stance": "supporting",
-            "is_original_source": true,
-            "excerpt_contains": ["2026-11-15T00:00:00Z"]
-          },
-          {
-            "snapshot_id": "snap-g-contra02-critique",
-            "uri": "https://critique.fixture.invalid/aurora-v25-delay",
-            "captured_at": "2026-12-11T00:41:00Z",
-            "stance": "contradicting",
-            "is_original_source": false,
-            "excerpt_contains": ["December 2026"]
-          }
+          {"snapshot_id": "snap-g-contra02-live", "uri": "https://aurora.fixture.invalid/announcements/2026-11-01-v25", "captured_at": "2026-12-11T00:40:00Z", "stance": "supporting", "is_original_source": true, "excerpt_contains": ["2026-11-15T00:00:00Z"]},
+          {"snapshot_id": "snap-g-contra02-critique", "uri": "https://critique.fixture.invalid/aurora-v25-delay", "captured_at": "2026-12-11T00:41:00Z", "stance": "contradicting", "is_original_source": false, "excerpt_contains": ["December 2026"]}
         ],
         "required_attempts": [
-          {
-            "rung": "secondary_quote",
-            "outcome": "partial",
-            "fixture_id": "fix-g-contra02-critique",
-            "detail_contains": "contradicts recovered source group"
-          }
+          {"rung": "secondary_quote", "outcome": "partial", "fixture_id": "fix-g-contra02-critique", "detail_contains": "contradicts recovered source group"}
         ],
-        "status": "unresolved",
-        "evidence_level": "E3",
-        "settled_rung": "unresolved",
-        "group_summary": {
-          "article_count": 2,
-          "independent_group_count": 1,
-          "origin_group_count": 2,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 1,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": ["unresolved_contradiction"],
-        "report_digest": "sha256:b0b66ed0d8a46a09984936a96b559ad793070bf0f34ef63a21c0800da5ab2f22",
-        "expected_timeline": ["snap-g-contra02-critique", "snap-g-contra02-live"]
+        "report_digest": "sha256:b05f1462c21c3e342b1f9aab689d728e6347cdd0b301790f03dffe72fb213160"
       }
     },
     {
@@ -874,69 +443,26 @@
       "bundle": "bundles/contra-03/bundle.json",
       "spec": {
         "claims": ["Aurora draft activates on 2026-10-15."],
-        "target_urls": [
-          "https://desk-a.fixture.invalid/articles/aurora-draft",
-          "https://desk-b.fixture.invalid/articles/aurora-draft",
-          "https://desk-c.fixture.invalid/articles/aurora-delay"
-        ],
+        "target_urls": ["https://desk-a.fixture.invalid/articles/aurora-draft", "https://desk-b.fixture.invalid/articles/aurora-draft", "https://desk-c.fixture.invalid/articles/aurora-delay"],
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": false,
-        "conclusion_settled": false,
-        "is_original_source": false,
-        "min_supporting_evidence": 1,
-        "min_contradicting_evidence": 1,
-        "exit_code": 3,
+        "status": "unresolved", "evidence_level": "E2", "settled_rung": "unresolved", "exit_code": 3,
+        "is_original_source": false, "conclusion_affirmative": false, "conclusion_settled": false,
+        "min_supporting_evidence": 1, "min_contradicting_evidence": 1,
+        "group_summary": {"article_count": 3, "independent_group_count": 2, "origin_group_count": 3, "same_origin_copy_count": 0, "contradicting_group_count": 1, "unknown_group_count": 0},
+        "unknown_reasons": ["unresolved_contradiction"],
+        "expected_timeline": ["snap-g-contra03-a", "snap-g-contra03-b", "snap-g-contra03-c"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-contra03-a",
-            "uri": "https://desk-a.fixture.invalid/articles/aurora-draft",
-            "captured_at": "2026-12-11T00:42:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-10-15T00:00:00Z"]
-          },
-          {
-            "snapshot_id": "snap-g-contra03-b",
-            "uri": "https://desk-b.fixture.invalid/articles/aurora-draft",
-            "captured_at": "2026-12-11T00:43:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-10-15T00:00:00Z"]
-          },
-          {
-            "snapshot_id": "snap-g-contra03-c",
-            "uri": "https://desk-c.fixture.invalid/articles/aurora-delay",
-            "captured_at": "2026-12-11T00:44:00Z",
-            "stance": "contradicting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-12-01T00:00:00Z"]
-          }
+          {"snapshot_id": "snap-g-contra03-a", "uri": "https://desk-a.fixture.invalid/articles/aurora-draft", "captured_at": "2026-12-11T00:42:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["2026-10-15T00:00:00Z"]},
+          {"snapshot_id": "snap-g-contra03-b", "uri": "https://desk-b.fixture.invalid/articles/aurora-draft", "captured_at": "2026-12-11T00:43:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["2026-10-15T00:00:00Z"]},
+          {"snapshot_id": "snap-g-contra03-c", "uri": "https://desk-c.fixture.invalid/articles/aurora-delay", "captured_at": "2026-12-11T00:44:00Z", "stance": "contradicting", "is_original_source": false, "excerpt_contains": ["2026-12-01T00:00:00Z"]}
         ],
         "required_attempts": [
           {"rung": "secondary_quote", "outcome": "selected", "fixture_id": "fix-g-contra03-b"},
-          {
-            "rung": "secondary_quote",
-            "outcome": "partial",
-            "fixture_id": "fix-g-contra03-c",
-            "detail_contains": "contradicts corroborated source group"
-          }
+          {"rung": "secondary_quote", "outcome": "partial", "fixture_id": "fix-g-contra03-c", "detail_contains": "contradicts corroborated source group"}
         ],
-        "status": "unresolved",
-        "evidence_level": "E2",
-        "settled_rung": "unresolved",
-        "group_summary": {
-          "article_count": 3,
-          "independent_group_count": 2,
-          "origin_group_count": 3,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 1,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": ["unresolved_contradiction"],
-        "report_digest": "sha256:a2d9763d5dfd7876fa6421c00748af961d355d23f466586cfce4ba6262771ea7",
-        "expected_timeline": ["snap-g-contra03-a", "snap-g-contra03-b", "snap-g-contra03-c"]
+        "report_digest": "sha256:345dbaed5e64ab614558b2bf470a23f8a10df20518b68131ab9526e30117ff6a"
       }
     },
     {
@@ -951,44 +477,19 @@
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": false,
-        "conclusion_settled": false,
-        "is_original_source": false,
-        "min_supporting_evidence": 1,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
+        "status": "unverified", "evidence_level": "E1", "settled_rung": "secondary_quote", "exit_code": 0,
+        "is_original_source": false, "conclusion_affirmative": false, "conclusion_settled": false,
+        "min_supporting_evidence": 1, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 1, "independent_group_count": 1, "origin_group_count": 1, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": ["insufficient_evidence"],
+        "expected_timeline": ["snap-g-insuf01-audit"],
         "required_citations": [
-          {
-            "snapshot_id": "snap-g-insuf01-audit",
-            "uri": "https://validators.fixture.invalid/reports/aurora-independent-audit",
-            "captured_at": "2026-12-11T00:45:00Z",
-            "stance": "supporting",
-            "is_original_source": false,
-            "excerpt_contains": ["2026-10-15T00:00:00Z"]
-          }
+          {"snapshot_id": "snap-g-insuf01-audit", "uri": "https://validators.fixture.invalid/reports/aurora-independent-audit", "captured_at": "2026-12-11T00:45:00Z", "stance": "supporting", "is_original_source": false, "excerpt_contains": ["2026-10-15T00:00:00Z"]}
         ],
         "required_attempts": [
-          {
-            "rung": "secondary_quote",
-            "outcome": "partial",
-            "fixture_id": "fix-g-insuf01-audit",
-            "detail_contains": "single secondary quotation"
-          }
+          {"rung": "secondary_quote", "outcome": "partial", "fixture_id": "fix-g-insuf01-audit", "detail_contains": "single secondary quotation"}
         ],
-        "status": "unverified",
-        "evidence_level": "E1",
-        "settled_rung": "secondary_quote",
-        "group_summary": {
-          "article_count": 1,
-          "independent_group_count": 1,
-          "origin_group_count": 1,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": ["insufficient_evidence"],
-        "report_digest": "sha256:cae732e3eea00634db4b83a1def57d92d632ab1b5d2a97b16d84c655bdc3c8bf",
-        "expected_timeline": ["snap-g-insuf01-audit"]
+        "report_digest": "sha256:8b6925cb244ccf4dcf22e749522dbc54ca9c7cead4dd54db7583cd473067dc8a"
       }
     },
     {
@@ -1003,38 +504,20 @@
         "fail_on_unresolved": true,
         "subject": "Aurora v3.0 roadmap"
       },
-      "inferences": [
-        {
-          "claim_index": 0,
-          "rationale": "Extrapolated from v2.3-to-v2.4 nine-month cadence; no official v3.0 announcement captured."
-        }
-      ],
+      "inferences": [{"claim_index": 0, "rationale": "Extrapolated from v2.3-to-v2.4 nine-month cadence; no official v3.0 announcement captured."}],
       "expected": {
-        "conclusion_affirmative": false,
-        "conclusion_settled": false,
-        "is_original_source": false,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 0,
+        "status": "unverified", "evidence_level": "E0", "settled_rung": "inference", "exit_code": 0,
+        "is_original_source": false, "conclusion_affirmative": false, "conclusion_settled": false,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 0, "independent_group_count": 0, "origin_group_count": 0, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": ["no_captured_source"],
+        "expected_timeline": [],
         "required_citations": [],
         "required_attempts": [
           {"rung": "inference", "outcome": "selected", "detail_contains": "nine-month cadence"},
           {"rung": "unresolved", "outcome": "skipped", "detail_contains": "evidence_recovered:E0"}
         ],
-        "status": "unverified",
-        "evidence_level": "E0",
-        "settled_rung": "inference",
-        "group_summary": {
-          "article_count": 0,
-          "independent_group_count": 0,
-          "origin_group_count": 0,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": ["no_captured_source"],
-        "report_digest": "sha256:bb39ca007c390bf868fef5d796110a73bcef80194089a9fbd095649a8c1d1595",
-        "expected_timeline": []
+        "report_digest": "sha256:63334df68ad4feb3548cbbf93f4a65915098434ebe8157d2b5f75bc778be1128"
       }
     },
     {
@@ -1049,32 +532,19 @@
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": false,
-        "conclusion_settled": false,
-        "is_original_source": false,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 3,
+        "status": "unresolved", "evidence_level": "", "settled_rung": "unresolved", "exit_code": 3,
+        "is_original_source": false, "conclusion_affirmative": false, "conclusion_settled": false,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 0, "independent_group_count": 0, "origin_group_count": 0, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": ["no_evidence", "unresolved_source"],
+        "expected_timeline": [],
         "required_citations": [],
         "required_attempts": [
           {"rung": "live", "outcome": "failed", "failure_reason": "no_candidate"},
           {"rung": "inference", "outcome": "failed", "failure_reason": "no_inference_available"},
           {"rung": "unresolved", "outcome": "failed", "failure_reason": "no_source_found"}
         ],
-        "status": "unresolved",
-        "evidence_level": "",
-        "settled_rung": "unresolved",
-        "group_summary": {
-          "article_count": 0,
-          "independent_group_count": 0,
-          "origin_group_count": 0,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": ["no_evidence", "unresolved_source"],
-        "report_digest": "sha256:6892657c2b0197d6bcbee87847c042d3d0b9429995a06967669f69b18a365dc9",
-        "expected_timeline": []
+        "report_digest": "sha256:27d73c6f0da3ecc51411473e980c0c520ec86e01ccab6343055edc9472aa3d62"
       }
     },
     {
@@ -1089,38 +559,20 @@
         "fail_on_unresolved": true
       },
       "expected": {
-        "conclusion_affirmative": false,
-        "conclusion_settled": false,
-        "is_original_source": false,
-        "min_supporting_evidence": 0,
-        "min_contradicting_evidence": 0,
-        "exit_code": 3,
+        "status": "unresolved", "evidence_level": "E0", "settled_rung": "unresolved", "exit_code": 3,
+        "is_original_source": false, "conclusion_affirmative": false, "conclusion_settled": false,
+        "min_supporting_evidence": 0, "min_contradicting_evidence": 0,
+        "group_summary": {"article_count": 0, "independent_group_count": 0, "origin_group_count": 0, "same_origin_copy_count": 0, "contradicting_group_count": 0, "unknown_group_count": 0},
+        "unknown_reasons": ["no_captured_source", "unresolved_source"],
+        "expected_timeline": [],
         "required_citations": [],
         "required_attempts": [
           {"rung": "live", "outcome": "failed", "failure_reason": "http_404_not_found"},
-          {
-            "rung": "unresolved",
-            "outcome": "selected",
-            "fixture_id": "fix-g-unres02-gone",
-            "failure_reason": "http_404_not_found"
-          }
+          {"rung": "unresolved", "outcome": "selected", "fixture_id": "fix-g-unres02-gone", "failure_reason": "http_404_not_found"}
         ],
-        "status": "unresolved",
-        "evidence_level": "E0",
-        "settled_rung": "unresolved",
-        "group_summary": {
-          "article_count": 0,
-          "independent_group_count": 0,
-          "origin_group_count": 0,
-          "same_origin_copy_count": 0,
-          "contradicting_group_count": 0,
-          "unknown_group_count": 0
-        },
-        "unknown_reasons": ["no_captured_source", "unresolved_source"],
-        "report_digest": "sha256:5592c38e929cb609b78a347347a6cd91c764bc6ab353ea535b49a150d160ece8",
-        "expected_timeline": []
+        "report_digest": "sha256:a2193e0fdd6afdd5d1ff8813d94691645822f5be146b0781d1770fe24a11a7be"
       }
     }
   ],
-  "golden_set_digest": "sha256:702b7e8057745134e832345164ba9f4c103310da5ff3ff6f690f73c98ecae043"
+  "golden_set_digest": "sha256:9db5b9edfb48ebf9f7ae8e4e242cd170cef5ddd81ac00c49b58f335b0d2afb10"
 }

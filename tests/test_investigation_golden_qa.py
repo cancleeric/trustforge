@@ -10,6 +10,7 @@ auditors, and the operator runbook's fixed CLI commands.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,13 +35,16 @@ from trustforge.investigation_golden_qa import (
     MIN_CITATION_VALIDITY,
     QA_JSON_FILENAME,
     QA_MARKDOWN_FILENAME,
+    GoldenSetManifest,
     InvestigationGoldenQAError,
+    _execute_case,
     audit_citations,
     audit_original_source_mislabels,
     audit_timeline_closure,
     audit_unsupported_affirmatives,
     compute_golden_set_digest,
     load_golden_manifest,
+    main as qa_main,
     render_qa_markdown,
     run_golden_qa,
     write_qa_evidence,
@@ -51,16 +56,18 @@ from trustforge.investigation_recovery import (
     recover_with_providers,
 )
 from trustforge.investigation_report import build_report_from_recovery
-from trustforge.investigation_report_models import UNKNOWN_REASONS
+from trustforge.investigation_report_models import UNKNOWN_REASONS, UnknownItem
+from trustforge.safe_fs import write_atomic
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIXTURE_DIR = ROOT / "tests" / "fixtures" / "investigation"
 GOLDEN_MANIFEST = FIXTURE_DIR / "golden_set_v1" / "manifest.json"
 SRC_QA = ROOT / "src" / "trustforge" / "investigation_golden_qa.py"
+SRC_AUDIT = ROOT / "src" / "trustforge" / "investigation_golden_audit.py"
 SCRIPT_QA = ROOT / "scripts" / "run_investigation_golden_qa.py"
 OPERATOR_GUIDE = ROOT / "docs" / "runbooks" / "INVESTIGATION-MODE-OPERATOR-GUIDE.md"
 I3_BUNDLE = FIXTURE_DIR / "recovery_fixtures_v1.json"
-AS_OF = "2026-12-11T00:00:00Z"
+AS_OF = "2026-12-11T01:00:00Z"
 
 EXPECTED_CASE_IDS = (
     "live-01", "live-02", "live-03", "live-04", "live-05",
@@ -410,7 +417,8 @@ def test_audit_citations_detects_missing_bundle_out_of_scope_and_dropped_require
     tl_bad = audit_citations(claim, bundle=bundle, fixture_by_sid=fixture_by_sid, expected=case.expected, timeline_by_sid=tampered_timeline)
     assert any("timeline_hash_or_group_mismatch" in c.failures and not c.valid for c in tl_bad)
     tl_missing = audit_citations(claim, bundle=bundle, fixture_by_sid=fixture_by_sid, expected=case.expected, timeline_by_sid={})
-    assert any("snapshot_missing_from_timeline" in c.failures and not c.exists_in_bundle for c in tl_missing)
+    assert any("snapshot_missing_from_timeline" in c.failures and not c.valid for c in tl_missing)
+    assert all(c.exists_in_bundle and not c.exists_in_timeline for c in tl_missing)
 
     extra_req = {
         **case.expected,
@@ -545,8 +553,11 @@ def test_operator_guide_covers_required_topics_and_five_fixed_cli_commands() -> 
         "Known limitations", "PYTHONHASHSEED", "run_investigation_golden_qa.py",
         "Release checklist", "URL", "Python API", "ML clustering",
         "ClaimTarget", "同源閉包", "write_atomic", "交錯", "read_regular_file",
+        "exists_in_timeline", "2026-12-11T01:00:00Z",
     ):
         assert token in text, f"operator guide missing {token!r}"
+    assert "/Users/yinghaowang" not in text
+    assert "2026-12-11T00:00:00Z" not in text
 
     # Extract fenced bash blocks tagged `# fixed-case:N` / `# multi-claim-example` and run them.
     lines = text.splitlines()
@@ -564,15 +575,262 @@ def test_operator_guide_covers_required_topics_and_five_fixed_cli_commands() -> 
             commands.append((tag, block))
         idx += 1
     assert [tag for tag, _ in commands] == [
-        "fixed-case:1", "fixed-case:2", "fixed-case:3", "fixed-case:4", "fixed-case:5", "multi-claim-example",
+        "fixed-case:1", "fixed-case:2", "fixed-case:3", "fixed-case:4",
+        "fixed-case:5a", "fixed-case:5b", "multi-claim-example",
     ]
 
     env = _subprocess_env()
     for tag, block in commands:
+        assert len(block) > 0 and sum("trustforge.cli investigate" in ln for ln in block) == 1
         script = "\n".join(block)
         res = subprocess.run(
             ["/bin/bash", "-c", script], cwd=str(ROOT), env=env,
             capture_output=True, text=True, timeout=60,
         )
-        expected_rc = 3 if tag in ("fixed-case:4", "fixed-case:5", "multi-claim-example") else 0
+        expected_rc = 3 if tag in ("fixed-case:4", "fixed-case:5b", "multi-claim-example") else 0
         assert res.returncode == expected_rc, f"{tag} rc={res.returncode}\n{res.stdout}\n{res.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# Review findings R1/R2/adversarial: regression tests for each fixed bug
+# ---------------------------------------------------------------------------
+
+
+def _build_case_doc(manifest, case_id: str):
+    case = _load_case(manifest, case_id)
+    bp = manifest.resolve_bundle(case)
+    bundle = load_fixture_bundle(bp) if bp is not None else None
+    doc = build_report(case.build_spec(bundle_path=bp, as_of=AS_OF, out_dir=pathlib.Path("unused")), bundle=bundle)
+    fx_map = {f.snapshot.snapshot_id: f for f in bundle.fixtures if f.snapshot is not None} if bundle else {}
+    return case, bundle, doc, fx_map
+
+
+def test_finding1_audit_timeline_closure_cross_scope_relation_and_three_branches() -> None:
+    from trustforge.investigation_contract import SourceRelation
+
+    base = load_fixture_bundle(I3_BUNDLE)
+    draft_url = "https://aurora.fixture.invalid/announcements/2026-09-10-draft"
+    cross = SourceRelation(
+        relation_id="rel-test-cross-scope", from_snapshot="snap-rec-draft-search",
+        to_snapshot="snap-rec-draft-quote-b", relation="same_source_group",
+        independence="same_entity", note="Out-of-scope endpoint must be ignored, not crash.",
+    )
+    bundle = replace(base, relations=(*base.relations, cross))
+    doc = build_report(InvestigationSpec(claims=("Aurora draft?",), target_urls=(draft_url,), as_of=AS_OF), bundle=bundle)
+    assert audit_timeline_closure(doc, bundle, (draft_url,)) == ()
+
+    # Branch 1: timeline_missing_cited (drop cited search snapshot from timeline).
+    t1 = tuple(t for t in doc.timeline if t.snapshot_id != "snap-rec-draft-search")
+    d1 = replace(doc, timeline=t1, summary=replace(doc.summary, snapshot_count=1, article_count=1, same_origin_copy_count=0))
+    assert any(v.startswith("timeline_missing_cited:") for v in audit_timeline_closure(d1, bundle, (draft_url,)))
+
+    # Branch 2: timeline_unrelated_snapshots (inject out-of-scope toolbar quote).
+    extra = next(t for t in build_report(
+        InvestigationSpec(claims=("x",), target_urls=("https://aurora.fixture.invalid/announcements/2026-09-25-upgrade",), as_of=AS_OF),
+        bundle=base,
+    ).timeline if t.snapshot_id == "snap-rec-toolbar-quote")
+    t2 = tuple(sorted((*doc.timeline, extra), key=lambda t: t.sort_key))
+    d2 = SimpleNamespace(claims=doc.claims, timeline=t2, effective_relations=doc.effective_relations)
+    assert any(v.startswith("timeline_unrelated_snapshots:") for v in audit_timeline_closure(d2, bundle, (draft_url,)))
+
+    # Branch 3: timeline_missing_same_origin_closure (drop skipped archive from mirror closure).
+    legacy_url = "https://aurora.fixture.invalid/announcements/2026-08-01-legacy-notice"
+    ldoc = build_report(InvestigationSpec(claims=("Legacy?",), target_urls=(legacy_url,), as_of=AS_OF), bundle=base)
+    assert audit_timeline_closure(ldoc, base, (legacy_url,)) == ()
+    t3 = tuple(t for t in ldoc.timeline if t.snapshot_id != "snap-rec-legacy-archive")
+    d3 = replace(ldoc, timeline=t3, summary=replace(ldoc.summary, snapshot_count=1, article_count=1, same_origin_copy_count=0))
+    assert any(v.startswith("timeline_missing_same_origin_closure:") for v in audit_timeline_closure(d3, base, (legacy_url,)))
+
+
+def test_finding2_python_api_path_matches_i6_scoping_and_enriches_410_anchor(tmp_path: pathlib.Path) -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    arch01 = _load_case(manifest, "arch-01")
+    bundle = load_fixture_bundle(manifest.resolve_bundle(arch01))
+    api_case = replace(arch01, reproductions=({
+        "claim_index": 0, "reproduced_from": sha256_digest(b"arch01-mirror-replay"),
+        "snapshot_ids": ["snap-g-arch01-mirror"],
+        "note": "Replayed legacy v1.9 maintenance schedule from mirrored notice.",
+    },))
+    doc, _, _, path, parity = _execute_case(manifest, api_case, work_root=tmp_path)
+    assert path == "python_api" and not parity
+    cli_doc = build_report(arch01.build_spec(bundle_path=manifest.resolve_bundle(arch01), as_of=AS_OF, out_dir=tmp_path / "c"), bundle=bundle)
+    key = lambda a: (a.rung, a.outcome, a.fixture_id)
+    api_map = {key(a): (a.requested_url, a.retrieved_at) for a in doc.claims[0].recovery.attempts}
+    cli_map = {key(a): (a.requested_url, a.retrieved_at) for a in cli_doc.claims[0].recovery.attempts}
+    assert api_map == cli_map
+    live_fail = next(a for a in doc.claims[0].recovery.attempts if a.rung == "live")
+    assert live_fail.requested_url == "https://aurora.fixture.invalid/announcements/2026-08-01-legacy-notice"
+    assert live_fail.retrieved_at == "2026-12-11T00:10:00Z"
+
+    # _verbatim_covers_scope=False branch (uppercase host + fragment) also matches I6.
+    live02 = _load_case(manifest, "live-02")
+    b2 = load_fixture_bundle(manifest.resolve_bundle(live02))
+    api2 = replace(live02, reproductions=({
+        "claim_index": 0, "reproduced_from": sha256_digest(b"live02-replay"),
+        "snapshot_ids": ["snap-g-live02-origin"], "note": "Replay v2.5 activation state.",
+    },))
+    d2, _, _, _, _ = _execute_case(manifest, api2, work_root=tmp_path / "n")
+    c2 = build_report(live02.build_spec(bundle_path=manifest.resolve_bundle(live02), as_of=AS_OF, out_dir=tmp_path / "nc"), bundle=b2)
+    assert d2.claims[0].recovery.target_urls == c2.claims[0].recovery.target_urls
+    assert {key(a) for a in d2.claims[0].recovery.attempts} == {key(a) for a in c2.claims[0].recovery.attempts}
+
+
+def test_finding3_audit_citations_unlisted_keywords_uri_and_captured_at() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    case, bundle, doc, fx_map = _build_case_doc(manifest, "live-01")
+    claim = doc.claims[0]
+    tl_map = {t.snapshot_id: t for t in doc.timeline}
+    cit0 = case.expected["required_citations"][0]
+
+    raw = json.loads(GOLDEN_MANIFEST.read_text(encoding="utf-8"))
+    raw["cases"][0]["expected"]["required_citations"][0]["excerpt_contains"] = []
+    with pytest.raises(InvestigationGoldenQAError, match="excerpt_contains"):
+        GoldenSetManifest.from_dict(raw, root_dir=GOLDEN_MANIFEST.parent, manifest_digest="sha256:" + "0" * 64)
+
+    unlisted = audit_citations(claim, bundle=bundle, fixture_by_sid=fx_map, expected={**case.expected, "required_citations": ()}, timeline_by_sid=tl_map)
+    assert any("unlisted_citation_not_in_required_citations" in c.failures and not c.valid for c in unlisted)
+
+    empty_kw = audit_citations(claim, bundle=bundle, fixture_by_sid=fx_map, expected={**case.expected, "required_citations": ({**cit0, "excerpt_contains": []},)}, timeline_by_sid=tl_map)
+    assert any("required_citation_missing_excerpt_keywords" in c.failures and not c.valid for c in empty_kw)
+
+    bad_uri = audit_citations(claim, bundle=bundle, fixture_by_sid=fx_map, expected={**case.expected, "required_citations": ({**cit0, "uri": "https://aurora.fixture.invalid/other"},)}, timeline_by_sid=tl_map)
+    assert any("citation_uri_mismatch" in c.failures and not c.uri_traceable for c in bad_uri)
+
+    bad_ts = audit_citations(claim, bundle=bundle, fixture_by_sid=fx_map, expected={**case.expected, "required_citations": ({**cit0, "captured_at": "2026-12-11T00:59:00Z"},)}, timeline_by_sid=tl_map)
+    assert any("citation_captured_at_mismatch" in c.failures and not c.timestamp_valid for c in bad_ts)
+
+
+def test_finding4_audit_original_source_nested_attempts_and_recovery_consistency() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    _, _, doc, fx_map = _build_case_doc(manifest, "live-01")
+    assert audit_original_source_mislabels(doc, fx_map) == (0, ())
+    claim = doc.claims[0]
+
+    skipped = next(a for a in claim.recovery.attempts if a.outcome == "skipped")
+    bad_att = replace(skipped, evidence_id=claim.evidences[0].evidence_id, is_original_source=True)
+    bad_ev = replace(claim.evidences[0], attempts=(*claim.evidences[0].attempts, bad_att))
+    n1, d1 = audit_original_source_mislabels(replace(doc, claims=(replace(claim, evidences=(bad_ev,)),)), fx_map)
+    assert n1 >= 1 and any("evidence_attempt" in d for d in d1)
+
+    false_rec = replace(doc, claims=(replace(claim, recovery=replace(claim.recovery, is_original_source=False)),))
+    n2, d2 = audit_original_source_mislabels(false_rec, fx_map)
+    assert n2 >= 1 and any("is_original_source_inconsistent" in d for d in d2)
+
+    no_flag = tuple(replace(a, is_original_source=False) for a in claim.recovery.attempts)
+    miss_att = replace(doc, claims=(replace(claim, recovery=replace(claim.recovery, attempts=no_flag)),))
+    n3, d3 = audit_original_source_mislabels(miss_att, fx_map)
+    assert n3 >= 1 and any("recovery_missing_original_attempt" in d for d in d3)
+
+
+def test_finding5_audit_unsupported_affirmatives_level_e4_and_blocking_unknowns(tmp_path: pathlib.Path) -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    _, _, doc1, fx1 = _build_case_doc(manifest, "live-01")
+    _, _, doc_ins, _ = _build_case_doc(manifest, "insuf-01")
+    e1_ev = doc_ins.claims[0].evidences[0]
+    fx_all = {**fx1, e1_ev.snapshot_ids[0]: load_fixture_bundle(manifest.resolve_bundle(_load_case(manifest, "insuf-01"))).fixtures[0]}
+
+    swapped = SimpleNamespace(
+        claim_id="c1", status="verified", evidence_level="E3",
+        conclusion=doc1.claims[0].conclusion, has_sourced_evidence=True, unknowns=(),
+        evidences=(e1_ev,), group_summary={"contradicting_group_count": 0, "independent_group_count": 2},
+    )
+    assert audit_unsupported_affirmatives(SimpleNamespace(claims=(swapped,), artifact_digests=()), fx_all)[0] == 1
+
+    doc5, _, _, _, _ = _execute_case(manifest, _load_case(manifest, "live-05"), work_root=tmp_path)
+    assert audit_unsupported_affirmatives(doc5, {f.snapshot.snapshot_id: f for f in load_fixture_bundle(manifest.resolve_bundle(_load_case(manifest, "live-05"))).fixtures if f.snapshot is not None}) == (0, ())
+    assert audit_unsupported_affirmatives(replace(doc5, artifact_digests=()), fx_all)[0] == 1
+    e4 = next(ev for ev in doc5.claims[0].evidences if ev.level == "E4")
+    blank_note = SimpleNamespace(
+        claim_id="c5", status="verified", evidence_level="E4", conclusion=doc5.claims[0].conclusion,
+        has_sourced_evidence=True, unknowns=(), group_summary={"contradicting_group_count": 0, "independent_group_count": 1},
+        evidences=(SimpleNamespace(is_linked=True, is_sourced=True, level="E4", snapshot_ids=e4.snapshot_ids, reproduced_from=e4.reproduced_from, note=" "),),
+    )
+    assert audit_unsupported_affirmatives(SimpleNamespace(claims=(blank_note,), artifact_digests=doc5.artifact_digests), fx_all)[0] == 1
+
+    for reason in ("insufficient_evidence", "unresolved_contradiction"):
+        bad_u = UnknownItem(claim_id=doc1.claims[0].claim_id, reason=reason, detail="injected unknown")
+        with_unknown = replace(doc1.claims[0], unknowns=(bad_u,))
+        assert audit_unsupported_affirmatives(SimpleNamespace(claims=(with_unknown,), artifact_digests=()), fx1)[0] == 1
+
+
+def test_finding6_clean_press_quotes_and_default_as_of_temporal_gate(tmp_path: pathlib.Path) -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    assert manifest.default_as_of == "2026-12-11T01:00:00Z"
+    for case in manifest.cases:
+        bp = manifest.resolve_bundle(case)
+        if bp is None:
+            continue
+        for fx in load_fixture_bundle(bp).fixtures:
+            if fx.snapshot is None:
+                continue
+            assert fx.retrieved_at <= manifest.default_as_of
+            if fx.category == "secondary_quotation":
+                assert b"archive-toolbar" not in fx.payload
+            if fx.category == "index_metadata":
+                assert fx.payload.startswith(b"{") or fx.payload.startswith(b"<?xml")
+
+    shutil.copytree(GOLDEN_MANIFEST.parent, tmp_path / "gs")
+    bad = json.loads(GOLDEN_MANIFEST.read_text(encoding="utf-8"))
+    bad["default_as_of"] = "2026-12-11T00:00:00Z"
+    (tmp_path / "gs" / "manifest.json").write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(InvestigationGoldenQAError, match="precedes fixture retrieval"):
+        load_golden_manifest(tmp_path / "gs" / "manifest.json")
+
+
+def test_finding7_documented_exit_codes_match_cli_and_qa_runner(tmp_path: pathlib.Path, capsys) -> None:
+    from trustforge import cli
+
+    assert cli.main(["investigate", "--claim", "x", "--fixtures", str(tmp_path / "missing.json")]) == 2
+    capsys.readouterr()
+    secret_url = "https://example.com/hook?access_token=ghp_1234567890abcdefghij"
+    assert cli.main(["investigate", "--claim", "x", "--url", secret_url]) == 2
+    capsys.readouterr()
+
+    base = load_fixture_bundle(I3_BUNDLE)
+    timeout_fx = base.get("fix-rec-status-timeout")
+    secret_fx = replace(timeout_fx, requested_url="https://status.aurora-fixture.invalid/x?api_key=sk-abcdef1234567890")
+    secret_bundle = tmp_path / "secret-bundle.json"
+    secret_bundle.write_bytes(replace(base, fixtures=tuple(secret_fx if f.fixture_id == timeout_fx.fixture_id else f for f in base.fixtures)).to_canonical_bytes())
+    assert cli.main(["investigate", "--claim", "x", "--fixtures", str(secret_bundle)]) == 1
+    capsys.readouterr()
+
+    assert qa_main(["--golden-set", str(tmp_path / "missing.json")], stdout=io.StringIO(), stderr=io.StringIO()) == 2
+    shutil.copytree(GOLDEN_MANIFEST.parent, tmp_path / "gs")
+    payload = tmp_path / "gs" / "bundles" / "live-01" / "sources" / "g-live01-origin-capture.html"
+    payload.write_bytes(b"tampered")
+    assert qa_main(["--golden-set", str(tmp_path / "gs" / "manifest.json"), "--quiet"], stdout=io.StringIO(), stderr=io.StringIO()) == 2
+
+
+def test_finding8_write_qa_evidence_atomic_preflight_and_module_size(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = run_golden_qa(load_golden_manifest(GOLDEN_MANIFEST))
+    calls: list[str] = []
+    real_write = write_atomic
+
+    def _spy(path: pathlib.Path, payload: bytes, *, immutable: bool) -> None:
+        calls.append(pathlib.Path(path).name)
+        real_write(path, payload, immutable=immutable)
+
+    monkeypatch.setattr("trustforge.investigation_golden_qa.write_atomic", _spy)
+    out = tmp_path / "qa"
+    write_qa_evidence(report, out)
+    assert sorted(calls) == sorted([QA_JSON_FILENAME, QA_MARKDOWN_FILENAME])
+    assert sorted(p.name for p in out.iterdir()) == sorted([QA_JSON_FILENAME, QA_MARKDOWN_FILENAME])
+
+    victim = tmp_path / "victim.md"
+    victim.write_text("KEEP", encoding="utf-8")
+    (out / QA_MARKDOWN_FILENAME).unlink()
+    (out / QA_MARKDOWN_FILENAME).symlink_to(victim)
+    (out / QA_JSON_FILENAME).write_text("OLD JSON", encoding="utf-8")
+    with pytest.raises(OSError, match="non-regular path"):
+        write_qa_evidence(report, out)
+    assert (out / QA_JSON_FILENAME).read_text(encoding="utf-8") == "OLD JSON"
+    assert victim.read_text(encoding="utf-8") == "KEEP"
+
+    assert len(SRC_QA.read_text(encoding="utf-8").splitlines()) < 2000
+    assert len(SRC_AUDIT.read_text(encoding="utf-8").splitlines()) < 2000
+    src_text = SRC_QA.read_text(encoding="utf-8")
+    assert "SourceSnapshot" not in src_text
+    for mod_path in (SRC_QA, SRC_AUDIT):
+        text = mod_path.read_text(encoding="utf-8")
+        for banned in ("socket", "urllib", "requests", "httpx", "aiohttp", "http.client", "ssl", "boto3"):
+            assert f"import {banned}" not in text and f"from {banned}" not in text
