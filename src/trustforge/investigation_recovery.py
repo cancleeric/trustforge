@@ -190,11 +190,12 @@ class FixtureRecoveryProvider:
     def retrieve(
         self, request: InvestigationRequest, claim: Claim
     ) -> Sequence[SourceFixture] | ProviderRetrieval:
-        """Return in-scope fixtures plus relations whose endpoints are both in scope.
+        """Return in-scope fixtures plus relations not dropped by ``target_urls``.
 
-        Relations with an endpoint outside ``target_urls`` are omitted so the
-        provider never emits dangling relations; include external contradicting
-        or corroborating URLs in ``target_urls`` (or leave it empty) to keep them.
+        Only relations touching fixtures owned by this provider that were
+        filtered out by ``target_urls`` are omitted.  External endpoints
+        (owned by other providers or ``fixtures=``) are preserved and strictly
+        resolved by the final ``recover_claim`` pass (unknown -> fail-closed).
         """
         components = fixture_url_components(self.fixtures)
         targets = set(self.target_urls)
@@ -204,10 +205,12 @@ class FixtureRecoveryProvider:
                 key=lambda f: (f.retrieved_at, f.fixture_id),
             )
         )
+        owned_sids = {f.snapshot.snapshot_id for f in self.fixtures if f.snapshot is not None}
         selected_sids = {f.snapshot.snapshot_id for f in selected if f.snapshot is not None}
+        dropped_sids = owned_sids - selected_sids
         scoped_relations = tuple(
             r for r in self.relations
-            if r.from_snapshot in selected_sids and r.to_snapshot in selected_sids
+            if r.from_snapshot not in dropped_sids and r.to_snapshot not in dropped_sids
         )
         if scoped_relations:
             return ProviderRetrieval(fixtures=selected, relations=scoped_relations)

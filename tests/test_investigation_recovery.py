@@ -608,39 +608,34 @@ def test_contradictory_quotes_force_unresolved() -> None:
     assert result.to_report(report_id="r-contra").claims[0].status == "unresolved"
 
 
-def test_contradiction_against_live_original_is_not_skipped() -> None:
-    i2 = _i2()
+def _contra_quote(
+    fixture_id: str = "fix-contra-live",
+    snapshot_id: str = "snap-contra-live",
+    relation_id: str = "rel-contra-live",
+) -> tuple[SourceFixture, SourceRelation]:
     payload = b"<p>Activation delayed to November.</p>"
     digest = sha256_digest(payload)
-    contra = SourceFixture(
-        fixture_id="fix-contra-live",
-        category="secondary_quotation",
-        retrieval_method="secondary_quote",
-        availability="available",
-        evidence_level="E1",
-        requested_url="https://critique.fixture.invalid/aurora-delay",
-        retrieved_at="2026-09-26T00:40:00Z",
-        http_status=200,
-        content_type="text/html; charset=utf-8",
-        content_file="sources/contra.html",
-        content_sha256=digest,
+    fixture = SourceFixture(
+        fixture_id=fixture_id, category="secondary_quotation", retrieval_method="secondary_quote",
+        availability="available", evidence_level="E1", requested_url=CONTRA_URL,
+        retrieved_at="2026-09-26T00:40:00Z", http_status=200, content_type="text/html",
+        content_file=f"sources/{fixture_id}.html", content_sha256=digest,
         snapshot=SourceSnapshot(
-            snapshot_id="snap-contra-live",
-            source_id="src-critique",
-            uri="https://critique.fixture.invalid/aurora-delay",
-            captured_at="2026-09-26T00:40:00Z",
-            content_hash=digest,
-            kind="secondary",
-            excerpt="Activation delayed to November.",
+            snapshot_id=snapshot_id, source_id=f"src-{fixture_id}", uri=CONTRA_URL,
+            captured_at="2026-09-26T00:40:00Z", content_hash=digest,
+            kind="secondary", excerpt="Activation delayed to November.",
         ),
     ).with_payload(payload)
     rel = SourceRelation(
-        relation_id="rel-contra-live",
-        from_snapshot="snap-contra-live",
-        to_snapshot="snap-live-original",
-        relation="contradicts",
-        independence="independent",
+        relation_id=relation_id, from_snapshot=snapshot_id, to_snapshot="snap-live-original",
+        relation="contradicts", independence="independent",
     )
+    return fixture, rel
+
+
+def test_contradiction_against_live_original_is_not_skipped() -> None:
+    i2 = _i2()
+    contra, rel = _contra_quote()
     bundle = replace(i2, fixtures=i2.fixtures + (contra,), relations=i2.relations + (rel,))
     result = _recover(bundle, LIVE_URL, CONTRA_URL)
     assert result.claim.status == "unresolved"
@@ -1414,23 +1409,7 @@ def _synthetic_quote(
 
 def test_p1_provider_supplied_contradiction_forces_unresolved() -> None:
     i2 = _i2()
-    payload = b"<p>Activation delayed to November.</p>"
-    digest = sha256_digest(payload)
-    contra = SourceFixture(
-        fixture_id="fix-prov-contra", category="secondary_quotation",
-        retrieval_method="secondary_quote", availability="available", evidence_level="E1",
-        requested_url=CONTRA_URL, retrieved_at="2026-09-26T00:40:00Z", http_status=200,
-        content_type="text/html", content_file="sources/prov_contra.html", content_sha256=digest,
-        snapshot=SourceSnapshot(
-            snapshot_id="snap-prov-contra", source_id="src-prov-critique", uri=CONTRA_URL,
-            captured_at="2026-09-26T00:40:00Z", content_hash=digest,
-            kind="secondary", excerpt="Activation delayed to November.",
-        ),
-    ).with_payload(payload)
-    rel = SourceRelation(
-        relation_id="rel-prov-contra", from_snapshot="snap-prov-contra",
-        to_snapshot="snap-live-original", relation="contradicts", independence="independent",
-    )
+    contra, rel = _contra_quote("fix-prov-contra", "snap-prov-contra", "rel-prov-contra")
     live = _StaticProvider("live", (i2.get("fix-live-original"),))
     # 1) Relations bundled with the lower-rung provider's retrieval envelope.
     quote = _StaticProvider("secondary_quote", ProviderRetrieval((contra,), (rel,)))  # type: ignore[arg-type]
@@ -1785,23 +1764,13 @@ def test_r3_fixture_provider_filters_dangling_relations() -> None:
         relation_id="rel-qa-qb", from_snapshot=q_a.snapshot.snapshot_id,
         to_snapshot=q_b.snapshot.snapshot_id, relation="corroborates", independence="independent",
     )
-    scoped = FixtureRecoveryProvider(
-        rung="secondary_quote", fixtures=(q_a, q_b),
-        target_urls=(q_a.requested_url,), relations=(rel,),
-    )
+    scoped = FixtureRecoveryProvider(rung="secondary_quote", fixtures=(q_a, q_b), target_urls=(q_a.requested_url,), relations=(rel,))
     returned = scoped.retrieve(_request(), _claim())
-    assert isinstance(returned, tuple)
-    assert [f.fixture_id for f in returned] == ["fix-qa"]
-    # No dangling relation leaks into recovery when q_b is out of scope.
+    assert isinstance(returned, tuple) and [f.fixture_id for f in returned] == ["fix-qa"]
     result = recover_with_providers(_request(), _claim(), providers=(scoped,))
-    assert result.claim.status == "unverified"
-
-    both = FixtureRecoveryProvider(
-        rung="secondary_quote", fixtures=(q_a, q_b),
-        target_urls=(q_a.requested_url, q_b.requested_url), relations=(rel,),
-    ).retrieve(_request(), _claim())
-    assert isinstance(both, ProviderRetrieval)
-    assert both.relations == (rel,)
+    assert result.claim.status == "unverified"  # owned out-of-scope q_b relation omitted
+    both = FixtureRecoveryProvider(rung="secondary_quote", fixtures=(q_a, q_b), target_urls=(q_a.requested_url, q_b.requested_url), relations=(rel,)).retrieve(_request(), _claim())
+    assert isinstance(both, ProviderRetrieval) and both.relations == (rel,)
 
 
 def test_r3_inference_provider_rejected() -> None:
@@ -1810,3 +1779,27 @@ def test_r3_inference_provider_rejected() -> None:
         recover_with_providers(_request(), _claim(), providers=(_StaticProvider("inference", ()),))
     with pytest.raises(InvestigationRecoveryError, match="rung must be one of"):
         FixtureRecoveryProvider(rung="inference", fixtures=())
+
+
+def test_r4_fixture_provider_preserves_external_endpoint_relations() -> None:
+    i2 = _i2()
+    live = i2.get("fix-live-original")
+    contra, rel = _contra_quote()
+    quote_provider = FixtureRecoveryProvider(rung="secondary_quote", fixtures=(contra,), relations=(rel,))
+    live_provider = FixtureRecoveryProvider(rung="live", fixtures=(live,))
+    # 1) Live supplied via fixtures= with target_urls left empty -> relation kept.
+    unscoped = recover_with_providers(_request(), _claim(), providers=(quote_provider,), fixtures=(live,))
+    assert unscoped.claim.status == "unresolved"
+    assert any(r.relation_id == rel.relation_id for r in unscoped.relations)
+    # 2) Live supplied by another provider with both URLs in target_urls -> unresolved.
+    scoped = recover_with_providers(_request(), _claim(), providers=(live_provider, quote_provider), target_urls=(LIVE_URL, CONTRA_URL))
+    assert scoped.claim.status == "unresolved"
+    assert any(r.relation_id == rel.relation_id for r in scoped.relations)
+    # 3) External endpoint absent entirely -> fail-closed on dangling relation.
+    with pytest.raises(InvestigationRecoveryError, match="unknown snapshot"):
+        recover_with_providers(_request(), _claim(), providers=(quote_provider,))
+    # 4) Contra owned by the same provider but filtered out by target_urls -> omitted.
+    same_owner = FixtureRecoveryProvider(rung="secondary_quote", fixtures=(contra,), target_urls=(LIVE_URL,), relations=(rel,))
+    filtered = recover_with_providers(_request(), _claim(), providers=(live_provider, same_owner), target_urls=(LIVE_URL,))
+    assert filtered.claim.status == "verified"
+    assert all(r.relation_id != rel.relation_id for r in filtered.relations)
