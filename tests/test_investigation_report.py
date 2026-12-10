@@ -795,7 +795,7 @@ def test_recovery_request_snapshot_attempt_and_analysis_scope_cross_checks() -> 
     # Stale claim analysis missing an in-scope relation (rel-nov-oct).
     stale_bundle = replace(bundle, bundle_id="b-stale", relations=tuple(r for r in bundle.relations if r.relation_id != "rel-nov-oct"))
     stale_report = _golden_batch(stale_bundle).to_report(report_id=REPORT_ID, generated_at=AS_OF)
-    with pytest.raises(InvestigationReportError, match="missing in-scope report relation"):
+    with pytest.raises(InvestigationReportError, match="disagree with I4 analysis"):
         build_investigation_report(report, as_of=AS_OF, claim_relations={"c-contra": analyze_report(stale_report, claim_id="c-contra")})
     # Out-of-scope endpoint in a supplied report-wide analysis.
     full = analyze_report(report)
@@ -806,7 +806,7 @@ def test_recovery_request_snapshot_attempt_and_analysis_scope_cross_checks() -> 
     raw_report = _golden_batch(_golden_bundle(with_corrob_edge=False)).to_report(report_id=REPORT_ID, generated_at=AS_OF)
     b_snap, c_snap = (next(s for s in raw_report.snapshots if s.snapshot_id == sid) for sid in ("snap-quote-b", "snap-quote-c"))
     merged = analyze_sources((b_snap, c_snap), (SourceRelation("auto-origin-merge", "snap-quote-b", "snap-quote-c", "same_source_group", "same_entity"),))
-    with pytest.raises(InvestigationReportError, match="origin partition does not equal"):
+    with pytest.raises(InvestigationReportError, match="disagree with I4 analysis"):
         build_investigation_report(raw_report, as_of=AS_OF, claim_relations={"c-corrob": merged})
 
 
@@ -871,10 +871,10 @@ def test_precomputed_analysis_role_tampering_rejected_with_and_without_descripto
         )
 
     with_descs = analyze_report(report, claim_id="c-contra", descriptors=descs)
-    with pytest.raises(InvestigationReportError, match="groups/roles, classifications, or relations disagree"):
+    with pytest.raises(InvestigationReportError, match="disagree with I4 analysis"):
         build_investigation_report(report, as_of=AS_OF, descriptors=descs, claim_relations={"c-contra": _forge(with_descs, "contradicting", "corroborating")})
     bare = analyze_report(report, claim_id="c-contra")
-    with pytest.raises(InvestigationReportError, match="group roles disagree with bare-snapshot I4 derivation"):
+    with pytest.raises(InvestigationReportError, match="disagree with I4 analysis"):
         build_investigation_report(report, as_of=AS_OF, claim_relations={"c-contra": _forge(bare, "unknown", "corroborating")})
     anchor_sid = next(g.anchor_snapshot_id for g in bare.groups if g.role == "corroborating")
     other_gid = next(g.group_id for g in bare.groups if g.role == "unknown")
@@ -885,7 +885,7 @@ def test_precomputed_analysis_role_tampering_rejected_with_and_without_descripto
             if g.anchor_snapshot_id == anchor_sid or g.group_id == other_gid else g for g in bare.groups
         ),
     )
-    with pytest.raises(InvestigationReportError, match="group roles disagree with bare-snapshot I4 derivation"):
+    with pytest.raises(InvestigationReportError, match="disagree with I4 analysis"):
         build_investigation_report(report, as_of=AS_OF, claim_relations={"c-contra": swapped})
 
 
@@ -925,10 +925,10 @@ def test_stale_bare_precomputed_analysis_after_withdrawing_corroborates_rejected
     with pytest.raises(InvestigationReportError):
         build_investigation_report(new_report, as_of=AS_OF)
     for kwargs in ({"claim_relations": {"c-corrob": stale_claim}}, {"relations": stale_full}):
-        with pytest.raises(InvestigationReportError, match="stale or undeclared explicit relation rel-qb-qc"):
+        with pytest.raises(InvestigationReportError, match="disagree with I4 analysis"):
             build_investigation_report(new_report, as_of=AS_OF, **kwargs)  # type: ignore[arg-type]
     stripped = replace(stale_claim, relations=tuple(r for r in stale_claim.relations if r.relation_id != "rel-qb-qc"))
-    with pytest.raises(InvestigationReportError, match="group roles disagree with bare-snapshot I4 derivation"):
+    with pytest.raises(InvestigationReportError, match="disagree with I4 analysis"):
         build_investigation_report(new_report, as_of=AS_OF, claim_relations={"c-corrob": stripped})
 
     auto = build_investigation_report(old_report, as_of=AS_OF)
@@ -948,13 +948,64 @@ def test_bare_precomputed_split_same_hash_component_rejected() -> None:
         article_count=2, independent_group_count=2, contradicting_group_count=0, unknown_group_count=0, same_origin_copy_count=0,
         groups=tuple(SourceGroup(f"grp-s{i}", f"s-{i}", (f"s-{i}",), (), (), role="corroborating") for i in (1, 2)), relations=(rel,),
     )
-    with pytest.raises(InvestigationReportError):
+    with pytest.raises(InvestigationReportError, match="same-origin"):
         build_investigation_report(report, as_of=AS_OF)
-    with pytest.raises(InvestigationReportError, match="splits hard-origin component"):
+    with pytest.raises(InvestigationReportError, match="same-origin"):
         build_investigation_report(report, as_of=AS_OF, relations=split, claim_relations={"c-hash": split})
     merged = replace(split, groups=(replace(split.groups[0], snapshot_ids=("s-1", "s-2")),), independent_group_count=1, same_origin_copy_count=1)
-    with pytest.raises(InvestigationReportError, match="same-origin group carries corroborates"):
+    with pytest.raises(InvestigationReportError, match="same-origin"):
         build_investigation_report(report, as_of=AS_OF, relations=merged, claim_relations={"c-hash": merged})
+    with pytest.raises(InvestigationReportError, match="disagree with I4 analysis"):
+        build_investigation_report(
+            replace(report, relations=()), as_of=AS_OF,
+            relations=replace(split, relations=()), claim_relations={"c-hash": replace(split, relations=())},
+        )
+
+
+def test_precomputed_split_verbatim_quote_group_rejected() -> None:
+    original = "Primary announcement confirms the verbatim quotation of at least twenty chars."
+    quoted = "verbatim quotation of at least twenty chars."
+    p_snap, p_bytes = _snap("p1", "src-p", "primary", "2026-10-02T09:00:00Z", original, "https://p.fixture.invalid/a")
+    q1_snap, _ = _snap("q1", "src-q1", "secondary", "2026-10-02T10:00:00Z", quoted, "https://q1.fixture.invalid/a")
+    q3_snap, _ = _snap("q3", "src-q3", "secondary", "2026-10-02T11:00:00Z", quoted, "https://q3.fixture.invalid/a")
+    descs = (
+        SourceDescriptor.from_snapshot(p_snap).with_payload(p_bytes),
+        SourceDescriptor.from_snapshot(q1_snap), SourceDescriptor.from_snapshot(q3_snap),
+    )
+    # Case 1: explicit q1 corroborates q3 — I4 Phase B merges both into p1's origin (poison pill).
+    rel = SourceRelation("rel-q1-q3", "q1", "q3", "corroborates", "independent")
+    report = InvestigationReport(
+        "rep-vq", "inv-vq", _request(), (Claim("c-vq", "inv-vq", "quoted claim", "unverified", ("ev-vq",)),),
+        (Evidence("ev-vq", "c-vq", "E1", snapshot_ids=("q1", "q3")),), (p_snap, q1_snap, q3_snap), (rel,), generated_at=AS_OF,
+    )
+    q_groups = tuple(SourceGroup(f"grp-{sid}", sid, (sid,), (), (), role="corroborating") for sid in ("q1", "q3"))
+    split_claim = RelationAnalysis(
+        article_count=2, independent_group_count=2, contradicting_group_count=0, unknown_group_count=0, same_origin_copy_count=0,
+        groups=q_groups, relations=(rel,),
+    )
+    split_full = RelationAnalysis(
+        article_count=3, independent_group_count=3, contradicting_group_count=0, unknown_group_count=0, same_origin_copy_count=0,
+        groups=(SourceGroup("grp-p1", "p1", ("p1",), (), (), role="corroborating"), *q_groups), relations=(rel,),
+    )
+    with pytest.raises(InvestigationReportError):
+        build_investigation_report(report, as_of=AS_OF, descriptors=descs)
+    with pytest.raises(InvestigationReportError):
+        build_investigation_report(report, as_of=AS_OF, descriptors=descs, relations=split_full, claim_relations={"c-vq": split_claim})
+
+    # Case 2: E2 over q1/q3 without explicit edge — auto merges to 1 group; forged split is rejected.
+    e2_report = replace(
+        report,
+        claims=(Claim("c-vq", "inv-vq", "quoted claim", "corroborated", ("ev-vq",)),),
+        evidences=(Evidence("ev-vq", "c-vq", "E2", snapshot_ids=("q1", "q3"), independence="independent"),),
+        relations=(),
+    )
+    with pytest.raises(InvestigationReportError):
+        build_investigation_report(e2_report, as_of=AS_OF, descriptors=descs)
+    with pytest.raises(InvestigationReportError, match="disagree with I4 analysis"):
+        build_investigation_report(
+            e2_report, as_of=AS_OF, descriptors=descs,
+            relations=replace(split_full, relations=()), claim_relations={"c-vq": replace(split_claim, relations=())},
+        )
 
 
 def test_bare_precomputed_uncited_same_origin_contradiction_matches_auto() -> None:

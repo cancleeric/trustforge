@@ -45,8 +45,6 @@ from trustforge.investigation_relations import (
     RelationAnalysis,
     SourceDescriptor,
     SourceGroup,
-    _anchor_tier,
-    _select_anchor,
     analyze_report,
     classify_relation,
 )
@@ -237,101 +235,14 @@ def bridge_recovery_relations(
 # ---------------------------------------------------------------------------
 
 
-def _bare_hard_components(
-    snaps: Mapping[str, SourceSnapshot], relations: Sequence[SourceRelation]
-) -> dict[str, str]:
-    """Full-set bare I4 Phase A hard-origin union-find (source_id, URL, hash, explicit lineage)."""
-    parent = {sid: sid for sid in snaps}
-
-    def find(node: str) -> str:
-        while parent[node] != node:
-            parent[node] = parent[parent[node]]
-            node = parent[node]
-        return node
-
-    def union(a: str, b: str) -> None:
-        if (ra := find(a)) != (rb := find(b)):
-            parent[max(ra, rb)] = min(ra, rb)
-
-    buckets: list[dict[str, str]] = [{}, {}, {}]
-    for sid in sorted(snaps):
-        s = snaps[sid]
-        for bucket, key in zip(buckets, (s.source_id, next(iter(_cached_url_keys(s.uri, "")), ""), s.content_hash)):
-            if key:
-                union(sid, bucket.setdefault(key, sid))
-    for r in relations:
-        if r.relation in {"same_source_group", "derives_from"} or r.independence == "same_entity":
-            union(r.from_snapshot, r.to_snapshot)
-    return {sid: find(sid) for sid in snaps}
-
-
-def _expected_bare_roles(
-    groups: Sequence[SourceGroup],
-    group_of: Mapping[str, str],
-    comp_to_gid: Mapping[str, str],
-    hard_comp: Mapping[str, str],
-    scoped_relations: Sequence[SourceRelation],
-    all_relations: Sequence[SourceRelation],
-    anchor_gid: str,
-) -> dict[str, str]:
-    """Mirror I4 analyze_sources' bare-snapshot BFS and full-set contradiction mapping."""
-    adj: dict[str, set[str]] = {g.group_id: set() for g in groups}
-    for r in scoped_relations:
-        gl, gr = group_of[r.from_snapshot], group_of[r.to_snapshot]
-        if gl != gr and r.relation == "corroborates" and r.independence == "independent":
-            adj[gl].add(gr)
-            adj[gr].add(gl)
-    contra: set[frozenset[str]] = set()
-    for r in all_relations:
-        if r.relation != "contradicts":
-            continue
-        cl = comp_to_gid.get(hard_comp[r.from_snapshot])
-        cr = comp_to_gid.get(hard_comp[r.to_snapshot])
-        if cl is not None and cr is not None and cl != cr:
-            contra.add(frozenset((cl, cr)))
-    reachable, stack = {anchor_gid}, [anchor_gid]
-    while stack:
-        for nxt in adj[stack.pop()]:
-            if nxt not in reachable:
-                reachable.add(nxt)
-                stack.append(nxt)
-    candidates = reachable - {g for g in reachable if frozenset((g, anchor_gid)) in contra}
-    tainted = {g for pair in contra if pair <= candidates for g in pair}
-    corrob = candidates - tainted
-    spillover = {g for pair in contra if pair & corrob for g in pair} - corrob
-    return {
-        g.group_id: "corroborating" if g.group_id in corrob else "contradicting" if g.group_id in tainted or g.group_id in spillover else "unknown"
-        for g in groups
-    }
-
-
-def _report_anchor_gid(
-    analysis: RelationAnalysis,
-    snaps: Mapping[str, SourceSnapshot],
-    relations: tuple[SourceRelation, ...],
-) -> str | None:
-    def _choice(g: SourceGroup) -> tuple[tuple[int, int, int], str, str, str, str]:
-        members: list[SourceDescriptor] = [_CachedDescriptor(snapshot=snaps[sid]) for sid in g.snapshot_ids]
-        a = _select_anchor(members, relations).snapshot
-        return (_anchor_tier(_CachedDescriptor(snapshot=a)), a.captured_at, a.snapshot_id, a.snapshot_id, g.group_id)
-
-    if not analysis.groups:
-        return None
-    return min(_choice(g) for g in analysis.groups)[4]
-
-
 def _validate_analysis_scope(
     analysis: RelationAnalysis,
     expected_sids: frozenset[str],
     *,
     label: str,
-    required_relations: Sequence[SourceRelation] = (),
-    all_relations: Sequence[SourceRelation] = (),
-    report_groups: Sequence[SourceGroup] = (),
-    anchor_sid: str | None = None,
-    expected: RelationAnalysis | None = None,
-    snapshot_map: Mapping[str, SourceSnapshot] | None = None,
+    expected: RelationAnalysis,
 ) -> None:
+    """Require a supplied I4 analysis to match the canonical I4 recomputation."""
     _require(isinstance(analysis, RelationAnalysis), f"{label} must be a RelationAnalysis")
     covered = {sid for group in analysis.groups for sid in group.snapshot_ids}
     _require(
@@ -339,66 +250,21 @@ def _validate_analysis_scope(
         f"{label} snapshot scope mismatch: covers {len(covered)} snapshots, expected {len(expected_sids)} "
         "(claim-scoped analyses must use analyze_report(report, claim_id=...))",
     )
-    group_of = {sid: g.group_id for g in analysis.groups for sid in g.snapshot_ids}
-    effective = analysis.effective_relations()
-    for rel in effective:
+    for rel in analysis.effective_relations():
         _require(
             rel.from_snapshot in expected_sids and rel.to_snapshot in expected_sids,
             f"{label} relation {rel.relation_id} has out-of-scope endpoint",
         )
-    if report_groups:
-        expected_partition = {frozenset(s for s in g.snapshot_ids if s in expected_sids) for g in report_groups} - {frozenset()}
-        _require(
-            {frozenset(g.snapshot_ids) for g in analysis.groups} == expected_partition,
-            f"{label} origin partition does not equal report-wide groups intersected with claim scope",
-        )
-    if expected is not None:
-        _require(
-            (tuple(analysis.groups), tuple(analysis.classifications), tuple(effective))
-            == (tuple(expected.groups), tuple(expected.classifications), tuple(expected.effective_relations())),
-            f"{label} groups/roles, classifications, or relations disagree with I4 analysis",
-        )
-        return
-
-    req_keys = {(r.from_snapshot, r.to_snapshot, r.relation, r.independence) for r in required_relations}
-    edge_keys: set[tuple[str, str, str, str]] = set()
-    for rel in effective:
-        key = (rel.from_snapshot, rel.to_snapshot, rel.relation, rel.independence)
-        edge_keys.add(key)
-        if rel.relation_id.startswith("auto-origin-"):
-            _require(
-                rel.relation == "same_source_group" and rel.independence == "same_entity"
-                and group_of[rel.from_snapshot] == group_of[rel.to_snapshot],
-                f"{label} invalid auto-origin relation {rel.relation_id}",
-            )
-        else:
-            _require(key in req_keys, f"{label} stale or undeclared explicit relation {rel.relation_id}")
-    for req in required_relations:
-        _require(
-            (req.from_snapshot, req.to_snapshot, req.relation, req.independence) in edge_keys,
-            f"{label} missing in-scope report relation {req.relation_id}; recompute over "
-            "bridge_recovery_relations(report, recovery) or omit to auto-compute",
-        )
-    full_rels = tuple(all_relations) if all_relations else tuple(required_relations)
-    hard_comp = _bare_hard_components(snapshot_map or {}, full_rels)
-    comp_to_gid: dict[str, str] = {}
-    for sid, gid in group_of.items():
-        comp = hard_comp[sid]
-        _require(comp not in comp_to_gid or comp_to_gid[comp] == gid, f"{label} splits hard-origin component of {sid}")
-        comp_to_gid[comp] = gid
-    for r in full_rels:
-        cl, cr = comp_to_gid.get(hard_comp[r.from_snapshot]), comp_to_gid.get(hard_comp[r.to_snapshot])
-        _require(
-            not (cl is not None and cl == cr and (
-                r.relation == "contradicts" or (r.relation == "corroborates" and r.independence == "independent")
-            )),
-            f"{label} same-origin group carries {r.relation} edge {r.relation_id}",
-        )
-    if analysis.groups:
-        anchor_gid = group_of[anchor_sid] if anchor_sid is not None else _report_anchor_gid(analysis, snapshot_map or {}, full_rels)
-        assert anchor_gid is not None
-        expected_roles = _expected_bare_roles(analysis.groups, group_of, comp_to_gid, hard_comp, required_relations, full_rels, anchor_gid)
-        _require({g.group_id: g.role for g in analysis.groups} == expected_roles, f"{label} group roles disagree with bare-snapshot I4 derivation")
+    count_fields = (
+        "independent_group_count", "contradicting_group_count",
+        "unknown_group_count", "same_origin_copy_count",
+    )
+    _require(
+        (tuple(analysis.groups), tuple(analysis.classifications), tuple(analysis.effective_relations()))
+        == (tuple(expected.groups), tuple(expected.classifications), tuple(expected.effective_relations()))
+        and all(getattr(analysis, f) == getattr(expected, f) for f in count_fields),
+        f"{label} groups/roles, classifications, relations, or counts disagree with I4 analysis",
+    )
 
 
 def _derive_conclusion(
@@ -624,10 +490,8 @@ def build_investigation_report(
         report_analysis = _analyze(report, descriptors=desc_values)
     else:
         _validate_analysis_scope(
-            relations, all_sids, label="relations", required_relations=report.relations,
-            all_relations=report.relations,
-            expected=_analyze(report, descriptors=desc_values) if desc_values else None,
-            snapshot_map=report_snaps,
+            relations, all_sids, label="relations",
+            expected=_analyze(report, descriptors=desc_values),
         )
         report_analysis = relations
     report_group_of = {sid: g.group_id for g in report_analysis.groups for sid in g.snapshot_ids}
@@ -650,16 +514,9 @@ def build_investigation_report(
         cited_sids = frozenset(sid for ev in owned for sid in ev.snapshot_ids)
         if cid in provided_claim_rels:
             claim_analysis = provided_claim_rels[cid]
-            anchor_sid = min(
-                (report_snaps[sid] for sid in cited_sids),
-                key=lambda s: (_anchor_tier(SourceDescriptor.from_snapshot(s)), s.captured_at, s.snapshot_id),
-            ).snapshot_id if cited_sids and not desc_values else None
             _validate_analysis_scope(
                 claim_analysis, cited_sids, label=f"claim_relations[{cid!r}]",
-                required_relations=tuple(r for r in report.relations if r.from_snapshot in cited_sids and r.to_snapshot in cited_sids),
-                all_relations=report.relations, report_groups=report_analysis.groups, anchor_sid=anchor_sid,
-                expected=_analyze(report, claim_id=cid, descriptors=desc_values) if desc_values else None,
-                snapshot_map=report_snaps,
+                expected=_analyze(report, claim_id=cid, descriptors=desc_values),
             )
         else:
             claim_analysis = _analyze(report, claim_id=cid, descriptors=desc_values)
