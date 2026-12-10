@@ -468,6 +468,7 @@ _CORE_INTERNAL_MODULES = frozenset(
         "trustforge_core.pure_scoring",
     }
 )
+_TRUST_PACKAGE = "trustforge.trust"
 _LEGACY_FACADE_MODULE = "trustforge.trust.kernel"
 _APP_SCORING_MODULE = "trustforge.trust.scoring"
 _CORE_FORBIDDEN_SYMBOLS = frozenset(
@@ -496,6 +497,7 @@ _APP_FORBIDDEN_CALLS = _CORE_FORBIDDEN_SYMBOLS | {
     "_corroboration_detail",
     "_iterate_source_reputation",
 }
+_FORBIDDEN_DYNAMIC_NAMES = _APP_FORBIDDEN_CALLS | {"scoring", "kernel"}
 # claim_adapter is the sole app seam allowed to re-export Step 1 / stance / DTOs.
 _CLAIM_ADAPTER_ALLOWED_SCORING_EXPORTS = frozenset(
     {
@@ -508,6 +510,7 @@ _CLAIM_ADAPTER_ALLOWED_SCORING_EXPORTS = frozenset(
         "extract_claims",
     }
 )
+_MODULE_LIKE_PARAM_NAMES = frozenset({"module", "mod", "pkg", "package", "scoring", "kernel"})
 
 
 def _resolve_from_module(module_name: str, node: ast.ImportFrom) -> str:
@@ -526,14 +529,143 @@ def _is_within(module: str, root: str) -> bool:
     return module == root or module.startswith(root + ".")
 
 
+def _is_forbidden_module_target(module: str) -> bool:
+    if module == _TRUST_PACKAGE or _is_within(module, _APP_SCORING_MODULE):
+        return True
+    if _is_within(module, _LEGACY_FACADE_MODULE):
+        return True
+    if any(_is_within(module, internal) for internal in _CORE_INTERNAL_MODULES):
+        return True
+    return (
+        module.startswith("trustforge_core.")
+        and module.removeprefix("trustforge_core.") in _CORE_FORBIDDEN_SYMBOLS
+    )
+
+
+def _static_string(node: ast.AST) -> str | None:
+    """Evaluate exact string constants and constant ``+`` concatenations."""
+    if isinstance(node, ast.Constant) and type(node.value) is str:
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _static_string(node.left)
+        right = _static_string(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _string_fragments(node: ast.AST) -> list[str]:
+    """Collect constant string fragments from dynamic concat / f-string paths."""
+    if isinstance(node, ast.Constant) and type(node.value) is str:
+        return [node.value]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _string_fragments(node.left) + _string_fragments(node.right)
+    if isinstance(node, ast.JoinedStr):
+        return [
+            part.value
+            for part in node.values
+            if isinstance(part, ast.Constant) and type(part.value) is str
+        ]
+    return []
+
+
+def _is_sys_modules(expr: ast.AST) -> bool:
+    return (
+        isinstance(expr, ast.Attribute)
+        and expr.attr == "modules"
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "sys"
+    )
+
+
 def _find_boundary_violations(
     source: str, *, module_name: str, allow_claim_adapter_seam: bool = False
 ) -> list[str]:
     tree = ast.parse(source, filename=module_name)
     violations: list[str] = []
+    module_bindings: dict[str, str] = {}
+    import_module_names = {"import_module"}
+    importlib_names = {"importlib"}
+
+    for stmt in ast.walk(tree):
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                module_bindings[bound] = alias.name if alias.asname else alias.name.split(".")[0]
+                if alias.name == "importlib":
+                    importlib_names.add(bound)
+        elif isinstance(stmt, ast.ImportFrom):
+            resolved = _resolve_from_module(module_name, stmt)
+            if resolved == "importlib":
+                for alias in stmt.names:
+                    if alias.name == "import_module":
+                        import_module_names.add(alias.asname or alias.name)
+            for alias in stmt.names:
+                if alias.name in {
+                    "trust",
+                    "trustforge",
+                    "trustforge_core",
+                    "scoring",
+                    "kernel",
+                    "claim_adapter",
+                    "orchestrator",
+                }:
+                    bound = alias.asname or alias.name
+                    module_bindings[bound] = f"{resolved}.{alias.name}" if resolved else alias.name
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            value = stmt.value
+            if (
+                isinstance(value, ast.Subscript)
+                and _is_sys_modules(value.value)
+                and isinstance(value.slice, ast.Constant)
+                and type(value.slice.value) is str
+            ):
+                module_bindings[stmt.targets[0].id] = value.slice.value
+            elif isinstance(value, ast.Call) and (
+                (isinstance(value.func, ast.Name) and value.func.id in {"__import__", *import_module_names})
+                or (isinstance(value.func, ast.Attribute) and value.func.attr == "import_module")
+            ):
+                module_bindings[stmt.targets[0].id] = (
+                    _static_string(value.args[0]) if value.args else None
+                ) or "<dynamic_module>"
+
+    def dotted_name(expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.Name):
+            return module_bindings.get(expr.id)
+        if isinstance(expr, ast.Attribute):
+            base = dotted_name(expr.value)
+            return f"{base}.{expr.attr}" if base else None
+        if isinstance(expr, ast.Call) and expr.args:
+            if isinstance(expr.func, ast.Name) and (
+                expr.func.id == "__import__" or expr.func.id in import_module_names
+            ):
+                return _static_string(expr.args[0])
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "import_module":
+                return _static_string(expr.args[0])
+        return None
+
+    def is_module_like(expr: ast.AST) -> bool:
+        if dotted_name(expr) is not None:
+            return True
+        if isinstance(expr, ast.Name):
+            return expr.id in _MODULE_LIKE_PARAM_NAMES or expr.id.endswith(
+                ("_mod", "_module", "_pkg")
+            )
+        if isinstance(expr, ast.Subscript) and _is_sys_modules(expr.value):
+            return True
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Name) and (
+                expr.func.id == "__import__" or expr.func.id in import_module_names
+            ):
+                return True
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "import_module":
+                return True
+        return False
 
     def check_module(module: str, lineno: int, *, symbol: str | None = None) -> None:
-        if _is_within(module, _APP_SCORING_MODULE):
+        if module == _TRUST_PACKAGE and symbol in {None, "trust"}:
+            violations.append(f"line {lineno}: forbidden ancestor package import {module}")
+        elif _is_within(module, _APP_SCORING_MODULE):
             if (
                 allow_claim_adapter_seam
                 and symbol is not None
@@ -546,32 +678,103 @@ def _find_boundary_violations(
             violations.append(f"line {lineno}: legacy v1 facade import {module}")
         elif any(_is_within(module, internal) for internal in _CORE_INTERNAL_MODULES):
             violations.append(f"line {lineno}: core internal import {module}")
-        elif module.startswith("trustforge_core.") and module.removeprefix("trustforge_core.") in _CORE_FORBIDDEN_SYMBOLS:
+        elif (
+            module.startswith("trustforge_core.")
+            and module.removeprefix("trustforge_core.") in _CORE_FORBIDDEN_SYMBOLS
+        ):
             violations.append(f"line {lineno}: core scoring symbol import {module}")
+
+    def check_dynamic_import(lineno: int, name_arg: ast.AST | None) -> None:
+        if name_arg is None:
+            return
+        static_target = _static_string(name_arg)
+        if static_target is not None:
+            if static_target.startswith("."):
+                level = len(static_target) - len(static_target.lstrip("."))
+                parts = module_name.split(".")[:-1]
+                if level <= len(parts):
+                    base = parts[: len(parts) - level + 1]
+                    rest = static_target[level:]
+                    if rest:
+                        base.extend(rest.split("."))
+                    static_target = ".".join(base)
+            if _is_forbidden_module_target(static_target):
+                violations.append(f"line {lineno}: forbidden dynamic import {static_target}")
+            return
+        joined = "".join(_string_fragments(name_arg))
+        if any(
+            marker in joined
+            for marker in (
+                "trustforge.trust",
+                "trustforge.",
+                "trustforge_core.",
+            )
+        ):
+            violations.append(f"line {lineno}: forbidden dynamic import expression")
 
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             resolved = _resolve_from_module(module_name, node)
-            if not (allow_claim_adapter_seam and resolved == _APP_SCORING_MODULE):
+            if resolved != _TRUST_PACKAGE and not (
+                allow_claim_adapter_seam and resolved == _APP_SCORING_MODULE
+            ):
                 check_module(resolved, node.lineno)
             for alias in node.names:
-                if alias.name != "*":
+                if alias.name == "*":
+                    violations.append(f"line {node.lineno}: forbidden wildcard import from {resolved}")
+                else:
                     check_module(f"{resolved}.{alias.name}", node.lineno, symbol=alias.name)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 check_module(alias.name, node.lineno)
         elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name):
-                name = node.func.id
+            func = node.func
+            if isinstance(func, ast.Name):
+                name = func.id
                 if name in _APP_FORBIDDEN_CALLS or name.startswith("_core_"):
                     violations.append(f"line {node.lineno}: forbidden call {name}()")
-            elif isinstance(node.func, ast.Attribute):
-                attr = node.func.attr
+                elif name == "getattr" and len(node.args) >= 2:
+                    target, name_arg = node.args[0], node.args[1]
+                    static_attr = _static_string(name_arg)
+                    target_module = dotted_name(target)
+                    if static_attr is not None:
+                        if static_attr in _FORBIDDEN_DYNAMIC_NAMES or static_attr.startswith("_core_"):
+                            violations.append(
+                                f"line {node.lineno}: forbidden getattr symbol {static_attr!r}"
+                            )
+                        elif static_attr == "__dict__" and is_module_like(target):
+                            violations.append(
+                                f"line {node.lineno}: forbidden module __dict__ access via getattr"
+                            )
+                        elif target_module and _is_forbidden_module_target(
+                            f"{target_module}.{static_attr}"
+                        ):
+                            violations.append(
+                                f"line {node.lineno}: forbidden getattr module {target_module}.{static_attr}"
+                            )
+                    elif is_module_like(target):
+                        violations.append(
+                            f"line {node.lineno}: forbidden dynamic getattr on module/package"
+                        )
+                elif name == "vars" and len(node.args) == 1 and is_module_like(node.args[0]):
+                    violations.append(f"line {node.lineno}: forbidden vars() on module/package")
+                elif name == "__import__" or name in import_module_names:
+                    check_dynamic_import(node.lineno, node.args[0] if node.args else None)
+            elif isinstance(func, ast.Attribute):
+                attr = func.attr
                 if attr in _APP_FORBIDDEN_CALLS or attr.startswith("_core_"):
                     violations.append(f"line {node.lineno}: forbidden call .{attr}()")
+                elif (
+                    attr == "import_module"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in importlib_names
+                ):
+                    check_dynamic_import(node.lineno, node.args[0] if node.args else None)
         elif isinstance(node, ast.Attribute):
             if node.attr in _APP_FORBIDDEN_CALLS or node.attr.startswith("_core_"):
                 violations.append(f"line {node.lineno}: forbidden attribute .{node.attr}")
+            elif node.attr == "__dict__" and is_module_like(node.value):
+                violations.append(f"line {node.lineno}: forbidden module __dict__ access")
     return violations
 
 
@@ -617,6 +820,30 @@ def test_app_entrypoints_never_import_trust_scoring_or_core_internals(
         "def f(_core_score):\n    return _core_score()\n",
         "def f(core):\n    return core._core_aggregate([])\n",
         "def f(scoring):\n    return scoring.score([], 0.0)\n",
+        # Ancestor package & wildcard imports
+        "from trustforge import trust\n",
+        "import trustforge.trust\n",
+        "import trustforge.trust as t\n",
+        "from ..trust import *\n",
+        "from trustforge.trust.scoring import *\n",
+        "from trustforge_core import *\n",
+        # getattr static / concatenated / dynamic module access
+        "import trustforge_core as tc\ngetattr(tc, 'score_claim')\n",
+        "import trustforge.trust as t\ngetattr(t, 'scoring')\n",
+        "import trustforge as tf\ngetattr(tf, 'trust')\n",
+        "import trustforge_core as tc\ngetattr(tc, 'score_' + 'claim')\n",
+        "import trustforge_core as tc\nattr = 'score_claim'\ngetattr(tc, attr)\n",
+        "def f(module, attr):\n    return getattr(module, attr)\n",
+        "import sys\nmod = sys.modules['trustforge.trust.scoring']\ngetattr(mod, 'run')\n",
+        # Dynamic imports / reflection over module namespaces
+        "__import__('trustforge.trust.kernel')\n",
+        "__import__('trustforge.' + 'trust.' + suffix)\n",
+        "import importlib\nimportlib.import_module('trustforge.trust.scoring')\n",
+        "from importlib import import_module as im\nim('trustforge.trust.' + part)\n",
+        "import importlib as il\nil.import_module(f'trustforge_core.{name}')\n",
+        "import trustforge_core as tc\nvars(tc)\n",
+        "import trustforge_core as tc\ntc.__dict__\n",
+        "import trustforge_core as tc\ngetattr(tc, '__dict__')\n",
     ),
 )
 def test_ast_guard_catches_bypass_variants(snippet: str) -> None:
@@ -655,6 +882,17 @@ def test_ast_guard_allows_public_kernel_and_claim_adapter_seam() -> None:
         module_name="trustforge.agent.claim_adapter",
         allow_claim_adapter_seam=True,
     )
+    clean_reflection = (
+        "import importlib\n"
+        "from trustforge import schema\n"
+        "from ..trust.insights import detect_insights\n"
+        "importlib.import_module('.claim_adapter', package=__package__)\n"
+        "def f(client, attr):\n"
+        "    return getattr(client, attr)\n"
+        "def g(self, stage, policy):\n"
+        "    return getattr(self, f'_stage_{stage}'), getattr(policy, '__dict__', {})\n"
+    )
+    assert _find_boundary_violations(clean_reflection, module_name="trustforge.agent.orchestrator") == []
 
 
 def test_orchestrator_delegates_to_single_authoritative_kernel_call(monkeypatch) -> None:
@@ -1113,6 +1351,53 @@ def test_golden_codec_enforces_depth_limit_without_recursion_error() -> None:
     deep_vector["expected_output"]["extra"] = _nested_list(40)
     with pytest.raises(ValueError, match="nesting depth"):
         run_golden_vector(deep_vector)
+
+
+@pytest.mark.parametrize("case_id", ("abstain", "low_confidence"))
+@pytest.mark.parametrize(
+    ("levels", "accepted"),
+    ((25, True), (26, False), (31, False), (32, False)),
+)
+def test_metadata_value_depth_alignment_between_codec_and_golden_runner(
+    case_id: str, levels: int, accepted: bool
+) -> None:
+    """Metadata value starts at depth 7 in KernelOutput, so 32 - 7 = 25 nested
+    list levels is the exact boundary shared by both codecs and run_golden_vector."""
+    base = next(v for v in _load_vectors() if v["case_id"] == case_id)
+    inp = json.loads(json.dumps(base["input"]))
+    nested: Any = "leaf"
+    for _ in range(levels):
+        nested = [nested]
+    for claim in inp["claims"]:
+        claim["document"]["metadata"] = [["nested", nested]]
+
+    if not accepted:
+        with pytest.raises(ValueError, match="nesting depth"):
+            kernel_input_from_dict(inp)
+        with pytest.raises(ValueError, match="nesting depth"):
+            run_golden_vector({"case_id": case_id, "input": inp, "expected_output": {}})
+        return
+
+    kernel_input = kernel_input_from_dict(inp)
+    assert kernel_input_to_dict(kernel_input) == inp
+    output = run_kernel(kernel_input)
+    out_dict = kernel_output_to_dict(output)
+    vector = {
+        "case_id": case_id,
+        "description": f"metadata depth {levels}",
+        "input": inp,
+        "expected_output": out_dict,
+    }
+    assert run_golden_vector(vector) == out_dict
+
+    # Tampered output graph carrying one level deeper must fail in the codec too.
+    bad_output = run_kernel(kernel_input_from_dict(base["input"]))
+    deeper: Any = ("leaf",)
+    for _ in range(levels + 1):
+        deeper = (deeper,)
+    object.__setattr__(bad_output.scored_claims[0].claim.document, "metadata", (("nested", deeper),))
+    with pytest.raises(ValueError, match="nesting depth"):
+        kernel_output_to_dict(bad_output)
 
 
 def test_golden_vector_rejects_non_strict_json_and_bad_labels_with_value_error() -> None:

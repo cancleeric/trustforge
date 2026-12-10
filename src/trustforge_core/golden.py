@@ -33,6 +33,12 @@ from .contracts import (
 from .scoring import run_kernel
 
 _MAX_JSON_DEPTH = 32
+# Depth of a metadata value inside a canonical KernelOutput dict:
+# root(0).scored_claims(1)[i](2).claim(3).document(4).metadata(5)[j](6)[1](7).
+# Aligning codec entry depth to this value guarantees that any metadata value
+# accepted by kernel_input_from_dict / kernel_input_to_dict also passes
+# run_golden_vector's whole-document strict-JSON validation.
+_METADATA_VALUE_DEPTH = 7
 
 
 def _require_dict(value: object, *, field: str) -> dict[str, Any]:
@@ -178,7 +184,11 @@ def _document_from_dict(payload: object, *, field: str) -> KernelDocument:
         metadata.append(
             (
                 key,
-                _json_value_from_list(pair[1], field=f"{field}.metadata[{index}][1]", depth=1),
+                _json_value_from_list(
+                    pair[1],
+                    field=f"{field}.metadata[{index}][1]",
+                    depth=_METADATA_VALUE_DEPTH,
+                ),
             )
         )
     return KernelDocument(
@@ -382,7 +392,7 @@ def _document_to_dict(document: KernelDocument) -> dict[str, Any]:
         "timestamp": document.timestamp,
         "url": document.url,
         "metadata": [
-            [key, _to_json_value(item, field=f"metadata.{key}", depth=1)]
+            [key, _to_json_value(item, field=f"metadata.{key}", depth=_METADATA_VALUE_DEPTH)]
             for key, item in document.metadata
         ],
     }

@@ -34,11 +34,15 @@ trustforge-app (composition root)
 ### 邊界規則（由 `tests/test_kernel_exclusive_entry_1442.py` 自動強制）
 
 1. `agent/orchestrator.py`、`pipeline.py`、`analysis_flow.py`、`manual_service.py`
-   **不得** import `trustforge.trust.scoring` / `trustforge.trust.kernel`（含
-   `from ..trust import scoring` 等相對或別名形式），也**不得** import 或呼叫
-   `trustforge_core.scoring` / `.aggregation` / `.corroboration` / `.pure_scoring`
-   內部函式（含 `from trustforge_core import score_claim`）或 `_core_*` 私有別名。
-   `agent/claim_adapter.py` 僅允許轉口 Step 1 抽取 / stance / DTO，禁止轉口評分。
+   **不得** import 祖套件 `trustforge.trust` 本身、`trustforge.trust.scoring` /
+   `trustforge.trust.kernel`（含 `from ..trust import scoring` 等相對或別名形式），
+   也**不得** import 或呼叫 `trustforge_core.scoring` / `.aggregation` /
+   `.corroboration` / `.pure_scoring` 內部函式（含 `from trustforge_core import
+   score_claim`）或 `_core_*` 私有別名；同時封鎖 `from ... import *`、
+   對模組/套件物件的反射存取（`getattr` 禁用符號或動態名稱、`vars()`、
+   `__dict__`）與動態匯入（`__import__` / `importlib.import_module` 指向禁用模組
+   或含禁用前綴的動態拼接）。`agent/claim_adapter.py` 僅允許轉口 Step 1 抽取 /
+   stance / DTO，禁止轉口評分或 wildcard import。
 2. Step 1 claim extraction 與 stance 建構統一走 app adapter
    `agent/claim_adapter.py`（測試若要 monkeypatch 這兩個接縫，請 patch
    `trustforge.agent.claim_adapter`，而非 `trustforge.trust.scoring`）；
@@ -134,11 +138,15 @@ trustforge-app (composition root)
   - 所有數值皆為有限值、整數受 `STRICT_JSON_MAX_INTEGER`（`2^53 - 1`）約束；
     trace 計數欄位（`agree_n` / `contradict_n` / `iterations_run`）必須為非負
     exact `int`（拒收 `1.0` / `bool`）。
-  - 巢狀深度上限 **32 層**，超限統一拋 `ValueError`（不洩漏 `RecursionError`）；
+  - 巢狀深度上限 **32 層**（自文件根 `depth=0` 起算），超限統一拋 `ValueError`
+    （不洩漏 `RecursionError`）；metadata value 在 `KernelOutput` 中位於
+    `scored_claims[i].claim.document.metadata[j][1]`（`depth=7`），codec 統一以
+    `_METADATA_VALUE_DEPTH = 7` 起算，因此 metadata value 最多可含 **25 層**
+    巢狀 list（`7 + 25 = 32`），26 層以上在 decode 與 `run_golden_vector` 一致拒收。
     `run_golden_vector` 在 canonical `json.dumps` 前會先驗證 `expected_output`
     為 strict JSON（拒收混合鍵 dict、`set`、`bytes`、`tuple`、NaN/Inf），
     並檢查非空且唯一的 claim ID 與唯一 metadata key，確保通過 codec 的輸入
-    必能完整走完 `run_kernel()` → `kernel_output_to_dict()`。
+    必能完整走完 `run_kernel()` → `kernel_output_to_dict()` → `run_golden_vector()`。
   - `kernel_input_to_dict` / `kernel_output_to_dict` 在輸出前會重新驗證完整
     物件圖（防 `object.__setattr__` 竄改），可直接做 canonical JSON 雜湊與
     release attestation 比對。
