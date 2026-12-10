@@ -193,9 +193,11 @@ class FixtureRecoveryProvider:
         """Return in-scope fixtures plus relations not dropped by ``target_urls``.
 
         Only relations touching fixtures owned by this provider that were
-        filtered out by ``target_urls`` are omitted.  External endpoints
-        (owned by other providers or ``fixtures=``) are preserved and strictly
-        resolved by the final ``recover_claim`` pass (unknown -> fail-closed).
+        filtered out by ``target_urls`` are omitted.  External endpoints are
+        preserved; when ``target_urls`` is non-empty, relations use union
+        semantics (``scoped_to_fixtures=True``) and endpoints missing from all
+        providers are pruned in the final pass.  With empty ``target_urls``,
+        relations stay strict and unknown endpoints fail closed.
         """
         components = fixture_url_components(self.fixtures)
         targets = set(self.target_urls)
@@ -213,7 +215,10 @@ class FixtureRecoveryProvider:
             if r.from_snapshot not in dropped_sids and r.to_snapshot not in dropped_sids
         )
         if scoped_relations:
-            return ProviderRetrieval(fixtures=selected, relations=scoped_relations)
+            return ProviderRetrieval(
+                fixtures=selected, relations=scoped_relations,
+                scoped_to_fixtures=bool(self.target_urls),
+            )
         return selected
 
 
@@ -909,9 +914,12 @@ def recover_with_providers(
 
     Every registered provider is queried (no early short-circuit that could
     hide a lower-rung contradiction), then one pure :func:`recover_claim` pass
-    adjudicates evidence levels and contradictions.  ``relations`` (and
-    ``ProviderRetrieval.relations``) may reference provider snapshots that do
-    not exist yet; all endpoints are validated strictly in the final pass.
+    adjudicates evidence levels and contradictions.  Identical shared
+    ``relation_id`` definitions across providers are deduplicated; same-ID
+    conflicting definitions abort.  Strict ``relations`` (and non-scoped
+    ``ProviderRetrieval.relations``) fail closed on unknown endpoints;
+    ``scoped_to_fixtures=True`` relations prune endpoints absent from all
+    collected provider fixtures.
     Provider ``rung`` must belong to ``PROVIDER_RUNGS`` (``inference`` providers
     are rejected; pass ``inference=InferenceInput(...)`` instead).  Transient
     provider exceptions are recorded as ``provider_exception`` attempts;
@@ -934,24 +942,35 @@ def recover_with_providers(
         check_choice("provider.retrieval_method", method, RUNG_RETRIEVAL_METHODS[rung])
         by_rung[rung].append((provider, method))
 
+    relations_by_id: dict[str, tuple[SourceRelation, bool]] = {}
+
+    def _merge_relation(rel: SourceRelation, *, scoped: bool) -> None:
+        if rel.from_snapshot == rel.to_snapshot:
+            raise InvestigationRecoveryError(f"relation {rel.relation_id} must not be a self-loop")
+        existing = relations_by_id.get(rel.relation_id)
+        if existing is not None:
+            if existing[0] != rel:
+                raise InvestigationRecoveryError(f"conflicting relation_id {rel.relation_id!r}")
+            if existing[1] and not scoped:
+                relations_by_id[rel.relation_id] = (rel, False)
+            return
+        if len(relations_by_id) >= MAX_COLLECTION_ITEMS:
+            raise InvestigationRecoveryError("deferred relations exceed size limit")
+        relations_by_id[rel.relation_id] = (rel, scoped)
+
     if bundle is not None:
         if not isinstance(bundle, FixtureBundle):
             raise InvestigationRecoveryError("bundle must be a FixtureBundle or None")
         if fixtures:
             raise InvestigationRecoveryError("pass either bundle or fixtures, not both")
         collected: list[SourceFixture] = list(bundle.fixtures)
-        deferred_relations: list[SourceRelation] = list(bundle.relations)
-        deferred_relations.extend(check_sequence("relations", relations, SourceRelation))
+        initial_relations = (*bundle.relations, *check_sequence("relations", relations, SourceRelation))
     else:
         initial = _scope_bundle(claim.claim_id, None, fixtures, ())
         collected = list(initial.fixtures)
-        deferred_relations = list(check_sequence("relations", relations, SourceRelation))
-
-    seen_rel_ids: set[str] = set()
-    for rel in deferred_relations:
-        if rel.relation_id in seen_rel_ids or rel.from_snapshot == rel.to_snapshot:
-            raise InvestigationRecoveryError(f"invalid or duplicate deferred relation {rel.relation_id!r}")
-        seen_rel_ids.add(rel.relation_id)
+        initial_relations = check_sequence("relations", relations, SourceRelation)
+    for rel in initial_relations:
+        _merge_relation(rel, scoped=False)
 
     index_by_id = {f.fixture_id: idx for idx, f in enumerate(collected)}
     provider_failures: dict[str, list[RecoveryAttempt]] = {}
@@ -981,14 +1000,8 @@ def recover_with_providers(
                 )
                 continue
             if isinstance(returned, ProviderRetrieval):
-                new_rels = returned.relations
-                if len(seen_rel_ids) + len(new_rels) > MAX_COLLECTION_ITEMS:
-                    raise InvestigationRecoveryError("deferred relations exceed size limit")
-                for rel in new_rels:
-                    if rel.relation_id in seen_rel_ids:
-                        raise InvestigationRecoveryError(f"duplicate relation_id {rel.relation_id!r}")
-                    seen_rel_ids.add(rel.relation_id)
-                    deferred_relations.append(rel)
+                for rel in returned.relations:
+                    _merge_relation(rel, scoped=returned.scoped_to_fixtures)
                 returned = returned.fixtures
             if isinstance(returned, (str, bytes)) or not isinstance(returned, (list, tuple)):
                 raise InvestigationRecoveryError(
@@ -1010,11 +1023,16 @@ def recover_with_providers(
                     item, provider_name=provider_name, collected=collected, index_by_id=index_by_id
                 )
 
+    collected_sids = {f.snapshot.snapshot_id for f in collected if f.snapshot is not None}
+    final_relations = tuple(
+        rel for rel, scoped in relations_by_id.values()
+        if not scoped or (rel.from_snapshot in collected_sids and rel.to_snapshot in collected_sids)
+    )
     result = recover_claim(
         claim,
         request=request,
         fixtures=tuple(collected),
-        relations=tuple(deferred_relations),
+        relations=final_relations,
         target_urls=target_urls,
         inference=inference,
         reproductions=reproductions,

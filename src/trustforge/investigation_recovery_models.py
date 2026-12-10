@@ -440,18 +440,24 @@ class ReproductionInput:
 class ProviderRetrieval:
     """Optional provider return envelope bundling fixtures with new relations.
 
-    Relations may reference snapshots returned by other providers; endpoint
-    resolution is validated once all providers have been queried.
+    Relations may reference snapshots returned by other providers.  When
+    ``scoped_to_fixtures=False`` (default), unknown endpoints fail closed in
+    the final pass.  When ``True`` (target-scoped union semantics), relations
+    with endpoints absent from the final collected snapshot set are pruned
+    after all providers have been queried.
     """
 
     fixtures: tuple[SourceFixture, ...] = ()
     relations: tuple[SourceRelation, ...] = ()
+    scoped_to_fixtures: bool = False
 
     def __post_init__(self) -> None:
         fixtures = check_sequence("fixtures", self.fixtures, SourceFixture)
         relations = check_sequence("relations", self.relations, SourceRelation)
         object.__setattr__(self, "fixtures", fixtures)
         object.__setattr__(self, "relations", relations)
+        if not isinstance(self.scoped_to_fixtures, bool):
+            raise InvestigationRecoveryError("scoped_to_fixtures must be a bool")
         rel_ids = [r.relation_id for r in relations]
         if len(set(rel_ids)) != len(rel_ids):
             raise InvestigationRecoveryError("duplicate relation_id in provider retrieval")
