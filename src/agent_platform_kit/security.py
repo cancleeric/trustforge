@@ -37,18 +37,43 @@ class PolicyRequest:
     context: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class PolicyDecision:
-    """Provider-neutral authorization decision."""
+    """Provider-neutral authorization decision.
+
+    ``details`` is the canonical domain-neutral audit mapping.  ``evidence``
+    is accepted as a keyword alias and exposed as a read-only property for
+    backward compatibility; new code should use ``details``.
+    """
 
     action: DecisionAction
     reason: str
     details: dict[str, Any] = field(default_factory=dict)
 
+    def __init__(
+        self,
+        action: DecisionAction,
+        reason: str,
+        details: Mapping[str, Any] | None = None,
+        *,
+        evidence: Mapping[str, Any] | None = None,
+    ) -> None:
+        if details is not None and evidence is not None:
+            raise TypeError("pass either details or evidence, not both")
+        resolved = details if details is not None else evidence
+        object.__setattr__(self, "action", action)
+        object.__setattr__(self, "reason", reason)
+        object.__setattr__(self, "details", dict(resolved) if resolved is not None else {})
+
     @property
     def allowed(self) -> bool:
         """True when the decision explicitly allows the request."""
         return self.action == "allow"
+
+    @property
+    def evidence(self) -> Mapping[str, Any]:
+        """Read-only legacy alias for ``details``."""
+        return self.details
 
 
 @runtime_checkable

@@ -3403,10 +3403,12 @@ class AnalysisFlow:
         batch_id = job.get("atomic_batch_id") if isinstance(job, dict) else job["atomic_batch_id"]
         batch_allocation = bool(batch_id)
         package["batch_allocation"] = batch_allocation
-        if not _claim_extraction_uses_llm():
-            # Pure-regex claim extraction (e.g. AgentCore bridge) issues zero LLM
-            # calls: skip live reservation / atomic claim slot so it never
-            # charges conservative spend or emits ``live_usage_missing`` (#1447 F2).
+        uses_llm = _claim_extraction_uses_llm()
+        if not uses_llm and not batch_allocation:
+            # Non-atomic pure-regex claim extraction (e.g. AgentCore bridge):
+            # zero LLM calls, so skip live reservation entirely (#1447 F2).
+            # Atomic batches must fall through to claim their allocation and
+            # persist a $0 ``cancelled_offline`` receipt (#1447 N1).
             client = _resolve_analysis_client(offline=True)
             package["client"] = client
             package["claims"] = client.extract_claims_with_llm(
@@ -3492,6 +3494,7 @@ class AnalysisFlow:
         if batch_allocation:
             log._atomic_accounting_callback = record_claim_cost
         invocation_id = None
+        regex_offline_kwargs = {"force_offline": True} if not uses_llm else {}
         try:
             with _bedrock_live_attempt(
                 log, batch_allocation=batch_allocation,
@@ -3501,6 +3504,7 @@ class AnalysisFlow:
                     else job["formal_provider_operation_id"]
                 ) is not None,
                 on_accounted=self._formal_accounting_callback(job),
+                **regex_offline_kwargs,
             ) as live:
                 client = _resolve_analysis_client(offline=not live)
                 package["client"] = client
@@ -3685,7 +3689,9 @@ class AnalysisFlow:
             # （避免這段等待期間才發生的「已達每日上限」被繞過）。
             if batch_allocation:
                 log._atomic_accounting_callback = record_narrative_cost
-                log._force_atomic_offline = client.offline
+                # Pure-regex Step 1 leaves client.offline=True without denying
+                # narrative admission; do not lock Step 3 offline for it (#1447 N1).
+                log._force_atomic_offline = client.offline and _claim_extraction_uses_llm()
             with _bedrock_live_attempt(
                 log, batch_allocation=batch_allocation,
                 formal_pre_reserved=(

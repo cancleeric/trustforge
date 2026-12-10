@@ -41,6 +41,13 @@ KIT_FORBIDDEN_DOMAIN_TERMS = (
     "hermes", "Hermes", "stance", "market_judgment", "gyre",
 )
 
+# Single-point, reviewed backward-compatibility aliases only (never new domain
+# logic): ``PolicyDecision.evidence`` is a read-only alias / init kwarg for
+# the canonical domain-neutral ``PolicyDecision.details`` (#1447).
+KIT_DOMAIN_TERM_ALLOWLIST: dict[str, frozenset[str]] = {
+    "security.py": frozenset({"evidence"}),
+}
+
 
 def _split_identifier(name: str) -> list[str]:
     """Split snake_case and CamelCase identifiers into lowercase word tokens."""
@@ -79,6 +86,13 @@ def forbidden_domain_terms(forbidden: tuple[str, ...] = KIT_FORBIDDEN_DOMAIN_TER
         terms.add(term.lower())
         terms.add("_".join(_split_identifier(term)))
     return terms
+
+
+def kit_domain_term_hits(relative_path: Path, tree: ast.AST) -> list[str]:
+    forbidden = forbidden_domain_terms() - KIT_DOMAIN_TERM_ALLOWLIST.get(
+        relative_path.name, frozenset()
+    )
+    return sorted(identifier_ngrams(tree) & forbidden)
 
 
 def _imports_of(path: Path) -> set[str]:
@@ -122,11 +136,10 @@ def test_agent_platform_kit_does_not_depend_on_core_or_app():
 
 
 def test_agent_platform_kit_has_no_domain_types():
-    forbidden = forbidden_domain_terms()
     hits = []
     for f in _py_files("agent_platform_kit"):
         tree = ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
-        leaked = sorted(identifier_ngrams(tree) & forbidden)
+        leaked = kit_domain_term_hits(f.relative_to(SRC / "agent_platform_kit"), tree)
         if leaked:
             hits.append(f"{f.relative_to(SRC)}: domain terms {leaked}")
     assert not hits, "agent_platform_kit 不得含 domain type：\n" + "\n".join(hits)

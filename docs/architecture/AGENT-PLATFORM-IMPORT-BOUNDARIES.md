@@ -84,8 +84,11 @@ trustforge-core     ✗ 不得依賴 →  agent-platform-kit
      `MicrosReservation` / `InMemoryQuotaGuard` / `PricingAdapter`
      （Bedrock 定價表與 fail-closed `BedrockPricingAdapter` 留在 app
      `budget_guard.py` / `ledger.py`）；kit `security.py` 提供 `PolicyRequest` /
-     `PolicyDecision`（通用審計欄位命名為 `details`）/ `SecurityDecisionProvider` /
-     `evaluate_security_decision`（產品 Web/API 規則留在 app）。
+     `PolicyDecision`（通用審計主欄位為 `details`；舊 `evidence` 保留唯讀 property
+     與建構子關鍵字別名，遷移方式為直接改讀／傳 `details`，單點允許清單見
+     `tests/test_import_boundaries.py::KIT_DOMAIN_TERM_ALLOWLIST`）/
+     `SecurityDecisionProvider` / `evaluate_security_decision`（產品 Web/API
+     規則留在 app）。
 - **接線債收斂**：`analysis_flow.py` 3 處 `BedrockClient(...)` 硬構造改走
   `_resolve_analysis_client()` → `resolve_providers()`，保留
   `analysis_flow.BedrockClient` patch 相容接縫，預設 Bedrock／離線／AgentCore

@@ -54,7 +54,11 @@ from agent_platform_kit.upgrade import (
     StaticModuleCatalog,
     decision_transition,
 )
-from tests.test_import_boundaries import forbidden_domain_terms, identifier_ngrams
+from tests.test_import_boundaries import (
+    KIT_DOMAIN_TERM_ALLOWLIST,
+    identifier_ngrams,
+    kit_domain_term_hits,
+)
 from trustforge import upgrade_control
 from trustforge.budget_guard import default_pricing_adapter
 from trustforge.execution_event_log import HermesEventProjector, to_public_events
@@ -75,13 +79,18 @@ KIT_SRC = ROOT / "src" / "agent_platform_kit"
 
 
 def test_kit_source_has_zero_product_vocabulary():
-    forbidden = forbidden_domain_terms() | {"bedrock", "trustforge"}
+    extra_forbidden = {"bedrock", "trustforge"}
     hits: list[str] = []
     for path in sorted(KIT_SRC.rglob("*.py")):
+        rel = path.relative_to(KIT_SRC)
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        leaked = sorted(identifier_ngrams(tree) & forbidden)
+        allowed = KIT_DOMAIN_TERM_ALLOWLIST.get(rel.name, frozenset())
+        leaked = sorted(
+            set(kit_domain_term_hits(rel, tree))
+            | ((identifier_ngrams(tree) & extra_forbidden) - allowed)
+        )
         if leaked:
-            hits.append(f"{path.relative_to(KIT_SRC)}: {leaked}")
+            hits.append(f"{rel}: {leaked}")
     assert hits == []
 
 
@@ -747,3 +756,128 @@ def test_analysis_flow_agentcore_step3_live_reresolves_online_client(tmp_path, m
     costs = [e for e in log.events if e["tool"] == "llm.cost"]
     assert len(costs) == 1
     assert costs[0]["params"]["cost_usd"] == pytest.approx(0.07)
+
+
+# ── N1 & Compatibility shim: PolicyDecision.evidence + AgentCore atomic batch ──
+
+
+def test_policy_decision_evidence_backward_compatible_alias():
+    canonical = PolicyDecision(action="allow", reason="matched", details={"rule": "r1"})
+    assert canonical.details == {"rule": "r1"}
+    assert canonical.evidence == {"rule": "r1"}
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        canonical.details = {}  # type: ignore[misc]
+
+    legacy = PolicyDecision(action="deny", reason="miss", evidence={"rule": "r2"})
+    assert legacy.details == {"rule": "r2"}
+    assert legacy.evidence == {"rule": "r2"}
+    assert dataclasses.asdict(legacy) == {
+        "action": "deny", "reason": "miss", "details": {"rule": "r2"},
+    }
+    replaced = dataclasses.replace(legacy, reason="updated")
+    assert replaced.details == {"rule": "r2"} and replaced.evidence == {"rule": "r2"}
+
+    with pytest.raises(TypeError, match="either details or evidence"):
+        PolicyDecision(action="allow", reason="x", details={"a": 1}, evidence={"b": 2})
+
+
+def test_agentcore_atomic_batch_completes_dual_receipts_and_settles(tmp_path, monkeypatch):
+    from decimal import Decimal
+
+    from trustforge import analysis_flow, analysis_flow_ports
+    from trustforge.multi_angle_batch_store import ANGLE_MODES
+
+    priced_model = "us.anthropic.claude-sonnet-4-6"
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", priced_model)
+    monkeypatch.setenv("TRUSTFORGE_MULTI_ANGLE_NARRATION", "0")
+    monkeypatch.delenv("TRUSTFORGE_ENV", raising=False)
+    monkeypatch.setattr(analysis_flow_ports, "_bedrock_allowed_provider", lambda: True)
+
+    invocations: list[str] = []
+
+    def fake_invoker(*, agent_name, input_text, session_id=None, runtime_payload=None):
+        invocations.append(input_text)
+        return {
+            "run_id": f"ac-{len(invocations)}",
+            "status": "succeeded",
+            "output": {
+                "completion": "偏多",
+                "model": priced_model,
+                "usage": {"input_tokens": 100, "output_tokens": 20, "cost_usd": 0.01},
+            },
+        }
+
+    real_resolver = analysis_flow.resolve_providers
+
+    def resolver_with_invoker(**kwargs):
+        kwargs["agentcore_invoker"] = fake_invoker
+        return real_resolver(**kwargs)
+
+    monkeypatch.setattr(analysis_flow, "resolve_providers", resolver_with_invoker)
+    # Step 1 must never touch legacy per-call reservation on an atomic batch.
+    monkeypatch.setattr(
+        analysis_flow.budget_guard, "try_reserve_request_budget",
+        lambda *a, **k: pytest.fail("atomic batch must not use legacy reserve"),
+    )
+
+    with analysis_flow.AnalysisFlow(tmp_path / "flow.db") as flow:
+        monkeypatch.setattr(flow, "_spawn_worker", lambda *a, **k: None)
+        submitted = flow.submit_multi_angle(
+            "BTC", "agentcore atomic", caller_id="caller", idempotency_key="ac-atomic",
+        )
+        batch_id = flow._job(submitted["job_ids"]["risk"])["atomic_batch_id"]
+        assert batch_id
+
+        # Step 1 (pure regex) + Step 3 (live narrative) + terminal for all 5 jobs.
+        for mode, job_id in submitted["job_ids"].items():
+            package = flow._stage_source_ingestion({"job_id": job_id})
+            package = flow._stage_claim_extraction(package)
+            assert package["allocation_owner_token"]
+            assert package["client"].offline is True
+            assert package["claim_extraction_context"]["model_invoked"] is False
+
+            store = flow._atomic_store()
+            conn = store._connect()
+            try:
+                claim_row = conn.execute(
+                    "SELECT actual_cost_usd FROM atomic_call_costs WHERE job_id=? AND slot='claim_extraction'",
+                    (job_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+            assert claim_row is not None and Decimal(claim_row[0]) == Decimal(0)
+
+            package = flow._stage_trust_reasoning(package)
+            package = flow._stage_evidence_assembly(package)
+            assert package["client"].offline is False
+            package = flow._stage_report_delivery(package)
+
+            conn = store._connect()
+            try:
+                slots = {
+                    row[0]: Decimal(row[1])
+                    for row in conn.execute(
+                        "SELECT slot,actual_cost_usd FROM atomic_call_costs WHERE job_id=?",
+                        (job_id,),
+                    ).fetchall()
+                }
+                outcome = conn.execute(
+                    "SELECT state,actual_cost_usd FROM atomic_job_outcomes WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+            assert set(slots) == {"claim_extraction", "evidence_narrative"}
+            assert slots["claim_extraction"] == Decimal(0)
+            assert slots["evidence_narrative"] > 0
+            assert outcome is not None and outcome[0] == "completed"
+
+        settlement = flow._atomic_store().settle_batch(batch_id=batch_id)
+        assert settlement.settled is True
+        assert settlement.synthesis_claimed is True
+        assert Decimal(0) < settlement.actual_cost_usd < Decimal("1.00")
+        assert settlement.released_usd > 0
+        assert len(invocations) > 0
+        assert set(submitted["job_ids"]) == set(ANGLE_MODES)
