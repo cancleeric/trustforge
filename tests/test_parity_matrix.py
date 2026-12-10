@@ -39,7 +39,9 @@ COMMIT = subprocess.check_output(
 # ---------------------------------------------------------------------------
 
 def _doc(doc_id: str, kind: str, source: str, text: str, ts: float) -> Document:
-    return Document(doc_id, kind, source, text, ts)
+    # Pass ts by keyword: Document's 5th positional field is schema_version,
+    # not ts (#1442 — previously all parity fixtures silently ran with ts=0.0).
+    return Document(doc_id, kind, source, text, ts=ts)
 
 
 def _claim(claim_id: str, text: str, doc: Document, *, ctype: str = "fact", direction: str = "neutral") -> Claim:
@@ -225,10 +227,10 @@ SCENARIOS: list[tuple[str, str, list[Claim], dict[str, Any]]] = [
     ),
     (
         "pit_boundary",
-        "Point-in-time recency at boundary — old vs fresh timestamps",
+        "Point-in-time recency at 12h half-life boundary — 12h-old (0.5) vs fresh (1.0)",
         [
-            _claim("c1", "BTC old news", _doc("d1", "news", "Reuters", "BTC old news", 100.0), direction="bullish"),
-            _claim("c2", "BTC fresh news", _doc("d2", "news", "Reuters", "BTC fresh news", 999.0), direction="bullish"),
+            _claim("c1", "BTC old news", _doc("d1", "news", "Reuters", "BTC old news", 1000.0 - 12.0 * 3600.0), direction="bullish"),
+            _claim("c2", "BTC fresh news", _doc("d2", "news", "Reuters", "BTC fresh news", 1000.0), direction="bullish"),
         ],
         {"stance_fn": lambda _l, _r: "neutral", "dynamic_reputation": False},
     ),
@@ -335,8 +337,8 @@ class TestDeterminism:
         kernel_input = to_kernel_input(claims, pit_epoch=now, coin="BTC", query="BTC outlook")
         output = run_kernel(kernel_input)
         ko = fixture["expected_kernel_output"]
-        assert output.trust_score == pytest.approx(ko["trust_score"])
-        assert output.confidence == pytest.approx(ko["confidence"])
+        assert output.trust_score == ko["trust_score"]
+        assert output.confidence == ko["confidence"]
         assert output.abstain == ko["abstain"]
         assert output.direction == ko["direction"]
         assert output.supporting_count == ko["supporting_count"]
@@ -346,12 +348,15 @@ class TestDeterminism:
         assert len(output.scored_claims) == len(ko["scored_claims"])
         for sc, expected in zip(output.scored_claims, ko["scored_claims"]):
             assert sc.claim.id == expected["claim_id"]
-            assert sc.trust == pytest.approx(expected["trust"])
-            assert dict(sc.components) == pytest.approx(expected["components"])
+            assert sc.trust == expected["trust"]
+            assert dict(sc.components) == expected["components"]
             assert list(sc.manip_flags) == expected["manip_flags"]
             assert list(sc.info_flags) == expected["info_flags"]
         assert [sc.claim.id for sc in output.supporting] == ko["supporting"]
         assert [sc.claim.id for sc in output.contrarian] == ko["contrarian"]
+        if case_id == "pit_boundary":
+            recency = {sc.claim.id: dict(sc.components)["recency"] for sc in output.scored_claims}
+            assert recency == {"c1": 0.5, "c2": 1.0}
 
 
 class TestCrossValidation:
@@ -367,9 +372,9 @@ from trustforge.ingestion.base import Document
 from trustforge_core import run_kernel
 
 claims = [
-    Claim("c1", "BTC ETF inflows expanded", Document("d1", "news", "Reuters", "BTC ETF inflows expanded", 900.0), "fact", "bullish"),
-    Claim("c2", "BTC exchange reserves fell", Document("d2", "onchain", "Glassnode", "BTC exchange reserves fell", 910.0), "fact", "bullish"),
-    Claim("c3", "BTC social posts promise guaranteed profit", Document("d3", "social", "anon", "guaranteed profit", 920.0), "opinion", "bearish"),
+    Claim("c1", "BTC ETF inflows expanded", Document("d1", "news", "Reuters", "BTC ETF inflows expanded", ts=900.0), "fact", "bullish"),
+    Claim("c2", "BTC exchange reserves fell", Document("d2", "onchain", "Glassnode", "BTC exchange reserves fell", ts=910.0), "fact", "bullish"),
+    Claim("c3", "BTC social posts promise guaranteed profit", Document("d3", "social", "anon", "guaranteed profit", ts=920.0), "opinion", "bearish"),
 ]
 kernel_input = to_kernel_input(claims, pit_epoch=1000.0, coin="BTC", query="BTC outlook")
 output = run_kernel(kernel_input)
@@ -398,9 +403,9 @@ class TestLegacyAdapterParity:
 
     def test_to_legacy_scoring_field_exactness(self):
         claims = [
-            Claim("c1", "BTC ETF inflows expanded", Document("d1", "news", "Reuters", "BTC ETF inflows expanded", 900.0), "fact", "bullish"),
-            Claim("c2", "BTC exchange reserves fell", Document("d2", "onchain", "Glassnode", "BTC exchange reserves fell", 910.0), "fact", "bullish"),
-            Claim("c3", "BTC social posts promise guaranteed profit", Document("d3", "social", "anon", "guaranteed profit", 920.0), "opinion", "bearish"),
+            Claim("c1", "BTC ETF inflows expanded", Document("d1", "news", "Reuters", "BTC ETF inflows expanded", ts=900.0), "fact", "bullish"),
+            Claim("c2", "BTC exchange reserves fell", Document("d2", "onchain", "Glassnode", "BTC exchange reserves fell", ts=910.0), "fact", "bullish"),
+            Claim("c3", "BTC social posts promise guaranteed profit", Document("d3", "social", "anon", "guaranteed profit", ts=920.0), "opinion", "bearish"),
         ]
         kernel_input = to_kernel_input(claims, pit_epoch=1000.0, coin="BTC", query="BTC outlook")
         output = run_kernel(kernel_input)

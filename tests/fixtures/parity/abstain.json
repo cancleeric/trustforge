@@ -1,6 +1,6 @@
 {
   "case_id": "abstain",
-  "commit": "6dbf60487c88d4f108776842539693db3fafab0b",
+  "commit": "ae7dbacb266ddbe0e3838ce9f0b39e567c093ba9",
   "description": "Low-confidence / insufficient sources → abstain",
   "expected_kernel_output": {
     "abstain": true,
@@ -21,7 +21,7 @@
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.6000000000000001,
-          "recency": 0.5,
+          "recency": 0.9983967791713544,
           "reputation": 0.35
         },
         "info_flags": [],
@@ -29,7 +29,7 @@
           "pump"
         ],
         "reputation_trace": null,
-        "trust": 0.009999999999999953
+        "trust": 0.0847595168757031
       }
     ],
     "supporting": [],
@@ -45,7 +45,7 @@
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.6000000000000001,
-          "recency": 0.5,
+          "recency": 0.9983967791713544,
           "reputation": 0.35
         },
         "info_flags": [],
@@ -53,7 +53,7 @@
           "pump"
         ],
         "reputation_trace": null,
-        "trust": 0.009999999999999953
+        "trust": 0.0847595168757031
       }
     ],
     "query": "BTC outlook",
@@ -70,7 +70,7 @@
           "meta": {},
           "source": "twitter_user",
           "text": "BTC pump shill",
-          "timestamp": 0.0,
+          "timestamp": 900.0,
           "url": ""
         },
         "id": "c1",

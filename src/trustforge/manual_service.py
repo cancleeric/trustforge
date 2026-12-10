@@ -6,9 +6,19 @@ import math
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from trustforge_core.contracts import KERNEL_CONTRACT_VERSION, KernelClaim, KernelDocument
-from trustforge_core.scoring import DEFAULT_SOURCE_REPUTATIONS, DEFAULT_SCORE_WEIGHTS, DEFAULT_HALF_LIVES, score_claim
-from trustforge_core.source_identity import canonical_source
+from trustforge_core import (
+    DEFAULT_HALF_LIVES,
+    DEFAULT_SCORE_WEIGHTS,
+    DEFAULT_SOURCE_REPUTATIONS,
+    KERNEL_CONTRACT_VERSION,
+    KernelClaim,
+    KernelClaimResolution,
+    KernelDocument,
+    KernelInput,
+    KernelRunResolution,
+    canonical_source,
+    run_kernel,
+)
 from ._version import VERSION
 
 LIMITATIONS = [
@@ -60,7 +70,8 @@ def score_run(payload: object, *, now: float | None = None) -> dict:
     created_at = datetime.fromtimestamp(epoch, timezone.utc).isoformat()
     run_id = str(uuid4())
     normalized = []
-    results = []
+    kernel_claims = []
+    claim_resolutions = []
     for index, raw in enumerate(claims):
         item = _keys(raw, {"text", "document", "independent_sources"}, "claim")
         text = _text(item.get("text"), "claim.text", 4000)
@@ -100,12 +111,30 @@ def score_run(payload: object, *, now: float | None = None) -> dict:
         # Human-supplied corroboration is disclosed, never inferred by an LLM.
         document = KernelDocument(f"{run_id}-d{index}", kind, source, document_text, document_epoch, url)
         claim = KernelClaim(f"{run_id}-c{index}", text, document)
-        result = score_claim(claim, now=epoch, independent_sources=tuple(sources))
+        kernel_claims.append(claim)
+        claim_resolutions.append(
+            KernelClaimResolution(claim.id, independent_sources=tuple(sources))
+        )
         normalized.append({"text": text, "document": {"kind": kind, "source": source, "text": document_text,
                            "timestamp": moment.astimezone(timezone.utc).isoformat(), "url": url},
                            "independent_sources": sources})
-        results.append({"text": text, "trust": result.trust, "components": dict(result.components),
-                        "manip_flags": list(result.manip_flags)})
+    output = run_kernel(KernelInput(
+        claims=tuple(kernel_claims),
+        pit_epoch=float(epoch),
+        coin=coin,
+        query=query,
+        resolution=KernelRunResolution(
+            claim_resolutions=tuple(claim_resolutions),
+            score_weights=DEFAULT_SCORE_WEIGHTS,
+            reputations=DEFAULT_SOURCE_REPUTATIONS,
+            half_lives=DEFAULT_HALF_LIVES,
+        ),
+    ))
+    results = [
+        {"text": item.claim.text, "trust": item.trust, "components": dict(item.components),
+         "manip_flags": list(item.manip_flags)}
+        for item in output.scored_claims
+    ]
     return {"run_id": run_id, "created_at": created_at, "mode": "manual_rules",
             "kernel_version": KERNEL_CONTRACT_VERSION, "service_version": VERSION,
             "scoring_policy": {"version": "manual-fixed-v1", "weights": dict(DEFAULT_SCORE_WEIGHTS),

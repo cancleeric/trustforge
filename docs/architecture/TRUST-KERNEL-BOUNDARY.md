@@ -12,16 +12,28 @@ Trust Kernel 是 TrustForge 信任評分的**純計算核心**，封裝所有信
 核心設計原則：**零外部依賴邊界**——Kernel 禁止 IO、LLM、cache、網路、
 環境變數存取，確保可重現、可測試、可審查。
 
-## 目前狀態（Phase 1 — Facade）
+## 目前狀態（Phase 4 / Extraction Gate 4 — #1442）
 
 ```
-src/trustforge/trust/kernel.py     ← 穩定 facade，re-export 純計算介面
-src/trustforge/trust/scoring.py    ← 包含計算邏輯 + outer-layer 組裝
-src/trustforge/trust/dawid_skene.py ← EM 動態信譽（已是純計算）
+src/trustforge_core/                    ← 獨立純計算核心（run_kernel，contract 2.2.0）
+src/trustforge/agent/claim_adapter.py   ← app 專屬 Step 1 claim 抽取 / stance 建構 adapter
+src/trustforge/agent/authoritative_kernel_mapper.py ← 生產唯一 app → core 入口
+src/trustforge/trust/kernel.py          ← legacy v1.0.0 facade（僅向後相容保留）
+src/trustforge/trust/scoring.py         ← app DTO + pre-kernel resolution / legacy adapter
+src/trustforge/trust/dawid_skene.py     ← re-export trustforge_core.dawid_skene
 ```
 
-後續 Phase（PR-B ~ PR-D）會將 `scoring.py` 的純計算函式移入 `kernel/`
-sub-package，`scoring.py` 瘦殼化為 adapter。
+生產編排（`orchestrator.py` / `pipeline.py` / `analysis_flow.py` /
+`manual_service.py`）不再 import `trust.scoring`；核心評分一律經
+`run_authoritative_judgment()` → `trustforge_core.run_kernel()` 完成，
+並由 `tests/fixtures/kernel/` golden vectors 與新舊路徑逐位元組回歸鎖定。
+完整邊界、向量清單與 Phase 6 介面見
+[`AGENT-PLATFORM-KERNEL-ENTRY.md`](./AGENT-PLATFORM-KERNEL-ENTRY.md)。
+
+## 歷史狀態（Phase 1 — Facade）
+
+Phase 1 時 `trust/kernel.py` 僅為 re-export facade；#418/#453/#734 起純計算
+已實體移至 `src/trustforge_core/`，`trust/kernel.py` 保留 v1.0.0 契約向後相容。
 
 ## Immutable Core（禁止 outer skill/policy 修改）
 
@@ -108,29 +120,37 @@ aggregate_scored_claims(
 `run_kernel` 的 deterministic inference，直到 #453 接手 production direction
 routing。#452 不修改 orchestrator、report、pipeline 或 production routing。
 
-## 呼叫端 Adapter 模式
+## 呼叫端 Adapter 模式（Phase 4 生產路徑）
 
 ```python
-# agent/orchestrator.py 或 pipeline.py：
-from trustforge.trust.kernel import score, aggregate, DEFAULT_WEIGHTS
+from trustforge.agent.claim_adapter import build_stance_fn, extract_claims
+from trustforge.agent.authoritative_kernel_mapper import run_authoritative_judgment
+from trustforge.direction_resolution import resolve_direction
+from trustforge.agent.kernel_mapper import to_kernel_claim
 
-# 外層注入 stance_fn（需 IO/Bedrock）
-from trustforge.trust.scoring import build_stance_fn
-stance_fn = build_stance_fn(bedrock_client, cache_backend)
+# Step 1（app adapter）+ stance 正規化在進入核心前完成
+claims = extract_claims(docs)
+stance_fn = build_stance_fn(stance_client, stance_remaining_time_fn=log.remaining)
+direction = resolve_direction(
+    tuple(to_kernel_claim(c) for c in claims), coin=coin, pit_epoch=now_ts,
+)
 
-# 呼叫 score() 時 stance_fn 由外層傳入
-scored = score(claims, coin, stance_fn=stance_fn, now=time.time())
-brief = aggregate(scored, coin)
+# 唯一核心計算入口：trustforge_core.run_kernel()
+output, scored, brief, judgment = run_authoritative_judgment(
+    claims, pit_epoch=now_ts, coin=coin, query=query,
+    direction=direction, stance_fn=stance_fn, offline=offline,
+)
 ```
 
 ## 測試矩陣
 
 | 層級 | 測試檔 | 依賴 |
 |------|--------|------|
-| Kernel 純記憶體 | `test_trust_kernel.py` | 無 AWS / 無 IO |
-| Kernel 邊界 | `test_trust_kernel.py` (boundary tests) | AST 掃描 |
-| Scoring 整合 | `test_trust_scoring.py` | mock stance_fn |
-| Pipeline E2E | `test_analysis_flow.py` | 離線模式 |
+| Core 純記憶體 / 契約 | `test_kernel_contracts.py`、`test_run_kernel_resolved_v1_oracle.py` | 無 AWS / 無 IO |
+| Core 獨立子行程 + Golden | `test_kernel_exclusive_entry_1442.py` | 乾淨子行程僅載入 `trustforge_core` |
+| Legacy v1 Facade 邊界 | `test_trust_kernel.py`、`test_trust_kernel_v2.py` | AST 掃描 |
+| 新舊路徑零漂移 | `test_kernel_exclusive_entry_1442.py`、`test_parity_matrix.py` | mock stance_fn |
+| Pipeline E2E | `test_formal_run_kernel_entry.py`、`test_analysis_flow.py` | 離線模式 |
 
 ## 邊界圖
 
@@ -138,13 +158,13 @@ brief = aggregate(scored, coin)
 ┌─────────────────────────────────────────────────────────────────────┐
 │ Outer Layer（允許 IO/LLM/env/network）                               │
 │  pipeline.py │ agent/orchestrator.py │ bedrock.py │ ingestion/*      │
-│  stance_cache.py │ budget_guard.py │ ledger.py │ skills.py           │
+│  agent/claim_adapter.py │ stance_cache.py │ budget_guard.py │ ledger.py│
 └──────────────────────────────┬──────────────────────────────────────┘
-                               │ inject: stance_fn, now_ts, config
+                               │ normalize → KernelInput + KernelRunResolution
                                ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│ Trust Kernel（純計算，零外部依賴）                                     │
-│  kernel.py → scoring.py（計算函式） + dawid_skene.py                  │
+│ trustforge_core.run_kernel()（純計算，零外部依賴，contract 2.2.0）      │
+│  contracts.py + scoring.py + corroboration.py + aggregation.py        │
 │  公式：TrustScore = w·rep + w·corr + w·rec − w·manip               │
 └─────────────────────────────────────────────────────────────────────┘
 ```
