@@ -28,6 +28,7 @@ from typing import Any, Sequence
 import pytest
 
 from trustforge import investigation_recovery as recovery_mod
+from trustforge import investigation_recovery_models as models_mod
 from trustforge.investigation_contract import (
     Claim,
     Evidence,
@@ -56,6 +57,7 @@ from trustforge.investigation_recovery import (
     FixtureRecoveryProvider,
     InferenceInput,
     InvestigationRecoveryError,
+    ProviderRetrieval,
     RecoveryAttempt,
     RecoveryBatchResult,
     RecoveryFailure,
@@ -75,6 +77,9 @@ MODULE_PATH = (
 LIVE_URL = "https://aurora.fixture.invalid/announcements/2026-09-25-upgrade"
 LEGACY_URL = "https://aurora.fixture.invalid/announcements/2026-08-01-legacy-notice"
 DRAFT_URL = "https://aurora.fixture.invalid/announcements/2026-09-10-draft"
+DRAFT_B_URL = "https://critique.fixture.invalid/articles/aurora-draft-nov"
+AUDIT_URL = "https://validators.fixture.invalid/reports/aurora-independent-audit"
+CONTRA_URL = "https://critique.fixture.invalid/aurora-delay"
 STATUS_URL = "https://status.aurora-fixture.invalid/incidents/2026-09-20"
 ARTIFACT_DIGEST = "sha256:" + "34" * 32
 
@@ -418,7 +423,7 @@ def test_toolbar_archive_is_secondary_e1_and_same_origin_quote_cannot_e2() -> No
 
 def test_independent_secondary_quotes_form_e2_corroborated_not_original() -> None:
     bundle = _i3()
-    result = _recover(bundle, LIVE_URL)
+    result = _recover(bundle, LIVE_URL, AUDIT_URL)
     assert result.claim.status == "corroborated"
     assert result.evidence_level == "E2"
     assert result.settled_rung == "secondary_quote"
@@ -441,7 +446,7 @@ def test_single_secondary_quote_is_e1_unverified() -> None:
 
 
 def test_unresolved_deleted_and_timeout_fixtures_output_unresolved_e0() -> None:
-    deleted = _recover(_i3(), DRAFT_URL)
+    deleted = _recover(_i3(), DRAFT_URL, DRAFT_B_URL)
     # DRAFT_URL has index + contradictory quotes, so test the pure deleted
     # record in isolation as well.
     deleted_only = replace(_i3(), fixtures=(_i3().get("fix-rec-legacy-gone"),), relations=())
@@ -586,7 +591,7 @@ def test_same_origin_reposts_cannot_form_e2() -> None:
 
 
 def test_contradictory_quotes_force_unresolved() -> None:
-    result = _recover(_i3(), DRAFT_URL)
+    result = _recover(_i3(), DRAFT_URL, DRAFT_B_URL)
     assert result.claim.status == "unresolved"
     assert result.settled_rung == "unresolved"
     assert result.is_original_source is False
@@ -637,12 +642,12 @@ def test_contradiction_against_live_original_is_not_skipped() -> None:
         independence="independent",
     )
     bundle = replace(i2, fixtures=i2.fixtures + (contra,), relations=i2.relations + (rel,))
-    result = _recover(bundle, LIVE_URL)
+    result = _recover(bundle, LIVE_URL, CONTRA_URL)
     assert result.claim.status == "unresolved"
     assert result.settled_rung == "unresolved"
     assert result.is_original_source is True  # live original WAS recovered, but contested
     quote_attempts = _attempts_for(result, "secondary_quote")
-    assert len(quote_attempts) == 3  # not skipped despite live E3
+    assert len(quote_attempts) == 1  # not skipped despite live E3
     assert result.to_report(report_id="r-contra-live").claims[0].status == "unresolved"
 
 
@@ -689,9 +694,9 @@ def test_attempts_record_method_availability_snapshot_and_failures() -> None:
 
 
 class _StaticProvider:
-    def __init__(self, rung: str, fixtures: Sequence[SourceFixture] = (), name: str = "") -> None:
+    def __init__(self, rung: str, fixtures: Any = (), name: str = "") -> None:
         self.rung = rung
-        self._fixtures = tuple(fixtures)
+        self._fixtures = fixtures if isinstance(fixtures, ProviderRetrieval) else tuple(fixtures)
         self.calls = 0
         if name:
             self.name = name
@@ -733,7 +738,7 @@ def test_fixture_recovery_provider_filters_by_target_and_rung() -> None:
         FixtureRecoveryProvider(rung="live", fixtures=bundle.by_category("official_mirror"))
 
 
-def test_recover_with_providers_short_circuits_after_live_primary() -> None:
+def test_recover_with_providers_queries_all_then_adjudicates() -> None:
     i2 = _i2()
     live = _StaticProvider("live", (i2.get("fix-live-original"),))
     mirror = _StaticProvider("official_mirror", (i2.get("fix-official-mirror"),))
@@ -743,18 +748,28 @@ def test_recover_with_providers_short_circuits_after_live_primary() -> None:
         _request(), _claim(), providers=(quote, archive, mirror, live), target_urls=(LIVE_URL,)
     )
     assert result.claim.status == "verified"
+    assert result.settled_rung == "live"
     assert result.is_original_source is True
-    assert live.calls == 1
-    assert mirror.calls == 0
-    assert archive.calls == 0
-    assert quote.calls == 0
+    # Every registered provider is queried so none can hide a contradiction;
+    # pure adjudication still skips non-contradicting lower rungs.
+    assert (live.calls, mirror.calls, archive.calls, quote.calls) == (1, 1, 1, 1)
+    assert all(_single_attempt(result, r).outcome == "skipped" for r in RECOVERY_RUNGS[1:])
 
 
 def test_recover_with_providers_falls_back_and_index_does_not_block_archive() -> None:
     i3 = _i3()
     live = _RaisingProvider("live", TimeoutError("live connect timed out"))
     mirror = _StaticProvider("official_mirror", (), name="mirror-empty")
-    index = _StaticProvider("index_cache", (_i2().get("fix-index-rss"),))
+    rss = _i2().get("fix-index-rss")
+    legacy_search = replace(
+        rss,
+        fixture_id="fix-legacy-search",
+        retrieval_method="search_index",
+        canonical_url=LEGACY_URL,
+        snapshot=replace(rss.snapshot, snapshot_id="snap-legacy-search"),
+    )
+    index = _StaticProvider("index_cache", (legacy_search,))
+    index.retrieval_method = "search_index"  # type: ignore[attr-defined]
     legacy_archive = _without(i3, "fix-rec-legacy-mirror").get("fix-rec-legacy-archive")
     archive = _StaticProvider("archive", (legacy_archive,))
     quote = _StaticProvider("secondary_quote", (i3.get("fix-rec-independent-audit"),))
@@ -769,8 +784,8 @@ def test_recover_with_providers_falls_back_and_index_does_not_block_archive() ->
     assert result.settled_rung == "archive"
     assert result.is_original_source is False
     assert live.calls == 1 and mirror.calls == 1 and index.calls == 1
-    assert archive.calls == 1
-    assert quote.calls == 0  # settled by archive E3
+    assert archive.calls == 1 and quote.calls == 1
+    assert _single_attempt(result, "index_cache").retrieval_method == "search_index"
     by_reason = {f.failure_reason: f for f in result.failures}
     assert "http_410_gone" in by_reason
     assert "provider_exception" in by_reason
@@ -812,7 +827,7 @@ def test_provider_contract_violations_abort_loudly() -> None:
 
     bad_shape = _StaticProvider("live", ())  # type: ignore[arg-type]
     bad_shape._fixtures = "not-a-sequence"  # type: ignore[assignment]
-    with pytest.raises(InvestigationRecoveryError, match="must return a sequence"):
+    with pytest.raises(InvestigationRecoveryError, match="must return SourceFixture sequence"):
         recover_with_providers(_request(), _claim(), providers=(bad_shape,))
 
     bad_item = _StaticProvider("live", ("fix-live-original",))  # type: ignore[arg-type]
@@ -863,7 +878,7 @@ def test_recover_request_builds_multi_claim_i1_report() -> None:
         bundle=bundle,
         target_urls_by_claim={
             "c-legacy": (LEGACY_URL,),
-            "c-live-e2": (LIVE_URL,),
+            "c-live-e2": (LIVE_URL, AUDIT_URL),
             "c-timeout": (STATUS_URL,),
         },
         inferences={"c-timeout": InferenceInput(rationale="no public postmortem captured")},
@@ -893,7 +908,7 @@ def test_recover_request_empty_and_duplicate_guards() -> None:
 
 
 def test_single_and_batch_canonical_round_trip_and_json_guards() -> None:
-    result = _recover(_i3(), DRAFT_URL)
+    result = _recover(_i3(), DRAFT_URL, DRAFT_B_URL)
     raw = result.to_canonical_bytes()
     assert ClaimRecoveryResult.from_canonical_bytes(raw) == result
     assert ClaimRecoveryResult.from_dict(result.to_dict()).to_canonical_bytes() == raw
@@ -959,7 +974,7 @@ def test_recover_claim_rejects_invalid_arguments() -> None:
 def test_reproduction_input_validation_and_scope_checks() -> None:
     with pytest.raises(InvestigationRecoveryError, match="sha256"):
         ReproductionInput(reproduced_from="md5:abcd", snapshot_ids=("s1",), note="n")
-    with pytest.raises(InvestigationRecoveryError, match="1..10000"):
+    with pytest.raises(InvestigationRecoveryError, match="must not be empty"):
         ReproductionInput(reproduced_from=ARTIFACT_DIGEST, snapshot_ids=(), note="n")
     with pytest.raises(InvestigationRecoveryError, match="duplicates"):
         ReproductionInput(
@@ -1000,11 +1015,11 @@ def test_inference_and_attempt_invariants_reject_impersonation() -> None:
         rung="live", retrieval_method="live_http", outcome="selected", availability="available"
     )
     with pytest.raises(InvestigationRecoveryError, match="reserved for a selected live_original"):
-        RecoveryAttempt(**{**base, "rung": "official_mirror", "fixture_id": "f1", "snapshot_id": "s1", "evidence_level": "E3", "is_original_source": True})
+        RecoveryAttempt(rung="official_mirror", retrieval_method="official_mirror", outcome="selected", availability="available", fixture_id="f1", snapshot_id="s1", evidence_id="ev-1", evidence_level="E3", is_original_source=True)
     with pytest.raises(InvestigationRecoveryError, match="index_cache metadata"):
-        RecoveryAttempt(rung="index_cache", retrieval_method="rss_feed", outcome="selected", availability="metadata_only", fixture_id="f1", evidence_level="E3")
+        RecoveryAttempt(rung="index_cache", retrieval_method="rss_feed", outcome="selected", availability="metadata_only", fixture_id="f1", evidence_id="ev-1", evidence_level="E3")
     with pytest.raises(InvestigationRecoveryError, match="inference can only produce E0"):
-        RecoveryAttempt(rung="inference", retrieval_method="inference", outcome="selected", availability="not_found", evidence_level="E1")
+        RecoveryAttempt(rung="inference", retrieval_method="inference", outcome="selected", availability="not_found", evidence_id="ev-1", evidence_level="E1")
     with pytest.raises(InvestigationRecoveryError, match="requires failure_reason"):
         RecoveryAttempt(rung="live", retrieval_method="live_http", outcome="failed", availability="not_found")
     with pytest.raises(InvestigationRecoveryError, match="must not link evidence"):
@@ -1027,7 +1042,7 @@ def test_result_invariants_reject_tampered_status_and_order() -> None:
     with pytest.raises(InvestigationRecoveryError, match="verified claim requires E3 or E4"):
         ClaimRecoveryResult.from_dict(weak_data)
 
-    e2_data = _recover(_i3(), LIVE_URL).to_dict()
+    e2_data = _recover(_i3(), LIVE_URL, AUDIT_URL).to_dict()
     e2_data["claim"]["status"] = "verified"
     with pytest.raises(InvestigationRecoveryError, match="verified claim requires E3 or E4"):
         ClaimRecoveryResult.from_dict(e2_data)
@@ -1091,7 +1106,7 @@ def test_input_and_failure_records_round_trip() -> None:
     assert ReproductionInput.from_dict(rep.to_dict()) == rep
     with pytest.raises(InvestigationRecoveryError, match="missing field"):
         ReproductionInput.from_dict({})
-    with pytest.raises(InvestigationRecoveryError, match="sequence of id strings"):
+    with pytest.raises(InvestigationRecoveryError, match="sequence of str"):
         ReproductionInput(ARTIFACT_DIGEST, "snap-a", "n")  # type: ignore[arg-type]
 
     failure = RecoveryFailure(
@@ -1145,15 +1160,15 @@ def test_field_validators_reject_malformed_values() -> None:
     with pytest.raises(InvestigationRecoveryError, match="must be a list"):
         ClaimRecoveryResult.from_dict({**_recover(_i3(), LEGACY_URL).to_dict(), "evidences": "bad"})
     with pytest.raises(InvestigationRecoveryError, match="exceeds 10000 items"):
-        recovery_mod._require_object_list("T", "f", [{}] * 10_001)
+        models_mod.require_object_list("T", "f", [{}] * 10_001)
     with pytest.raises(InvestigationRecoveryError, match="list of objects"):
-        recovery_mod._require_object_list("T", "f", [1])
+        models_mod.require_object_list("T", "f", [1])
     with pytest.raises(InvestigationRecoveryError, match="must be a sequence"):
-        recovery_mod._check_sequence("f", "bad", Claim)
+        models_mod.check_sequence("f", "bad", Claim)
     with pytest.raises(InvestigationRecoveryError, match="exceeds 10000 items"):
-        recovery_mod._check_sequence("f", [None] * 10_001, Claim)
+        models_mod.check_sequence("f", [None] * 10_001, Claim)
     with pytest.raises(InvestigationRecoveryError, match="entries must be"):
-        recovery_mod._check_sequence("f", ("bad",), Claim)
+        models_mod.check_sequence("f", ("bad",), Claim)
     with pytest.raises(InvestigationRecoveryError, match="non-finite JSON number"):
         ClaimRecoveryResult.from_canonical_bytes(b'{"v": NaN}')
     with pytest.raises(InvestigationRecoveryError, match="generated_at"):
@@ -1170,7 +1185,7 @@ def test_attempt_and_result_invariant_edges() -> None:
             availability="not_attempted", failure_reason="no_candidate",
         )
     with pytest.raises(InvestigationRecoveryError, match="requires a fixture_id"):
-        RecoveryAttempt(**{**base, "outcome": "partial"})
+        RecoveryAttempt(**{**base, "outcome": "partial", "evidence_id": "ev-1", "evidence_level": "E3"})
 
     good = _recover(_i2(), LIVE_URL)
     with pytest.raises(InvestigationRecoveryError, match="claim must be"):
@@ -1269,7 +1284,7 @@ def test_serialization_and_report_error_wrapping(monkeypatch: pytest.MonkeyPatch
     def _boom(value: Any) -> bytes:
         raise InvestigationContractError("encoder failure")
 
-    monkeypatch.setattr(recovery_mod, "canonical_json_bytes", _boom)
+    monkeypatch.setattr(models_mod, "canonical_json_bytes", _boom)
     with pytest.raises(InvestigationRecoveryError, match="not canonically serializable"):
         result.to_canonical_bytes()
     with pytest.raises(InvestigationRecoveryError, match="not canonically serializable"):
@@ -1280,7 +1295,8 @@ def test_batch_dedupes_shared_artifact_digests_and_exposes_failures() -> None:
     bundle = _i2()
     rep = ReproductionInput(ARTIFACT_DIGEST, ("snap-live-original",), "recompute timestamp")
     batch = recover_request(
-        _request(), (_claim("c-1"), _claim("c-2")), bundle=bundle, reproductions=(rep,)
+        _request(), (_claim("c-1"), _claim("c-2")), bundle=bundle,
+        reproductions_by_claim={"c-1": (rep,), "c-2": (rep,)},
     )
     assert batch.artifact_digests == (ARTIFACT_DIGEST,)
     assert batch.failures == ()
@@ -1308,10 +1324,11 @@ def test_scope_and_orchestration_argument_guards(monkeypatch: pytest.MonkeyPatch
         recover_claim(_claim(), bundle=_i2(), target_urls=(LIVE_URL,))
     monkeypatch.undo()
 
-    with pytest.raises(InvestigationRecoveryError, match="cannot build inference E0"):
-        recover_claim(
-            _claim(), fixtures=(), inference=InferenceInput(rationale="x" * 4090)
-        )
+    bounded = recover_claim(
+        _claim(), fixtures=(), inference=InferenceInput(rationale="x" * 4090)
+    )
+    assert bounded.claim.status == "unverified"
+    assert len(bounded.evidences[0].note.encode("utf-8")) <= 4096
     with pytest.raises(InvestigationRecoveryError, match="request must be"):
         recover_request({}, ())  # type: ignore[arg-type]
     with pytest.raises(InvestigationRecoveryError, match="target_urls_by_claim"):
@@ -1325,7 +1342,7 @@ def test_scope_and_orchestration_argument_guards(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(InvestigationRecoveryError, match="providers must be"):
         recover_with_providers(_request(), _claim(), providers="bad")  # type: ignore[arg-type]
 
-    # Non-scope errors during intermediate provider probing still propagate.
+    # Reproduction referencing an unknown snapshot still fails at final validation.
     with pytest.raises(InvestigationRecoveryError, match="unknown, out-of-scope"):
         recover_with_providers(
             _request(),
@@ -1350,3 +1367,356 @@ def test_scope_and_orchestration_argument_guards(monkeypatch: pytest.MonkeyPatch
     )
     assert err.failures[0].provider.startswith("provider-")
     assert weird.name == "!!!"
+
+
+# ---------------------------------------------------------------------------
+# Review round 2 regressions (#1460): P1 critical + P2 warnings
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_quote(
+    fixture_id: str,
+    url: str,
+    *,
+    retrieved_at: str = "2026-09-26T00:20:00Z",
+    canonical_url: str = "",
+    text: str | None = None,
+) -> SourceFixture:
+    body = f"<html><body>{text or (fixture_id + ' unique body')}</body></html>".encode()
+    digest = sha256_digest(body)
+    return SourceFixture(
+        fixture_id=fixture_id,
+        category="secondary_quotation",
+        retrieval_method="secondary_quote",
+        availability="available",
+        evidence_level="E1",
+        requested_url=url,
+        retrieved_at=retrieved_at,
+        canonical_url=canonical_url,
+        http_status=200,
+        content_type="text/html; charset=utf-8",
+        content_file=f"sources/{fixture_id}.html",
+        content_sha256=digest,
+        snapshot=SourceSnapshot(
+            snapshot_id="snap-" + fixture_id.removeprefix("fix-"),
+            source_id="src-" + fixture_id,
+            uri=url,
+            captured_at=retrieved_at,
+            content_hash=digest,
+            kind="secondary",
+            excerpt=fixture_id,
+        ),
+    ).with_payload(body)
+
+
+def test_p1_provider_supplied_contradiction_forces_unresolved() -> None:
+    i2 = _i2()
+    payload = b"<p>Activation delayed to November.</p>"
+    digest = sha256_digest(payload)
+    contra = SourceFixture(
+        fixture_id="fix-prov-contra", category="secondary_quotation",
+        retrieval_method="secondary_quote", availability="available", evidence_level="E1",
+        requested_url=CONTRA_URL, retrieved_at="2026-09-26T00:40:00Z", http_status=200,
+        content_type="text/html", content_file="sources/prov_contra.html", content_sha256=digest,
+        snapshot=SourceSnapshot(
+            snapshot_id="snap-prov-contra", source_id="src-prov-critique", uri=CONTRA_URL,
+            captured_at="2026-09-26T00:40:00Z", content_hash=digest,
+            kind="secondary", excerpt="Activation delayed to November.",
+        ),
+    ).with_payload(payload)
+    rel = SourceRelation(
+        relation_id="rel-prov-contra", from_snapshot="snap-prov-contra",
+        to_snapshot="snap-live-original", relation="contradicts", independence="independent",
+    )
+    live = _StaticProvider("live", (i2.get("fix-live-original"),))
+    # 1) Relations bundled with the lower-rung provider's retrieval envelope.
+    quote = _StaticProvider("secondary_quote", ProviderRetrieval((contra,), (rel,)))  # type: ignore[arg-type]
+    result = recover_with_providers(
+        _request(), _claim(), providers=(live, quote), target_urls=(LIVE_URL, CONTRA_URL)
+    )
+    assert live.calls == 1 and quote.calls == 1
+    assert result.claim.status == "unresolved"
+    assert result.settled_rung == "unresolved"
+    assert {e.level for e in result.evidences} == {"E3", "E1"}
+
+    # 2) Deferred relations= passed before the provider snapshot exists.
+    deferred = recover_with_providers(
+        _request(), _claim(),
+        providers=(live, _StaticProvider("secondary_quote", (contra,))),
+        relations=(rel,), target_urls=(LIVE_URL, CONTRA_URL),
+    )
+    assert deferred.claim.status == "unresolved"
+    assert deferred.to_report(report_id="r-deferred-contra").claims[0].status == "unresolved"
+
+    # 3) Unresolvable deferred relation endpoints still fail strictly at the end.
+    dangling = SourceRelation(
+        relation_id="rel-dangling-provider", from_snapshot="snap-prov-contra",
+        to_snapshot="snap-never-returned", relation="contradicts",
+    )
+    with pytest.raises(InvestigationRecoveryError, match="unknown snapshot"):
+        recover_with_providers(
+            _request(), _claim(), providers=(live,), relations=(dangling,)
+        )
+
+
+def test_p1_e4_can_reference_later_provider_snapshot_and_e2_e4_verifies() -> None:
+    i3 = _i3()
+    audit = i3.get("fix-rec-independent-audit")
+    rep = ReproductionInput(
+        reproduced_from=ARTIFACT_DIGEST,
+        snapshot_ids=("snap-rec-independent-audit",),
+        note="recomputed activation timestamp from raw validator audit inputs",
+    )
+    result = recover_with_providers(
+        _request(), _claim(),
+        providers=(_StaticProvider("secondary_quote", (audit,)),),
+        fixtures=(),
+        reproductions=(rep,),
+    )
+    assert result.claim.status == "verified"
+    assert result.evidence_level == "E4"
+    assert result.settled_rung == REPRODUCTION_RUNG
+    assert result.is_original_source is False
+
+    # When a primary archive E3 is also recovered, the retrieval rung stays primary.
+    legacy_archive = _without(i3, "fix-rec-legacy-mirror").get("fix-rec-legacy-archive")
+    both = recover_with_providers(
+        _request(), _claim(),
+        providers=(_StaticProvider("archive", (legacy_archive,)),),
+        fixtures=(i3.get("fix-rec-legacy-gone"),),
+        target_urls=(LEGACY_URL,),
+        reproductions=(ReproductionInput(ARTIFACT_DIGEST, ("snap-rec-legacy-archive",), "recompute"),),
+    )
+    assert both.claim.status == "verified" and both.evidence_level == "E4"
+    assert both.settled_rung == "archive"
+
+    # E2 + E4 without E3 must settle as verified (not corroborated).
+    i2 = _i2()
+    quotes = (i2.get("fix-secondary-quote"), i2.get("fix-secondary-corroboration"))
+    e2e4 = recover_claim(
+        _claim(),
+        fixtures=quotes,
+        reproductions=(ReproductionInput(ARTIFACT_DIGEST, ("snap-secondary-quote",), "recompute"),),
+    )
+    assert {e.level for e in e2e4.evidences} == {"E1", "E2", "E4"} or {e.level for e in e2e4.evidences} == {"E2", "E4"}
+    assert e2e4.claim.status == "verified"
+    assert e2e4.settled_rung == REPRODUCTION_RUNG
+    assert e2e4.is_original_source is False
+
+
+def test_p1_recover_request_dispatches_reproductions_per_claim() -> None:
+    i2 = _i2()
+    quotes = (i2.get("fix-secondary-quote"), i2.get("fix-secondary-corroboration"))
+    batch = recover_request(
+        _request(), (_claim("c-a"), _claim("c-b")),
+        fixtures=quotes,
+        reproductions_by_claim={
+            "c-a": (ReproductionInput(ARTIFACT_DIGEST, ("snap-secondary-quote",), "recompute A"),),
+        },
+    )
+    by_id = {r.claim.claim_id: r for r in batch.results}
+    assert by_id["c-a"].claim.status == "verified"
+    assert by_id["c-a"].evidence_level == "E4"
+    assert by_id["c-b"].claim.status == "corroborated"
+    assert by_id["c-b"].evidence_level == "E2"
+    assert all(e.level != "E4" for e in by_id["c-b"].evidences)
+    assert by_id["c-b"].artifact_digests == ()
+
+
+def test_p1_url_scope_never_merges_corroborates_or_contradicts() -> None:
+    url_a, url_b = "https://a.fixture.invalid/notice", "https://b.fixture.invalid/notice"
+    live_a = replace(
+        _i2().get("fix-live-original"), fixture_id="fix-live-a", requested_url=url_a,
+        canonical_url=url_a, snapshot=replace(_i2().get("fix-live-original").snapshot, snapshot_id="snap-live-a", source_id="src-a", uri=url_a),
+    )
+    body_b = b"<html><body>Independent original B with distinct bytes</body></html>"
+    live_b = replace(
+        _i2().get("fix-live-original"), fixture_id="fix-live-b", requested_url=url_b,
+        canonical_url=url_b, content_sha256=sha256_digest(body_b), payload=body_b,
+        snapshot=replace(_i2().get("fix-live-original").snapshot, snapshot_id="snap-live-b", source_id="src-b", uri=url_b, content_hash=sha256_digest(body_b), excerpt="Independent original B"),
+    )
+    for rel_kind in ("contradicts", "corroborates"):
+        rel = SourceRelation(
+            relation_id=f"rel-ab-{rel_kind}", from_snapshot="snap-live-a",
+            to_snapshot="snap-live-b", relation=rel_kind, independence="independent",
+        )
+        bundle = FixtureBundle(
+            bundle_id=f"b-scope-{rel_kind}", description="two independent live originals",
+            created_at="2026-09-26T01:00:00Z", fixtures=(live_a, live_b), relations=(rel,),
+        )
+        result = _recover(bundle, url_a)
+        assert [s.snapshot_id for s in result.snapshots] == ["snap-live-a"]
+        assert result.is_original_source is True
+        provider = FixtureRecoveryProvider(rung="live", fixtures=(live_a, live_b), target_urls=(url_a,))
+        assert [f.fixture_id for f in provider.retrieve(_request(), _claim())] == ["fix-live-a"]
+
+
+def test_p1_deserialization_enforces_rung_caps_and_attempt_links() -> None:
+    with pytest.raises(InvestigationRecoveryError, match="secondary_quote allows evidence levels"):
+        RecoveryAttempt(rung="secondary_quote", retrieval_method="secondary_quote", outcome="selected", availability="available", fixture_id="f1", evidence_id="ev1", evidence_level="E3")
+    with pytest.raises(InvestigationRecoveryError, match="official_mirror allows evidence levels"):
+        RecoveryAttempt(rung="official_mirror", retrieval_method="official_mirror", outcome="partial", availability="available", fixture_id="f1", evidence_id="ev1", evidence_level="E1")
+    with pytest.raises(InvestigationRecoveryError, match="retrieval_method must be one of"):
+        RecoveryAttempt(rung="live", retrieval_method="web_archive", outcome="selected", availability="available", fixture_id="f1", evidence_id="ev1", evidence_level="E3", is_original_source=True)
+
+    good = _recover(_i2(), LIVE_URL)
+    bad_ref = good.to_dict()
+    bad_ref["attempts"][0]["evidence_id"] = "ev-missing"
+    with pytest.raises(InvestigationRecoveryError, match="unknown evidence_id"):
+        ClaimRecoveryResult.from_dict(bad_ref)
+
+    bad_level = _recover(_i3(), LIVE_URL, AUDIT_URL).to_dict()
+    rep_attempt = next(a for a in bad_level["attempts"] if a["evidence_level"] == "E2")
+    rep_attempt["evidence_level"] = "E1"
+    with pytest.raises(InvestigationRecoveryError, match="does not match linked evidence"):
+        ClaimRecoveryResult.from_dict(bad_level)
+
+    dup_ev = good.to_dict()
+    dup_ev["evidences"].append(dict(dup_ev["evidences"][0]))
+    with pytest.raises(InvestigationRecoveryError, match="duplicate evidence_id"):
+        ClaimRecoveryResult.from_dict(dup_ev)
+
+    orphan = good.to_dict()
+    orphan["attempts"][0]["evidence_id"] = ""
+    with pytest.raises(InvestigationRecoveryError, match="requires linked evidence|has no backing attempt"):
+        ClaimRecoveryResult.from_dict(orphan)
+
+    e4 = _recover(_i2(), LIVE_URL, reproductions=(ReproductionInput(ARTIFACT_DIGEST, ("snap-live-original",), "recompute"),))
+    bad_e4 = e4.to_dict()
+    bad_e4["artifact_digests"] = []
+    with pytest.raises(InvestigationRecoveryError, match="digest not in artifact_digests"):
+        ClaimRecoveryResult.from_dict(bad_e4)
+
+    bad_req = good.to_dict()
+    bad_req["request"] = {}
+    with pytest.raises(InvestigationRecoveryError):
+        ClaimRecoveryResult.from_dict(bad_req)
+
+    same_origin = _i2()
+    ev_fake = Evidence(evidence_id="ev-same", claim_id="c-i3", level="E2", snapshot_ids=("snap-live-original", "snap-official-mirror"), independence="independent")
+    fake_attempts = tuple(
+        RecoveryAttempt(
+            rung=r, retrieval_method=m, outcome="skipped", availability="not_attempted",
+        ) if r != "secondary_quote" else RecoveryAttempt(
+            rung=r, retrieval_method=m, outcome="selected", availability="available",
+            fixture_id=f, snapshot_id=s, evidence_id="ev-same", evidence_level="E2",
+        )
+        for r, m, f, s in (
+            ("live", "live_http", "", ""),
+            ("official_mirror", "official_mirror", "", ""),
+            ("index_cache", "rss_feed", "", ""),
+            ("archive", "web_archive", "", ""),
+            ("secondary_quote", "secondary_quote", "fix-live-original", "snap-live-original"),
+            ("inference", "inference", "", ""),
+            ("unresolved", "unresolved", "", ""),
+        )
+    )
+    with pytest.raises(InvestigationRecoveryError, match="same origin group"):
+        ClaimRecoveryResult(
+            claim=Claim(claim_id="c-i3", investigation_id="inv-i3", text="t", status="corroborated", evidence_ids=("ev-same",)),
+            evidences=(ev_fake,), snapshots=(same_origin.get("fix-live-original").snapshot, same_origin.get("fix-official-mirror").snapshot),
+            attempts=fake_attempts, evidence_level="E2", settled_rung="live", target_urls=(LIVE_URL,), is_original_source=False,
+            relations=tuple(
+                r for r in same_origin.effective_relations()
+                if {r.from_snapshot, r.to_snapshot} <= {"snap-live-original", "snap-official-mirror"}
+            ),
+        )
+
+
+def test_p1_batch_integrity_checks() -> None:
+    batch = recover_request(_request(), (_claim(),), bundle=_i3(), target_urls_by_claim={"c-i3": (LEGACY_URL,)})
+    with pytest.raises(InvestigationRecoveryError, match="duplicate snapshot_id"):
+        replace(batch, snapshots=batch.snapshots * 2)
+    dangling = SourceRelation(relation_id="rel-batch-dangling", from_snapshot="snap-rec-legacy-mirror", to_snapshot="snap-missing", relation="contradicts")
+    with pytest.raises(InvestigationRecoveryError, match="unknown snapshot"):
+        replace(batch, relations=batch.relations + (dangling,))
+    with pytest.raises(InvestigationRecoveryError, match="missing child snapshot"):
+        replace(batch, snapshots=(), relations=())
+    other_req = replace(_request(), question="different?")
+    child = replace(batch.results[0], request=other_req)
+    with pytest.raises(InvestigationRecoveryError, match="request does not match"):
+        replace(batch, results=(child,))
+
+
+def test_p2_evidence_id_namespaces_and_full_digest() -> None:
+    q1 = _synthetic_quote("fix-q1", "https://one.fixture.invalid/a")
+    q2 = _synthetic_quote("fix-q2", "https://two.fixture.invalid/b", retrieved_at="2026-09-26T00:22:00Z")
+    q_e2 = _synthetic_quote("fix-e2", "https://critique.fixture.invalid/c", retrieved_at="2026-09-26T00:25:00Z")
+    contra = SourceRelation(
+        relation_id="rel-e2-contra", from_snapshot=q_e2.snapshot.snapshot_id,
+        to_snapshot=q1.snapshot.snapshot_id, relation="contradicts", independence="independent",
+    )
+    # q1+q2 form E2 while blocked q_e2 (fixture_id='fix-e2') mints standalone E1:
+    # previously both used ev-c1-secondary_quote-e2 and collided.
+    result = recover_claim(_claim("c1"), fixtures=(q1, q2, q_e2), relations=(contra,))
+    assert result.claim.status == "unresolved"
+    ids = [e.evidence_id for e in result.evidences]
+    assert len(ids) == len(set(ids))
+    assert "ev-c1-secondary_quote-fix-e2" in ids
+    assert any(i.startswith("ev-c1-e2-") for i in ids)
+
+    e4 = recover_claim(_claim("c1"), fixtures=(q1,), reproductions=(ReproductionInput(ARTIFACT_DIGEST, (q1.snapshot.snapshot_id,), "recompute"),))
+    e4_ids = [e.evidence_id for e in e4.evidences if e.level == "E4"]
+    assert len(e4_ids) == 1 and len(e4_ids[0]) <= 128
+    assert ARTIFACT_DIGEST.split(":", 1)[1] in e4_ids[0]  # full 64-hex digest preserved
+
+
+def test_p2_same_origin_non_representative_quote_is_skipped() -> None:
+    q1 = _synthetic_quote("fix-q1", "https://one.fixture.invalid/a", retrieved_at="2026-09-26T00:20:00Z")
+    q1_dup = _synthetic_quote("fix-q1-dup", "https://one.fixture.invalid/a-copy", retrieved_at="2026-09-26T00:21:00Z", canonical_url=q1.requested_url)
+    q2 = _synthetic_quote("fix-q2", "https://two.fixture.invalid/b", retrieved_at="2026-09-26T00:22:00Z")
+    result = recover_claim(_claim(), fixtures=(q1, q1_dup, q2))
+    assert result.claim.status == "corroborated"
+    e2 = next(e for e in result.evidences if e.level == "E2")
+    assert e2.snapshot_ids == (q1.snapshot.snapshot_id, q2.snapshot.snapshot_id)
+    dup_attempt = next(a for a in _attempts_for(result, "secondary_quote") if a.fixture_id == "fix-q1-dup")
+    assert dup_attempt.outcome == "skipped"
+    assert dup_attempt.evidence_id == ""
+    assert dup_attempt.snapshot_id == q1_dup.snapshot.snapshot_id
+    assert dup_attempt.detail == f"deduplicated_same_origin:{q1.snapshot.snapshot_id}"
+
+
+def test_p2_provider_validation_limits_and_unloaded_payload_upgrade() -> None:
+    bad_rung = _StaticProvider("bogus-rung", ())
+    with pytest.raises(InvestigationRecoveryError, match="provider.rung"):
+        recover_with_providers(_request(), _claim(), providers=(bad_rung,))
+    bad_method = _StaticProvider("index_cache", ())
+    bad_method.retrieval_method = "live_http"  # type: ignore[attr-defined]
+    with pytest.raises(InvestigationRecoveryError, match="provider.retrieval_method"):
+        recover_with_providers(_request(), _claim(), providers=(bad_method,))
+    assert FixtureRecoveryProvider(rung="index_cache", fixtures=(), retrieval_method="search_index").retrieval_method == "search_index"
+
+    live = _i2().get("fix-live-original")
+    flood = _StaticProvider("live", [live] * 10_001)
+    with pytest.raises(InvestigationRecoveryError, match="too many fixtures"):
+        recover_with_providers(_request(), _claim(), providers=(flood,))
+
+    # Unloaded manifest fixture + provider returning verified payload with same metadata.
+    unloaded = parse_fixture_bundle(GOLDEN_I2.read_bytes()).get("fix-live-original")
+    assert not unloaded.has_verified_payload
+    upgraded = recover_with_providers(
+        _request(), _claim(), fixtures=(unloaded,), providers=(_StaticProvider("live", (live,)),),
+    )
+    assert upgraded.claim.status == "verified"
+    assert upgraded.is_original_source is True
+
+
+def test_p2_round_trip_size_cap_is_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _recover(_i3(), LEGACY_URL)
+    batch = recover_request(_request(), (_claim(),), bundle=_i3())
+    monkeypatch.setattr(models_mod, "MAX_RECOVERY_PAYLOAD_BYTES", 256)
+    with pytest.raises(InvestigationRecoveryError, match="round-trip limit"):
+        result.to_canonical_bytes()
+    with pytest.raises(InvestigationRecoveryError, match="round-trip limit"):
+        batch.to_canonical_bytes()
+    with pytest.raises(InvestigationRecoveryError, match="size limit"):
+        ClaimRecoveryResult.from_canonical_bytes(b" " * 257)
+
+
+def test_p2_earliest_snapshot_key_orders_groups_chronologically() -> None:
+    q_late = _synthetic_quote("fix-a-late", "https://late.fixture.invalid/a", retrieved_at="2026-09-26T05:00:00Z")
+    q_early = _synthetic_quote("fix-z-early", "https://early.fixture.invalid/b", retrieved_at="2026-09-26T01:00:00Z")
+    assert recovery_mod._earliest_snapshot_key((q_late, q_early)) == ("2026-09-26T01:00:00Z", "snap-z-early")
+    result = recover_claim(_claim(), fixtures=(q_late, q_early))
+    e2 = next(e for e in result.evidences if e.level == "E2")
+    assert e2.snapshot_ids == ("snap-z-early", "snap-a-late")
