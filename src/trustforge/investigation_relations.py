@@ -1,81 +1,75 @@
 """Investigation Mode I4: source relation classification and independence groups (#1461).
 
 Platform-owned, deterministic classification/inference layer on top of the I1
-investigation contract (:mod:`trustforge.investigation_contract`) and the I2
-source/archive fixtures (:mod:`trustforge.investigation_fixtures`).  No ML
+investigation contract (:mod:`trustforge.investigation_contract`), the I2
+source/archive fixtures (:mod:`trustforge.investigation_fixtures`), and the I4
+canonical URL normalizer (:mod:`trustforge.investigation_url`).  No ML
 clustering, no network, no clocks, and no file IO live in this module.
 
 Relation kinds (:data:`RELATION_KINDS`)
 ---------------------------------------
 ``original``
-    Canonical origin of an origin group, or an affirmatively independent report
-    (``corroborates`` + ``independence="independent"`` with no lineage edge).
+    Canonical origin/earlier edition of an origin group, or an affirmatively
+    independent report (``corroborates`` + ``independence="independent"`` with
+    no lineage edge or same-origin declaration).
 ``official_mirror``
     Publisher-operated mirror of the target's canonical URL / primary bytes.
 ``syndicated_copy``
     Verbatim republication, wire repost, third-party archival capture, or
     same-canonical-document metadata pointer.  Never independent corroboration.
 ``quote``
-    Secondary text whose captured excerpt quotes the target verbatim (or an
-    explicit ``derives_from`` quotation edge) without an affirmative independent
-    corroboration declaration.  Never independent corroboration of its source.
+    Non-primary text quoting a primary target verbatim (captured excerpt >=
+    :data:`MIN_QUOTE_EXCERPT_CHARS` in the target's verified payload or longer
+    primary excerpt), or an explicit ``derives_from`` quotation edge, without an
+    affirmative independent corroboration declaration.
 ``update``
-    Later edition of the same canonical article by the same source (same
+    Later edition of the same canonical article by the same source (shared
     canonical URL key + ``source_id``, different content hash, later capture),
-    or an explicit ``update`` declaration.  Same lineage, not an independent vote.
+    or an explicit ``update`` declaration.  Same lineage, not an independent
+    vote; the reverse pair classifies as ``original`` (``same_entity``).
 ``contradiction``
-    Explicit ``contradicts`` relation or ``contradiction`` declaration.  Distinct
-    origin group that conflicts with the corroborating set.
+    Explicit ``contradicts`` relation or ``contradiction`` declaration between
+    distinct origin groups.  A contradiction inside one origin group is a
+    poison pill and raises :class:`InvestigationRelationError`.
 ``unknown``
     Insufficient evidence.  Independence stays ``unknown`` — never guessed as
     ``independent`` and never counted in ``independent_group_count``.
 
-Canonical URL normalization rules (:func:`canonicalize_url`)
-------------------------------------------------------------
-1. Only absolute ``http``/``https`` URLs are groupable; credentials, backslashes,
-   whitespace/control characters, malformed hosts, and out-of-range ports are
-   rejected (``try_canonicalize_url`` returns ``None`` instead of raising).
-2. Scheme and host are lowercased; a single trailing DNS root dot on the host is
-   removed; IPv6 hex digits inside ``[...]`` are lowercased.  ``www.`` is *not*
-   stripped and path case is preserved.
-3. Default ports (``http:80``, ``https:443``) are removed; non-default ports are
-   kept.  ``http`` and ``https`` remain distinct schemes.
-4. Fragments (``#...``, including text fragments) are always stripped because
-   they are client-side only.  An empty path becomes ``/``.
-5. Tracking query parameters are stripped case-insensitively (after
-   form/percent-decoding the parameter name): prefixes ``utm_``, ``mc_``,
-   ``pk_``, ``piwik_``, ``matomo_`` and exact names in
-   :data:`TRACKING_QUERY_PARAMS`.
-6. Remaining query semantics are preserved: values and bare-key vs ``key=``
-   forms are kept verbatim, empty ``&`` segments are dropped, and parameters
-   are stably sorted by decoded name (preserving the relative order of repeated
-   keys).  If no parameters remain, ``?`` is omitted.
+Scale limit (fail closed)
+-------------------------
+Soft verbatim-quote inference scans unlinked non-primary singletons against
+primary captures over a frozen Phase A component snapshot and batches unions
+afterwards.  If ``len(quote_candidates) * len(primaries)`` exceeds
+:data:`MAX_QUOTE_SCAN_PAIRS`, :func:`analyze_sources` raises
+:class:`InvestigationRelationError` rather than silently skipping same-origin
+quotes.
 
-Independence and dedup invariants
----------------------------------
-- Origin groups merge snapshots sharing ``source_id``, normalized requested or
-  canonical URL keys, ``content_hash``, I1 ``same_source_group``/``derives_from``
-  /``same_entity`` edges, I4 same-origin declarations, or (bounded) verbatim
-  primary-payload quotation without an independent-corroboration override.
-- ``independent_group_count`` counts only the anchor origin group plus origin
-  groups reachable through affirmative ``independent`` corroboration edges that
-  do not contradict any group already in the corroborating set.  Groups with no
-  confirmed independence stay ``unknown`` and are never counted as independent.
+Independence, disputes, and dedup invariants
+--------------------------------------------
+- Origin groups merge snapshots sharing ``source_id``, canonical URL keys,
+  ``content_hash``, I1 ``same_source_group``/``derives_from``/``same_entity``
+  edges (symmetric for group/entity), I4 same-origin declarations, or a unique
+  verbatim primary quotation.
+- Both ``corroborates(independent)`` and ``contradicts`` inside one origin group
+  are rejected, and conflicting explicit declarations on a pair fail closed.
+- ``independent_group_count`` is order-independent: take graph reachability from
+  the anchor group over affirmative ``independent`` edges, drop groups that
+  contradict the anchor, then drop *all* groups involved in any mutual
+  contradiction among the remaining candidates (disputed groups are never
+  admitted by hash/ID tie-break; adjudicate via claim scoping or explicit
+  declarations).
 - Every multi-member origin group projects a ``same_source_group``
   (``same_entity``) star to its anchor in :attr:`RelationAnalysis.relations`, so
-  I1 ``InvestigationReport`` rejects E2 corroboration across mirrors/reposts
-  even when URLs differed only by tracking parameters or fragments.
+  I1 ``InvestigationReport`` rejects E2 corroboration across mirrors/reposts.
 """
 
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
-from types import MappingProxyType
 from typing import Any, ClassVar, Iterable, Mapping
 
 from trustforge.investigation_contract import (
@@ -85,12 +79,20 @@ from trustforge.investigation_contract import (
     InvestigationReport,
     SourceRelation,
     SourceSnapshot,
-    canonical_json_bytes,
 )
 from trustforge.investigation_fixtures import (
     FixtureBundle,
     SourceFixture,
     sha256_digest,
+)
+from trustforge.investigation_url import (
+    DEFAULT_PORTS,
+    TRACKING_QUERY_PARAMS,
+    TRACKING_QUERY_PREFIXES,
+    InvestigationRelationError,
+    canonicalize_url,
+    is_tracking_param,
+    try_canonicalize_url,
 )
 
 RELATION_SCHEMA = "trustforge.investigation.relations/v1"
@@ -112,59 +114,25 @@ SAME_ORIGIN_KINDS: frozenset[str] = frozenset(
 
 GROUP_ROLES: tuple[str, ...] = ("corroborating", "contradicting", "unknown")
 
-TRACKING_QUERY_PREFIXES: tuple[str, ...] = (
-    "utm_",
-    "mc_",
-    "pk_",
-    "piwik_",
-    "matomo_",
-)
-
-TRACKING_QUERY_PARAMS: frozenset[str] = frozenset(
-    {
-        "fbclid",
-        "gclid",
-        "dclid",
-        "msclkid",
-        "twclid",
-        "ttclid",
-        "igshid",
-        "li_fat_id",
-        "spm",
-        "ref",
-        "ref_src",
-        "ref_url",
-    }
-)
-
-DEFAULT_PORTS: Mapping[str, int] = MappingProxyType({"http": 80, "https": 443})
-
 # Short strings ("the", "a") occurring in a payload do not prove quotation.
 MIN_QUOTE_EXCERPT_CHARS = 20
 
-_MAX_URL_BYTES = 2048
+# Maximum singleton x primary pairs for soft verbatim-quote inference (fail closed).
+MAX_QUOTE_SCAN_PAIRS = 50_000
+
 _MAX_COLLECTION_ITEMS = 10_000
-_MAX_QUOTE_SCAN_PAIRS = 50_000
+_MAX_PAYLOAD_BYTES = 1_048_576
+_MAX_ANALYSIS_NODES = 500_000
+_MAX_ANALYSIS_DEPTH = 24
+_MAX_ANALYSIS_BYTES = 32 * 1024 * 1024
+_MAX_TEXT = 4096
+_MAX_INTEGER = 2**63 - 1
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z", re.ASCII)
 _TOKEN = re.compile(r"[a-z][a-z0-9_]{0,63}\Z", re.ASCII)
 _ISO_UTC = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z", re.ASCII
 )
-_URL = re.compile(
-    r"(?P<scheme>https?)://"
-    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?)"
-    r"(?::(?P<port>[0-9]{1,5}))?"
-    r"(?P<path>/[^?#]*)?"
-    r"(?:\?(?P<query>[^#]*))?"
-    r"(?:#(?P<fragment>.*))?\Z",
-    re.IGNORECASE,
-)
-_HEX_PAIR = re.compile(r"[0-9A-Fa-f]{2}\Z", re.ASCII)
-
-
-class InvestigationRelationError(InvestigationContractError):
-    """A source relation input or classification violates the I4 boundary."""
 
 
 # ---------------------------------------------------------------------------
@@ -252,120 +220,37 @@ def _reject_non_finite(value: str) -> Any:
     raise InvestigationRelationError(f"non-finite JSON number is not allowed: {value}")
 
 
-# ---------------------------------------------------------------------------
-# Canonical URL normalization (self-contained; no urllib / network stack)
-# ---------------------------------------------------------------------------
-
-
-def _percent_decode_name(raw_name: str) -> str:
-    """Decode form/percent-encoded query names without urllib; fail safe to raw."""
-    if "%" not in raw_name and "+" not in raw_name:
-        return raw_name
-    text = raw_name.replace("+", " ")
-    out = bytearray()
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if ch == "%" and i + 2 < len(text) and _HEX_PAIR.match(text[i + 1 : i + 3]):
-            out.append(int(text[i + 1 : i + 3], 16))
-            i += 3
+def _validate_analysis_json(value: Any, *, seen: set[int], nodes: list[int], depth: int) -> None:
+    """Bounded canonical-JSON budget sized for 10k-entry I4 analyses (N>=2000)."""
+    nodes[0] += 1
+    if nodes[0] > _MAX_ANALYSIS_NODES or depth > _MAX_ANALYSIS_DEPTH:
+        raise InvestigationRelationError("relation analysis exceeds structural limits")
+    if isinstance(value, str):
+        _check_utf8("relation analysis string", value, max_bytes=_MAX_TEXT)
+    elif isinstance(value, bool) or value is None:
+        return
+    elif isinstance(value, int):
+        if abs(value) > _MAX_INTEGER:
+            raise InvestigationRelationError("relation analysis integer exceeds range")
+    elif isinstance(value, (Mapping, list, tuple)):
+        marker = id(value)
+        if marker in seen:
+            raise InvestigationRelationError("relation analysis cycle detected")
+        seen.add(marker)
+        if len(value) > _MAX_COLLECTION_ITEMS:
+            raise InvestigationRelationError("relation analysis collection exceeds size limit")
+        if isinstance(value, Mapping):
+            if any(not isinstance(k, str) for k in value):
+                raise InvestigationRelationError("relation analysis object keys must be strings")
+            for key, item in value.items():
+                _validate_analysis_json(key, seen=seen, nodes=nodes, depth=depth + 1)
+                _validate_analysis_json(item, seen=seen, nodes=nodes, depth=depth + 1)
         else:
-            out.extend(ch.encode("utf-8"))
-            i += 1
-    try:
-        return out.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw_name
-
-
-def is_tracking_param(raw_name: str) -> bool:
-    """True when a raw query parameter name is a known tracking/click-id key."""
-    lowered = _percent_decode_name(raw_name).lower()
-    if lowered in TRACKING_QUERY_PARAMS:
-        return True
-    return any(lowered.startswith(prefix) for prefix in TRACKING_QUERY_PREFIXES)
-
-
-def _canonicalize_query(query: str) -> str:
-    kept: list[tuple[str, str, int, str]] = []
-    for index, part in enumerate(query.split("&")):
-        if not part:
-            continue
-        raw_name = part.partition("=")[0]
-        if is_tracking_param(raw_name):
-            continue
-        kept.append((_percent_decode_name(raw_name), raw_name, index, part))
-    # Stable by decoded/raw name + original index: distinct keys get a canonical
-    # order while repeated keys keep their relative (potentially semantic) order.
-    kept.sort(key=lambda item: (item[0], item[1], item[2]))
-    return "&".join(item[3] for item in kept)
-
-
-def canonicalize_url(url: str) -> str:
-    """Return the deterministic canonical grouping key for an HTTP(S) URL.
-
-    See the module docstring for the exact six normalization rules.  Raises
-    :class:`InvestigationRelationError` when ``url`` is not a valid absolute
-    HTTP(S) URL.
-    """
-    if not isinstance(url, str) or not url:
-        raise InvestigationRelationError(f"url must be a 1-{_MAX_URL_BYTES} byte URL")
-    _check_utf8("url", url, max_bytes=_MAX_URL_BYTES)
-    if "\\" in url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
-        raise InvestigationRelationError(
-            f"url contains whitespace, control characters, or backslashes: {url!r}"
-        )
-    match = _URL.match(url)
-    if match is None:
-        raise InvestigationRelationError(f"url must be an absolute http(s) URL: {url!r}")
-
-    scheme = match.group("scheme").lower()
-    raw_host = match.group("host")
-    if raw_host.startswith("["):
-        try:
-            ipaddress.IPv6Address(raw_host[1:-1])
-        except ValueError as exc:
-            raise InvestigationRelationError(f"url has an invalid IPv6 host: {url!r}") from exc
-        host = "[" + raw_host[1:-1].lower() + "]"
+            for item in value:
+                _validate_analysis_json(item, seen=seen, nodes=nodes, depth=depth + 1)
+        seen.remove(marker)
     else:
-        host = raw_host.lower()
-        if host.endswith("."):
-            host = host[:-1]
-        labels = host.split(".")
-        if not host or len(host) > 253 or any(
-            not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
-            for label in labels
-        ):
-            raise InvestigationRelationError(f"url has an invalid host: {url!r}")
-
-    port_text = match.group("port")
-    port_suffix = ""
-    if port_text is not None:
-        port = int(port_text)
-        if not (1 <= port <= 65535):
-            raise InvestigationRelationError(f"url has an invalid port: {url!r}")
-        if port != DEFAULT_PORTS[scheme]:
-            port_suffix = f":{port}"
-
-    path = match.group("path") or "/"
-    query = match.group("query")
-    query_suffix = ""
-    if query is not None:
-        canonical_query = _canonicalize_query(query)
-        if canonical_query:
-            query_suffix = "?" + canonical_query
-
-    return f"{scheme}://{host}{port_suffix}{path}{query_suffix}"
-
-
-def try_canonicalize_url(url: Any) -> str | None:
-    """Return the canonical URL key, or ``None`` when ``url`` is not groupable."""
-    if not isinstance(url, str) or not url:
-        return None
-    try:
-        return canonicalize_url(url)
-    except InvestigationRelationError:
-        return None
+        raise InvestigationRelationError("relation analysis value is not canonical JSON")
 
 
 # ---------------------------------------------------------------------------
@@ -380,8 +265,10 @@ class SourceDescriptor:
     ``declared_kind`` + ``declared_target`` let callers state relations that I1's
     four-value ``SOURCE_RELATIONS`` vocabulary cannot express directly (notably
     ``update`` and fine-grained ``official_mirror``/``syndicated_copy``/``quote``).
-    ``payload``, when attached, must hash-match ``snapshot.content_hash`` and
-    contain ``snapshot.excerpt`` verbatim (identical guarantee to I2).
+    ``payload``, when attached via :meth:`with_payload` or construction, must
+    hash-match ``snapshot.content_hash`` and contain ``snapshot.excerpt``
+    verbatim.  Like I2 ``SourceFixture``, :meth:`to_dict` / :meth:`from_dict`
+    never serialize or restore ``payload`` bytes.
     """
 
     snapshot: SourceSnapshot
@@ -493,6 +380,13 @@ class SourceDescriptor:
             fixture_id=fixture.fixture_id,
         )
 
+    def with_payload(self, payload: bytes) -> "SourceDescriptor":
+        """Pure: return a copy with payload attached after sha256/excerpt verification."""
+        if not isinstance(payload, bytes) or not (1 <= len(payload) <= _MAX_PAYLOAD_BYTES):
+            raise InvestigationRelationError(f"payload must be 1..{_MAX_PAYLOAD_BYTES} bytes")
+        self._verify_payload(payload)
+        return replace(self, payload=payload)
+
     def with_declaration(
         self,
         *,
@@ -522,15 +416,13 @@ class SourceDescriptor:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SourceDescriptor":
+        """Restore metadata only; ``payload`` is not serialized and stays empty."""
         _strict_fields(cls.__name__, data, cls.FIELDS)
         raw_snapshot = data.get("snapshot")
         if not isinstance(raw_snapshot, Mapping):
             raise InvestigationRelationError("snapshot must be a JSON object")
         try:
             snapshot = SourceSnapshot.from_dict(raw_snapshot)
-        except InvestigationContractError as exc:
-            raise InvestigationRelationError(f"invalid nested snapshot: {exc}") from exc
-        try:
             return cls(
                 snapshot=snapshot,
                 canonical_url=data.get("canonical_url", ""),
@@ -541,6 +433,10 @@ class SourceDescriptor:
                 declared_independence=data.get("declared_independence", "unknown"),
                 fixture_id=data.get("fixture_id", ""),
             )
+        except InvestigationRelationError:
+            raise
+        except InvestigationContractError as exc:
+            raise InvestigationRelationError(f"invalid nested snapshot: {exc}") from exc
         except KeyError as exc:
             raise InvestigationRelationError(f"SourceDescriptor missing field {exc}") from exc
 
@@ -556,22 +452,18 @@ def _coerce_descriptor(source: SourceDescriptor | SourceSnapshot) -> SourceDescr
 
 
 def _is_verbatim_quote(src: SourceDescriptor, dst: SourceDescriptor) -> bool:
-    """True when ``src`` quotes ``dst`` verbatim without being a full copy."""
+    """True when non-primary ``src`` quotes primary ``dst`` without being a full copy."""
+    if src.snapshot.kind == "primary" or dst.snapshot.kind != "primary":
+        return False
     if src.snapshot.content_hash and src.snapshot.content_hash == dst.snapshot.content_hash:
         return False
     excerpt = src.snapshot.excerpt.strip()
     if len(excerpt) < MIN_QUOTE_EXCERPT_CHARS:
         return False
-    needle = excerpt.encode("utf-8")
-    if dst.payload and needle in dst.payload:
+    if dst.payload and excerpt.encode("utf-8") in dst.payload:
         return True
     dst_excerpt = dst.snapshot.excerpt
-    return bool(
-        len(dst_excerpt) > len(excerpt)
-        and dst.snapshot.kind == "primary"
-        and src.snapshot.kind != "primary"
-        and excerpt in dst_excerpt
-    )
+    return len(dst_excerpt) > len(excerpt) and excerpt in dst_excerpt
 
 
 def _validate_relations(
@@ -660,14 +552,7 @@ class RelationClassification:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "from_snapshot": self.from_snapshot,
-            "to_snapshot": self.to_snapshot,
-            "kind": self.kind,
-            "independence": self.independence,
-            "i1_relation": self.i1_relation,
-            "basis": self.basis,
-        }
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RelationClassification":
@@ -695,11 +580,11 @@ def classify_relation(
 ) -> RelationClassification:
     """Classify the directed relation ``from_source -> to_source``.
 
-    ``from_source`` is the candidate report/copy and ``to_source`` is the
-    reference/origin article.  Explicit declarations and hard lineage signals
-    take precedence over soft heuristics; affirmative ``corroborates``
-    (``independence="independent"``) without a lineage edge classifies as an
-    independent ``original``.  Anything else stays ``unknown``.
+    ``from_source`` is the candidate report/copy/edition and ``to_source`` is
+    the reference/origin article.  Symmetric ``same_source_group``/``same_entity``
+    edges are read in both directions.  Conflicting explicit declarations on the
+    same pair (same-origin vs independent corroboration, or hard identity vs
+    independent original) raise :class:`InvestigationRelationError`.
     """
     src = _coerce_descriptor(from_source)
     dst = _coerce_descriptor(to_source)
@@ -714,41 +599,38 @@ def classify_relation(
     ]
 
     declared_here = src.declared_target == dst.snapshot_id and bool(src.declared_kind)
-    if (
-        any(r.relation == "contradicts" for r in forward + backward)
-        or (declared_here and src.declared_kind == "contradiction")
+    declared_same_origin = declared_here and (
+        src.declared_kind in SAME_ORIGIN_KINDS
+        or (src.declared_kind == "original" and src.declared_independence == "same_entity")
+    )
+    declared_independent = declared_here and (
+        src.declared_kind == "original" and src.declared_independence == "independent"
+    )
+    has_contradiction = any(r.relation == "contradicts" for r in forward + backward) or (
+        declared_here and src.declared_kind == "contradiction"
+    )
+    has_symmetric_same_group = any(
+        r.relation == "same_source_group" or r.independence == "same_entity"
+        for r in forward + backward
+    )
+    has_derives_forward = any(r.relation == "derives_from" for r in forward)
+    has_independent_corrob = any(
+        r.relation == "corroborates" and r.independence == "independent"
+        for r in forward + backward
+    )
+
+    if (declared_same_origin and has_independent_corrob) or (
+        declared_independent and (has_symmetric_same_group or has_derives_forward)
     ):
+        raise InvestigationRelationError(
+            f"conflicting explicit relation declarations between {src.snapshot_id} and {dst.snapshot_id}"
+        )
+
+    if has_contradiction:
         return RelationClassification(
             src.snapshot_id, dst.snapshot_id, "contradiction", "independent",
             "contradicts", "explicit_contradiction",
         )
-
-    if declared_here:
-        kind = src.declared_kind
-        if kind in SAME_ORIGIN_KINDS:
-            i1_rel = "same_source_group" if kind == "official_mirror" else "derives_from"
-            return RelationClassification(
-                src.snapshot_id, dst.snapshot_id, kind, "same_entity", i1_rel, "declared"
-            )
-        if kind == "original":
-            if src.declared_independence == "independent":
-                return RelationClassification(
-                    src.snapshot_id, dst.snapshot_id, "original", "independent",
-                    "corroborates", "declared_independent",
-                )
-            if src.declared_independence == "same_entity":
-                return RelationClassification(
-                    src.snapshot_id, dst.snapshot_id, "original", "same_entity",
-                    "same_source_group", "declared_same_entity",
-                )
-            return RelationClassification(
-                src.snapshot_id, dst.snapshot_id, "unknown", "unknown", "",
-                "declared_independence_unconfirmed",
-            )
-        if kind == "unknown":
-            return RelationClassification(
-                src.snapshot_id, dst.snapshot_id, "unknown", "unknown", "", "declared_unknown"
-            )
 
     shared_urls = src.url_keys() & dst.url_keys()
     same_hash = bool(src.snapshot.content_hash) and (
@@ -757,33 +639,49 @@ def classify_relation(
     same_source = bool(src.snapshot.source_id) and (
         src.snapshot.source_id == dst.snapshot.source_id
     )
-    has_same_group_edge = any(
-        r.relation in {"same_source_group", "derives_from"} or r.independence == "same_entity"
-        for r in forward
-    )
-    has_independent_corrob = any(
-        r.relation == "corroborates" and r.independence == "independent"
-        for r in forward + backward
-    )
+    hard_identity = bool(shared_urls or same_hash or same_source)
 
-    if src.category == "official_mirror" and (shared_urls or any(r.relation == "same_source_group" for r in forward)):
-        return RelationClassification(
-            src.snapshot_id, dst.snapshot_id, "official_mirror", "same_entity",
-            "same_source_group", "official_mirror",
-        )
-    if dst.category == "official_mirror" and shared_urls:
+    if declared_same_origin:
+        if src.declared_kind in SAME_ORIGIN_KINDS:
+            i1_rel = "same_source_group" if src.declared_kind == "official_mirror" else "derives_from"
+            return RelationClassification(
+                src.snapshot_id, dst.snapshot_id, src.declared_kind, "same_entity", i1_rel, "declared"
+            )
         return RelationClassification(
             src.snapshot_id, dst.snapshot_id, "original", "same_entity",
-            "same_source_group", "canonical_origin_of_mirror",
+            "same_source_group", "declared_same_entity",
         )
 
-    if shared_urls or same_hash or has_same_group_edge:
-        if shared_urls and same_source and not same_hash and (
-            src.snapshot.captured_at > dst.snapshot.captured_at
-        ):
+    if declared_independent:
+        if hard_identity:
+            raise InvestigationRelationError(
+                f"declares independent original over same-origin source {src.snapshot_id} -> {dst.snapshot_id}"
+            )
+        return RelationClassification(
+            src.snapshot_id, dst.snapshot_id, "original", "independent",
+            "corroborates", "declared_independent",
+        )
+
+    if hard_identity or has_symmetric_same_group or has_derives_forward:
+        if src.category == "official_mirror" and (shared_urls or has_symmetric_same_group):
             return RelationClassification(
-                src.snapshot_id, dst.snapshot_id, "update", "same_entity",
-                "derives_from", "newer_capture_same_canonical_url",
+                src.snapshot_id, dst.snapshot_id, "official_mirror", "same_entity",
+                "same_source_group", "official_mirror",
+            )
+        if dst.category == "official_mirror" and shared_urls:
+            return RelationClassification(
+                src.snapshot_id, dst.snapshot_id, "original", "same_entity",
+                "same_source_group", "canonical_origin_of_mirror",
+            )
+        if shared_urls and same_source and not same_hash:
+            if src.snapshot.captured_at > dst.snapshot.captured_at:
+                return RelationClassification(
+                    src.snapshot_id, dst.snapshot_id, "update", "same_entity",
+                    "derives_from", "newer_capture_same_canonical_url",
+                )
+            return RelationClassification(
+                src.snapshot_id, dst.snapshot_id, "original", "same_entity",
+                "same_source_group", "earlier_edition_same_canonical_url",
             )
         if _is_verbatim_quote(src, dst) and not same_hash:
             return RelationClassification(
@@ -796,11 +694,7 @@ def classify_relation(
                 if "archive_snapshot" in {src.category, dst.category}
                 else "content_sha256_match"
             )
-            i1_rel = (
-                "same_source_group"
-                if any(r.relation == "same_source_group" for r in forward)
-                else "derives_from"
-            )
+            i1_rel = "same_source_group" if has_symmetric_same_group else "derives_from"
             return RelationClassification(
                 src.snapshot_id, dst.snapshot_id, "syndicated_copy", "same_entity", i1_rel, basis
             )
@@ -814,12 +708,12 @@ def classify_relation(
                 src.snapshot_id, dst.snapshot_id, "syndicated_copy", "same_entity",
                 "derives_from", basis,
             )
-        if any(r.relation == "same_source_group" or r.independence == "same_entity" for r in forward):
+        if has_symmetric_same_group:
             return RelationClassification(
                 src.snapshot_id, dst.snapshot_id, "syndicated_copy", "same_entity",
                 "same_source_group", "explicit_same_source_group",
             )
-        if any(r.relation == "derives_from" for r in forward):
+        if has_derives_forward:
             kind = "quote" if src.category == "secondary_quotation" else "syndicated_copy"
             return RelationClassification(
                 src.snapshot_id, dst.snapshot_id, kind, "same_entity",
@@ -830,6 +724,11 @@ def classify_relation(
                 src.snapshot_id, dst.snapshot_id, "original", "same_entity",
                 "same_source_group", "same_source_recapture",
             )
+
+    if declared_here and src.declared_kind == "unknown":
+        return RelationClassification(
+            src.snapshot_id, dst.snapshot_id, "unknown", "unknown", "", "declared_unknown"
+        )
 
     if _is_verbatim_quote(src, dst) and not has_independent_corrob:
         return RelationClassification(
@@ -883,13 +782,68 @@ class _UnionFind:
             self._parent[ra] = rb
 
 
-def _anchor_key(descriptor: SourceDescriptor) -> tuple[int, int, str, str]:
-    """Prefer live originals, then other live captures, over archives/indexes."""
+def _anchor_tier(descriptor: SourceDescriptor) -> tuple[int, int, int]:
     return (
         0 if descriptor.category == "live_original" else 1,
         1 if descriptor.category in {"archive_snapshot", "index_metadata"} else 0,
-        descriptor.fixture_id or descriptor.snapshot_id,
-        descriptor.snapshot_id,
+        0 if descriptor.snapshot.kind == "primary" else 1,
+    )
+
+
+def _select_anchor(
+    members: list[SourceDescriptor], explicit: tuple[SourceRelation, ...]
+) -> SourceDescriptor:
+    """Choose the semantic origin of a group without relying on ID lexicographic order.
+
+    Prefers live originals, then live captures over archives/indexes, then
+    primary snapshots; excludes explicit derivatives and later differing-hash
+    editions of the same canonical URL + ``source_id``; breaks remaining ties
+    among symmetric captures by earliest ``captured_at`` then id.
+    """
+    if len(members) == 1:
+        return members[0]
+    best_tier = min(_anchor_tier(m) for m in members)
+    candidates = [m for m in members if _anchor_tier(m) == best_tier]
+    if len(candidates) == 1:
+        return candidates[0]
+
+    candidate_ids = {m.snapshot_id for m in candidates}
+    derivatives = {
+        r.from_snapshot
+        for r in explicit
+        if r.from_snapshot in candidate_ids
+        and r.to_snapshot in candidate_ids
+        and (r.relation in {"same_source_group", "derives_from"} or r.independence == "same_entity")
+    }
+    derivatives.update(
+        m.snapshot_id
+        for m in candidates
+        if m.declared_target in candidate_ids
+        and (
+            m.declared_kind in SAME_ORIGIN_KINDS
+            or (m.declared_kind == "original" and m.declared_independence == "same_entity")
+        )
+    )
+    roots = [m for m in candidates if m.snapshot_id not in derivatives] or candidates
+
+    # Later captures with differing bytes at the same canonical URL + source_id
+    # are updates of the earliest edition; unchanged re-captures stay symmetric.
+    editions: dict[tuple[str, str], list[SourceDescriptor]] = {}
+    for member in roots:
+        if member.snapshot.source_id:
+            for key in member.url_keys():
+                editions.setdefault((key, member.snapshot.source_id), []).append(member)
+    later_editions: set[str] = set()
+    for bucket in editions.values():
+        if len(bucket) > 1 and len({m.snapshot.content_hash for m in bucket}) > 1:
+            earliest = min(m.snapshot.captured_at for m in bucket)
+            later_editions.update(
+                m.snapshot_id for m in bucket if m.snapshot.captured_at > earliest
+            )
+    finalists = [m for m in roots if m.snapshot_id not in later_editions] or roots
+    return min(
+        finalists,
+        key=lambda m: (m.snapshot.captured_at, m.fixture_id or m.snapshot_id, m.snapshot_id),
     )
 
 
@@ -936,14 +890,11 @@ class SourceGroup:
         return len(self.snapshot_ids)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "group_id": self.group_id,
-            "anchor_snapshot_id": self.anchor_snapshot_id,
-            "snapshot_ids": list(self.snapshot_ids),
-            "canonical_urls": list(self.canonical_urls),
-            "member_kinds": list(self.member_kinds),
-            "role": self.role,
-        }
+        data = asdict(self)
+        data["snapshot_ids"] = list(self.snapshot_ids)
+        data["canonical_urls"] = list(self.canonical_urls)
+        data["member_kinds"] = list(self.member_kinds)
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SourceGroup":
@@ -1020,20 +971,24 @@ class RelationAnalysis:
             )
         if self.article_count == 0 and (self.groups or self.independent_group_count):
             raise InvestigationRelationError("empty analysis must have zero groups")
-
         if any(not isinstance(c, RelationClassification) for c in self.classifications):
             raise InvestigationRelationError(
                 "classifications entries must be RelationClassification instances"
             )
         if any(not isinstance(r, SourceRelation) for r in self.relations):
             raise InvestigationRelationError("relations entries must be SourceRelation instances")
+
         role_counts = {role: 0 for role in GROUP_ROLES}
         seen_snapshots: set[str] = set()
+        memberships = 0
         for group in self.groups:
             if not isinstance(group, SourceGroup):
                 raise InvestigationRelationError("groups entries must be SourceGroup instances")
             role_counts[group.role] += 1
             seen_snapshots.update(group.snapshot_ids)
+            memberships += len(group.snapshot_ids)
+        if memberships != len(seen_snapshots):
+            raise InvestigationRelationError("snapshot_id appears in multiple origin groups")
         if role_counts["corroborating"] != self.independent_group_count or (
             role_counts["contradicting"] != self.contradicting_group_count
         ) or role_counts["unknown"] != self.unknown_group_count:
@@ -1091,7 +1046,14 @@ class RelationAnalysis:
         }
 
     def to_canonical_bytes(self) -> bytes:
-        return canonical_json_bytes(self.to_dict())
+        data = self.to_dict()
+        _validate_analysis_json(data, seen=set(), nodes=[0], depth=0)
+        try:
+            return json.dumps(
+                data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            ).encode("utf-8")
+        except (TypeError, ValueError, RecursionError, UnicodeEncodeError) as exc:
+            raise InvestigationRelationError(f"relation analysis encode failed: {exc}") from exc
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RelationAnalysis":
@@ -1126,7 +1088,7 @@ class RelationAnalysis:
 
     @classmethod
     def from_canonical_bytes(cls, payload: bytes) -> "RelationAnalysis":
-        if not isinstance(payload, bytes) or len(payload) > 4_194_304:
+        if not isinstance(payload, bytes) or len(payload) > _MAX_ANALYSIS_BYTES:
             raise InvestigationRelationError("relation analysis payload exceeds size limit")
         try:
             text = payload.decode("utf-8")
@@ -1141,7 +1103,9 @@ class RelationAnalysis:
             raise InvestigationRelationError(f"invalid relation analysis JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise InvestigationRelationError("relation analysis payload must be a JSON object")
-        return cls.from_dict(data)
+        analysis = cls.from_dict(data)
+        _validate_analysis_json(analysis.to_dict(), seen=set(), nodes=[0], depth=0)
+        return analysis
 
 
 def _supplement_i1_relations(
@@ -1194,18 +1158,67 @@ def _supplement_i1_relations(
     return tuple(sorted(supplemented, key=lambda r: r.relation_id))
 
 
+def _pair_set(
+    explicit: tuple[SourceRelation, ...],
+    ordered: tuple[SourceDescriptor, ...],
+    *,
+    contradiction: bool,
+) -> set[frozenset[str]]:
+    pairs: set[frozenset[str]] = set()
+    for relation in explicit:
+        if contradiction and relation.relation == "contradicts":
+            pairs.add(frozenset((relation.from_snapshot, relation.to_snapshot)))
+        elif not contradiction and (
+            relation.relation == "corroborates" and relation.independence == "independent"
+        ):
+            pairs.add(frozenset((relation.from_snapshot, relation.to_snapshot)))
+    for descriptor in ordered:
+        if not descriptor.declared_target:
+            continue
+        if contradiction and descriptor.declared_kind == "contradiction":
+            pairs.add(frozenset((descriptor.snapshot_id, descriptor.declared_target)))
+        elif not contradiction and (
+            descriptor.declared_kind == "original"
+            and descriptor.declared_independence == "independent"
+        ):
+            pairs.add(frozenset((descriptor.snapshot_id, descriptor.declared_target)))
+    return pairs
+
+
+def _check_same_origin_guards(
+    uf: _UnionFind,
+    independent_pairs: set[frozenset[str]],
+    contradiction_pairs: set[frozenset[str]],
+) -> None:
+    for pair in sorted(independent_pairs, key=lambda p: sorted(p)):
+        left, right = sorted(pair)
+        if uf.find(left) == uf.find(right):
+            raise InvestigationRelationError(
+                f"declares independent corroboration between same-origin snapshots {left} and {right}"
+            )
+    for pair in sorted(contradiction_pairs, key=lambda p: sorted(p)):
+        left, right = sorted(pair)
+        if uf.find(left) == uf.find(right):
+            raise InvestigationRelationError(
+                f"declares contradiction between same-origin snapshots {left} and {right}"
+            )
+
+
 def analyze_sources(
     sources: Iterable[SourceDescriptor | SourceSnapshot],
     relations: Iterable[SourceRelation] = (),
     *,
     anchor_snapshot_id: str | None = None,
+    _scope_snapshot_ids: frozenset[str] | None = None,
 ) -> RelationAnalysis:
     """Partition captured sources into origin groups and count independent groups.
 
-    Pure and deterministic regardless of input ordering.  Runs in O(N α(N) + R)
-    for URL/hash/lineage grouping, plus a deterministically bounded verbatim
-    quote scan (skipped above ``_MAX_QUOTE_SCAN_PAIRS`` rather than going
-    quadratic).
+    Pure and deterministic regardless of input ordering.  Raises
+    :class:`InvestigationRelationError` if the soft verbatim-quote scan would
+    exceed :data:`MAX_QUOTE_SCAN_PAIRS` (fail closed; never silently skipped).
+    ``_scope_snapshot_ids`` is used by :func:`analyze_report` to intersect
+    full-set origin equivalence with a claim's cited snapshots while restricting
+    independent corroboration edges to that cited subgraph.
     """
     if isinstance(sources, (str, bytes)):
         raise InvestigationRelationError("sources must be a sequence of descriptors/snapshots")
@@ -1227,6 +1240,10 @@ def analyze_sources(
             raise InvestigationRelationError(
                 f"descriptor {descriptor.snapshot_id} declares unknown target {target!r}"
             )
+    if _scope_snapshot_ids is not None:
+        unknown_scope = _scope_snapshot_ids - by_id.keys()
+        if unknown_scope:
+            raise InvestigationRelationError(f"scope references unknown snapshots {sorted(unknown_scope)}")
 
     ordered = tuple(sorted(descriptors, key=lambda d: d.snapshot_id))
     uf = _UnionFind(by_id)
@@ -1244,7 +1261,6 @@ def analyze_sources(
         if descriptor.snapshot.content_hash:
             uf.union(sid, by_hash.setdefault(descriptor.snapshot.content_hash, sid))
 
-    # Explicit I1 lineage/grouping edges and explicit I4 same-origin declarations.
     for relation in explicit:
         if (
             relation.relation in {"same_source_group", "derives_from"}
@@ -1260,69 +1276,67 @@ def analyze_sources(
         ):
             uf.union(descriptor.snapshot_id, descriptor.declared_target)
 
-    # Phase B: bounded soft verbatim-quote scan for still-unlinked singletons
-    # against primary captures.  Explicit independent corroboration overrides it.
-    independent_pairs = {
-        frozenset((r.from_snapshot, r.to_snapshot))
-        for r in explicit
-        if r.relation == "corroborates" and r.independence == "independent"
-    }
-    for descriptor in ordered:
-        if descriptor.declared_kind == "original" and descriptor.declared_target:
-            if descriptor.declared_independence == "independent":
-                independent_pairs.add(
-                    frozenset((descriptor.snapshot_id, descriptor.declared_target))
-                )
+    independent_pairs = _pair_set(explicit, ordered, contradiction=False)
+    declared_contra_pairs = _pair_set(explicit, ordered, contradiction=True)
 
-    # Exact singleton filter in O(N) using component sizes.
+    # Phase B: fail-closed verbatim-quote scan on a frozen Phase A snapshot.
+    phase_a_root = {sid: uf.find(sid) for sid in by_id}
     component_sizes: dict[str, int] = {}
-    for descriptor in ordered:
-        root = uf.find(descriptor.snapshot_id)
+    for root in phase_a_root.values():
         component_sizes[root] = component_sizes.get(root, 0) + 1
-    singletons = [d for d in ordered if component_sizes[uf.find(d.snapshot_id)] == 1]
     primaries = [
         d for d in ordered if d.snapshot.kind == "primary" and (d.payload or d.snapshot.excerpt)
     ]
-    if singletons and primaries and len(singletons) * len(primaries) <= _MAX_QUOTE_SCAN_PAIRS:
-        for src in singletons:
-            if src.declared_kind == "original":
-                continue
-            if not src.snapshot.excerpt or len(src.snapshot.excerpt.strip()) < MIN_QUOTE_EXCERPT_CHARS:
-                continue
-            matched_roots: set[str] = set()
-            for dst in primaries:
-                if src.snapshot_id == dst.snapshot_id:
-                    continue
-                if frozenset((src.snapshot_id, dst.snapshot_id)) in independent_pairs:
-                    continue
-                if _is_verbatim_quote(src, dst):
-                    matched_roots.add(uf.find(dst.snapshot_id))
-            # Only merge when the verbatim quote identifies a unique origin
-            # component; text shared by multiple independent primaries is
-            # ambiguous and must remain unknown rather than picked arbitrarily.
-            if len(matched_roots) == 1:
-                uf.union(src.snapshot_id, next(iter(matched_roots)))
+    quote_candidates = [
+        d
+        for d in ordered
+        if component_sizes[phase_a_root[d.snapshot_id]] == 1
+        and d.snapshot.kind != "primary"
+        and d.declared_kind not in {"original", "contradiction"}
+        and len(d.snapshot.excerpt.strip()) >= MIN_QUOTE_EXCERPT_CHARS
+    ]
+    scan_pairs = len(quote_candidates) * len(primaries)
+    if scan_pairs > MAX_QUOTE_SCAN_PAIRS:
+        raise InvestigationRelationError(
+            f"verbatim quote scan requires {scan_pairs} pairs "
+            f"({len(quote_candidates)} candidates x {len(primaries)} primaries), "
+            f"exceeding MAX_QUOTE_SCAN_PAIRS={MAX_QUOTE_SCAN_PAIRS}"
+        )
+    pending_merges: list[tuple[str, str]] = []
+    for src in quote_candidates:
+        matched_roots = {
+            phase_a_root[dst.snapshot_id]
+            for dst in primaries
+            if dst.snapshot_id != src.snapshot_id
+            and frozenset((src.snapshot_id, dst.snapshot_id)) not in independent_pairs
+            and _is_verbatim_quote(src, dst)
+        }
+        # Unique Phase A origin match only; ambiguous boilerplate stays unknown.
+        if len(matched_roots) == 1:
+            pending_merges.append((src.snapshot_id, next(iter(matched_roots))))
+    for left, right in sorted(pending_merges):
+        uf.union(left, right)
 
-    # Enforce dedup invariant: explicit independent corroboration must span origin groups.
-    for pair in sorted(independent_pairs, key=lambda p: sorted(p)):
-        left, right = sorted(pair)
-        if uf.find(left) == uf.find(right):
-            raise InvestigationRelationError(
-                f"declares independent corroboration between same-origin snapshots {left} and {right}"
-            )
+    # Enforce dedup invariants over full components (including post-quote merges).
+    _check_same_origin_guards(uf, independent_pairs, declared_contra_pairs)
 
-    # Build origin groups and star classifications to each group's anchor.
+    # Build active origin groups (intersect full components with scope if given).
+    active = [
+        d for d in ordered if _scope_snapshot_ids is None or d.snapshot_id in _scope_snapshot_ids
+    ]
     members_by_root: dict[str, list[SourceDescriptor]] = {}
-    for descriptor in ordered:
+    for descriptor in active:
         members_by_root.setdefault(uf.find(descriptor.snapshot_id), []).append(descriptor)
 
-    components: list[tuple[SourceGroup, str]] = []
+    groups: list[SourceGroup] = []
+    root_to_group: dict[str, str] = {}
+    snapshot_to_group: dict[str, str] = {}
     stars: list[tuple[str, str, str]] = []
     classifications: list[RelationClassification] = []
-    anchor_choice: list[tuple[tuple[int, int, str, str], str]] = []
+    anchor_choice: list[tuple[tuple[int, int, int], str, str, str, str]] = []
 
-    for members in members_by_root.values():
-        anchor = min(members, key=_anchor_key)
+    for root, members in members_by_root.items():
+        anchor = _select_anchor(members, explicit)
         group_id = _derived_relation_id("grp", anchor.snapshot_id)
         canonical_urls = tuple(sorted(set().union(*(m.url_keys() for m in members))))
         member_kinds: list[str] = []
@@ -1346,13 +1360,21 @@ def analyze_sources(
             member_kinds=tuple(sorted(set(member_kinds))),
             role="unknown",
         )
-        components.append((group, anchor.snapshot_id))
-        anchor_choice.append((_anchor_key(anchor), group_id))
+        groups.append(group)
+        root_to_group[root] = group_id
+        for sid in group.snapshot_ids:
+            snapshot_to_group[sid] = group_id
+        anchor_choice.append(
+            (
+                _anchor_tier(anchor),
+                anchor.snapshot.captured_at,
+                anchor.fixture_id or anchor.snapshot_id,
+                anchor.snapshot_id,
+                group_id,
+            )
+        )
 
-    snapshot_to_group = {
-        sid: g.group_id for g, _ in components for sid in g.snapshot_ids
-    }
-    if not components:
+    if not groups:
         return RelationAnalysis(
             article_count=0,
             independent_group_count=0,
@@ -1366,89 +1388,102 @@ def analyze_sources(
             raise InvestigationRelationError(f"unknown anchor_snapshot_id {anchor_snapshot_id!r}")
         anchor_group_id = snapshot_to_group[anchor_snapshot_id]
     else:
-        anchor_group_id = min(anchor_choice)[1]
+        anchor_group_id = min(anchor_choice)[4]
 
+    # Group-level contradictions use full-set equivalence (I1 parity); independent
+    # corroboration adjacency uses only edges whose endpoints are both in scope.
     contradiction_pairs: set[frozenset[str]] = set()
-    independent_adj: dict[str, set[str]] = {g.group_id: set() for g, _ in components}
-    declared_edges: list[SourceRelation] = []
+    for pair in declared_contra_pairs:
+        left_sid, right_sid = tuple(pair)
+        gl = root_to_group.get(uf.find(left_sid))
+        gr = root_to_group.get(uf.find(right_sid))
+        if gl is not None and gr is not None and gl != gr:
+            contradiction_pairs.add(frozenset((gl, gr)))
 
-    def _link_independent(left_sid: str, right_sid: str) -> None:
+    independent_adj: dict[str, set[str]] = {g.group_id: set() for g in groups}
+    for pair in independent_pairs:
+        left_sid, right_sid = tuple(pair)
+        if left_sid not in snapshot_to_group or right_sid not in snapshot_to_group:
+            continue
         gl, gr = snapshot_to_group[left_sid], snapshot_to_group[right_sid]
         if gl != gr:
             independent_adj[gl].add(gr)
             independent_adj[gr].add(gl)
 
-    for relation in explicit:
-        gl = snapshot_to_group[relation.from_snapshot]
-        gr = snapshot_to_group[relation.to_snapshot]
-        if relation.relation == "contradicts" and gl != gr:
-            contradiction_pairs.add(frozenset((gl, gr)))
-        elif relation.relation == "corroborates" and relation.independence == "independent":
-            _link_independent(relation.from_snapshot, relation.to_snapshot)
-
-    for descriptor in ordered:
-        if not descriptor.declared_kind or not descriptor.declared_target:
-            continue
-        target = descriptor.declared_target
-        projected = classify_relation(descriptor, by_id[target], relations=explicit).to_source_relation()
-        if projected is not None and all(
-            (r.from_snapshot, r.to_snapshot, r.relation, r.independence)
-            != (projected.from_snapshot, projected.to_snapshot, projected.relation, projected.independence)
-            for r in explicit
-        ):
-            declared_edges.append(projected)
-        if descriptor.declared_kind == "contradiction":
-            gl, gr = snapshot_to_group[descriptor.snapshot_id], snapshot_to_group[target]
-            if gl != gr:
-                contradiction_pairs.add(frozenset((gl, gr)))
-        elif descriptor.declared_kind == "original" and descriptor.declared_independence == "independent":
-            _link_independent(descriptor.snapshot_id, target)
-
-    # BFS from anchor group across affirmative independent edges; contradictions
-    # with any group already in the corroborating set block admission.
-    corroborating: set[str] = {anchor_group_id}
-    queue = [anchor_group_id]
-    while queue:
-        current = queue.pop(0)
-        for nxt in sorted(independent_adj[current]):
-            if nxt in corroborating:
-                continue
-            if any(frozenset((nxt, member)) in contradiction_pairs for member in corroborating):
-                continue
-            corroborating.add(nxt)
-            queue.append(nxt)
+    # Order-independent symmetric dispute resolution (no group_id tie-breaking).
+    reachable = {anchor_group_id}
+    stack = [anchor_group_id]
+    while stack:
+        current = stack.pop()
+        for nxt in independent_adj[current]:
+            if nxt not in reachable:
+                reachable.add(nxt)
+                stack.append(nxt)
+    direct_contra = {
+        g for g in reachable if frozenset((g, anchor_group_id)) in contradiction_pairs
+    }
+    candidates = reachable - direct_contra
+    tainted = {
+        sid
+        for pair in contradiction_pairs
+        if pair <= candidates
+        for sid in pair
+    }
+    corroborating = candidates - tainted
+    contra_to_corroborating = {
+        sid
+        for pair in contradiction_pairs
+        if pair & corroborating
+        for sid in pair
+    } - corroborating
 
     final_groups: list[SourceGroup] = []
-    for group, _ in components:
-        if group.group_id in corroborating:
+    for group in groups:
+        gid = group.group_id
+        if gid in corroborating:
             role = "corroborating"
-        elif any(
-            frozenset((group.group_id, member)) in contradiction_pairs
-            for member in corroborating
-        ):
+        elif gid in tainted or gid in contra_to_corroborating:
             role = "contradicting"
         else:
             role = "unknown"
         final_groups.append(replace(group, role=role))
     final_groups.sort(key=lambda g: g.group_id)
 
+    active_ids = frozenset(snapshot_to_group)
+    declared_edges: list[SourceRelation] = []
+    for descriptor in active:
+        if not descriptor.declared_kind or not descriptor.declared_target:
+            continue
+        projected = classify_relation(
+            descriptor, by_id[descriptor.declared_target], relations=explicit
+        ).to_source_relation()
+        if projected is not None and all(
+            (r.from_snapshot, r.to_snapshot, r.relation, r.independence)
+            != (projected.from_snapshot, projected.to_snapshot, projected.relation, projected.independence)
+            for r in explicit
+        ):
+            declared_edges.append(projected)
+
     all_explicit = tuple(
         sorted(
-            (*explicit, *declared_edges),
+            (
+                r
+                for r in (*explicit, *declared_edges)
+                if r.from_snapshot in active_ids and r.to_snapshot in active_ids
+            ),
             key=lambda r: r.relation_id,
         )
     )
-    # Guard against relation_id collisions between declared edges and explicit ones.
     if len({r.relation_id for r in all_explicit}) != len(all_explicit):
         raise InvestigationRelationError("declared relation_id collides with explicit relation_id")
     effective = _supplement_i1_relations(all_explicit, stars)
 
     return RelationAnalysis(
-        article_count=len(ordered),
+        article_count=len(active),
         independent_group_count=sum(1 for g in final_groups if g.role == "corroborating"),
         contradicting_group_count=sum(1 for g in final_groups if g.role == "contradicting"),
         unknown_group_count=sum(1 for g in final_groups if g.role == "unknown"),
-        same_origin_copy_count=len(ordered) - len(final_groups),
+        same_origin_copy_count=len(active) - len(final_groups),
         groups=tuple(final_groups),
         classifications=tuple(
             sorted(classifications, key=lambda c: (c.from_snapshot, c.to_snapshot))
@@ -1489,13 +1524,14 @@ def analyze_report(
 ) -> RelationAnalysis:
     """Analyze an I1 :class:`InvestigationReport` (optionally scoped to one claim).
 
-    When ``claim_id`` is supplied, only snapshots cited by evidence items owned
-    by that claim are counted, and only relations whose endpoints are both in
-    that cited set are applied (induced-subgraph semantics: no independence is
-    inferred through uncited bridge snapshots).  Optional ``descriptors``
-    supply I2 provenance (``canonical_url``, ``category``, verified ``payload``)
-    or explicit I4 declarations for report snapshots; matching ``snapshot_id``
-    entries must agree on ``uri``, ``source_id``, and ``content_hash``.
+    Origin equivalence is always computed over **all** report snapshots (so
+    uncited bridge lineage matches I1 union-find).  When ``claim_id`` is given,
+    groups and ``article_count`` intersect that equivalence with the claim's
+    cited snapshots, and only ``corroborates(independent)`` edges with both
+    endpoints cited participate in the independence BFS.  Optional
+    ``descriptors`` supply I2 provenance or explicit I4 declarations; matching
+    ``snapshot_id`` entries must agree on ``uri``, ``source_id``, and
+    ``content_hash``.
     """
     if not isinstance(report, InvestigationReport):
         raise InvestigationRelationError("report must be an InvestigationReport")
@@ -1509,22 +1545,8 @@ def analyze_report(
             raise InvestigationRelationError(f"duplicate descriptor {descriptor.snapshot_id!r}")
         hint_map[descriptor.snapshot_id] = descriptor
 
-    scoped_ids: set[str] | None = None
-    if claim_id is not None:
-        claim = next((c for c in report.claims if c.claim_id == claim_id), None)
-        if claim is None:
-            raise InvestigationRelationError(f"unknown claim_id {claim_id!r}")
-        scoped_ids = {
-            sid
-            for evidence in report.evidences
-            if evidence.claim_id == claim_id
-            for sid in evidence.snapshot_ids
-        }
-
     sources: list[SourceDescriptor] = []
     for snapshot in report.snapshots:
-        if scoped_ids is not None and snapshot.snapshot_id not in scoped_ids:
-            continue
         hint = hint_map.get(snapshot.snapshot_id)
         if hint is None:
             sources.append(SourceDescriptor.from_snapshot(snapshot))
@@ -1539,36 +1561,44 @@ def analyze_report(
             )
         sources.append(replace(hint, snapshot=snapshot))
 
-    if anchor_snapshot_id is None and scoped_ids and sources:
-        # Prefer a primary snapshot as the claim's corroboration anchor.
+    if claim_id is None:
+        return analyze_sources(
+            sources, report.relations, anchor_snapshot_id=anchor_snapshot_id
+        )
+
+    claim = next((c for c in report.claims if c.claim_id == claim_id), None)
+    if claim is None:
+        raise InvestigationRelationError(f"unknown claim_id {claim_id!r}")
+    scoped_ids = frozenset(
+        sid
+        for evidence in report.evidences
+        if evidence.claim_id == claim_id
+        for sid in evidence.snapshot_ids
+    )
+    if anchor_snapshot_id is None and scoped_ids:
+        cited = [d for d in sources if d.snapshot_id in scoped_ids]
         anchor_snapshot_id = min(
-            sources,
+            cited,
             key=lambda d: (
-                0 if d.snapshot.kind == "primary" else 1,
+                _anchor_tier(d),
                 d.snapshot.captured_at,
+                d.fixture_id or d.snapshot_id,
                 d.snapshot_id,
             ),
         ).snapshot_id
 
-    scoped_relations = (
-        report.relations
-        if scoped_ids is None
-        else tuple(
-            r
-            for r in report.relations
-            if r.from_snapshot in scoped_ids and r.to_snapshot in scoped_ids
-        )
-    )
     return analyze_sources(
         sources,
-        scoped_relations,
+        report.relations,
         anchor_snapshot_id=anchor_snapshot_id,
+        _scope_snapshot_ids=scoped_ids,
     )
 
 
 __all__ = [
     "DEFAULT_PORTS",
     "GROUP_ROLES",
+    "MAX_QUOTE_SCAN_PAIRS",
     "MIN_QUOTE_EXCERPT_CHARS",
     "RELATION_KINDS",
     "RELATION_SCHEMA",

@@ -46,21 +46,19 @@ from trustforge.investigation_fixtures import (
 )
 from trustforge.investigation_relations import (
     GROUP_ROLES,
+    MAX_QUOTE_SCAN_PAIRS,
     RELATION_KINDS,
     RELATION_SCHEMA,
-    TRACKING_QUERY_PARAMS,
-    TRACKING_QUERY_PREFIXES,
     InvestigationRelationError,
     RelationAnalysis,
     RelationClassification,
     SourceDescriptor,
+    SourceGroup,
     analyze_bundle,
     analyze_report,
     analyze_sources,
     canonicalize_url,
     classify_relation,
-    is_tracking_param,
-    try_canonicalize_url,
 )
 
 FIXTURE_DIR = pathlib.Path(__file__).parent / "fixtures" / "investigation"
@@ -350,122 +348,6 @@ def test_analysis_is_order_independent_and_stable_across_hash_seeds() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Acceptance: canonical URL normalization rules
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        ("HTTPS://Example.COM/Story", "https://example.com/Story"),
-        ("https://example.com", "https://example.com/"),
-        ("https://example.com?a=1", "https://example.com/?a=1"),
-        ("https://example.com./a", "https://example.com/a"),
-        ("http://example.com:80/a", "http://example.com/a"),
-        ("https://example.com:443/a", "https://example.com/a"),
-        ("https://example.com:0443/a", "https://example.com/a"),
-        ("https://example.com:8443/a", "https://example.com:8443/a"),
-        ("http://example.com:8080/a", "http://example.com:8080/a"),
-        ("https://[2001:DB8::1]:443/a", "https://[2001:db8::1]/a"),
-        ("https://[2001:DB8::1]:8443/a", "https://[2001:db8::1]:8443/a"),
-        ("https://example.com/story#section-2", "https://example.com/story"),
-        ("https://example.com/story#:~:text=hello", "https://example.com/story"),
-        ("https://example.com/story#", "https://example.com/story"),
-        (
-            "https://example.com/story?utm_source=rss&utm_medium=feed&id=42",
-            "https://example.com/story?id=42",
-        ),
-        (
-            "https://example.com/story?UTM_SOURCE=rss&%75tm_medium=feed& Mc_Cid=x ".replace(" ", ""),
-            "https://example.com/story",
-        ),
-        ("https://example.com/story?fbclid=abc&gclid=def&msclkid=ghi", "https://example.com/story"),
-        ("https://example.com/story?twclid=1&ttclid=2&dclid=3&igshid=4", "https://example.com/story"),
-        ("https://example.com/story?li_fat_id=5&spm=6&ref=7&ref_src=8&ref_url=9", "https://example.com/story"),
-        ("https://example.com/story?pk_campaign=x&piwik_kwd=y&matomo_campaign=z", "https://example.com/story"),
-        ("https://example.com/story?", "https://example.com/story"),
-        ("https://example.com/story?&&utm_source=x&", "https://example.com/story"),
-        ("https://example.com/story?b=2&a=1&utm_campaign=x", "https://example.com/story?a=1&b=2"),
-        ("https://example.com/story?tag=b&tag=a", "https://example.com/story?tag=b&tag=a"),
-        ("https://example.com/story?tag=a&b=2&tag=c", "https://example.com/story?b=2&tag=a&tag=c"),
-        ("https://example.com/story?flag&empty=", "https://example.com/story?empty=&flag"),
-        ("https://example.com/search?q=aurora+v2.4+upgrade&page=2", "https://example.com/search?page=2&q=aurora+v2.4+upgrade"),
-        ("https://example.com/%7Euser?q=%2Fpath", "https://example.com/%7Euser?q=%2Fpath"),
-    ],
-)
-def test_canonicalize_url_rules(raw: str, expected: str) -> None:
-    assert canonicalize_url(raw) == expected
-    assert try_canonicalize_url(raw) == expected
-    assert canonicalize_url(expected) == expected  # idempotent
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        "",
-        "not-a-url",
-        "//example.com/story",
-        "ftp://example.com/file",
-        "file:///etc/passwd",
-        "javascript:alert(1)",
-        "data:text/plain,hi",
-        "https://user:secret@example.com/x",
-        "https://example.com@evil.invalid/x",
-        "https://example.com:0/x",
-        "https://example.com:65536/x",
-        "https://example.com:/x",
-        "https://example.com:/",
-        "https://-bad.example.com/x",
-        "https://bad-.example.com/x",
-        "https://example..com/x",
-        "https://example.com\\@evil.invalid/x",
-        "https://example.com/a b",
-        "https://example.com/a\n",
-        "https://%65xample.com/x",
-        "https://[::::]/x",
-        "h" * 2100,
-        "https://example.com/\ud800",
-    ],
-)
-def test_invalid_or_non_groupable_urls_rejected(url: str) -> None:
-    with pytest.raises(InvestigationRelationError):
-        canonicalize_url(url)
-    assert try_canonicalize_url(url) is None
-    assert try_canonicalize_url(None) is None
-    assert try_canonicalize_url(123) is None
-
-
-def test_url_normalization_preserves_semantic_differences() -> None:
-    base = canonicalize_url("https://example.com/story?id=1")
-    assert canonicalize_url("http://example.com/story?id=1") != base  # scheme kept
-    assert canonicalize_url("https://www.example.com/story?id=1") != base  # www kept
-    assert canonicalize_url("https://example.com/Story?id=1") != base  # path case kept
-    assert canonicalize_url("https://example.com:8443/story?id=1") != base  # port kept
-    assert canonicalize_url("https://example.com/story?id=2") != base  # query value kept
-    assert canonicalize_url("https://example.com/story?id=1&page=2") != base
-    assert canonicalize_url("https://example.com/story?tag=a&tag=b") != canonicalize_url(
-        "https://example.com/story?tag=b&tag=a"
-    )
-    assert canonicalize_url("https://example.com/story?flag") != canonicalize_url(
-        "https://example.com/story?flag="
-    )
-
-
-def test_tracking_param_matching_is_explicit() -> None:
-    assert is_tracking_param("utm_source")
-    assert is_tracking_param("UTM_CAMPAIGN")
-    assert is_tracking_param("%75tm_source")
-    assert is_tracking_param("mc_eid")
-    assert not is_tracking_param("source")
-    assert not is_tracking_param("utm")
-    assert not is_tracking_param("id")
-    for name in TRACKING_QUERY_PARAMS:
-        assert is_tracking_param(name.upper())
-    for prefix in TRACKING_QUERY_PREFIXES:
-        assert is_tracking_param(prefix + "anything")
-
-
-# ---------------------------------------------------------------------------
 # Acceptance: canonical URL grouping beyond verbatim URL matching
 # ---------------------------------------------------------------------------
 
@@ -610,7 +492,7 @@ def test_classify_original_mirror_syndicated_quote_update_contradiction_unknown(
     assert classify_relation(wire, live).kind == "syndicated_copy"
     assert classify_relation(quote, live).kind == "quote"
     assert classify_relation(update, live).kind == "update"
-    assert classify_relation(live, update).kind == "syndicated_copy"  # shared canonical URL
+    assert classify_relation(live, update).kind == "original"  # earlier edition, not a copy
     assert classify_relation(live, update).independence == "same_entity"
 
     # Explicit declaration for update with no URL/source overlap.
@@ -845,7 +727,7 @@ def test_independent_corroboration_inside_same_origin_group_rejected() -> None:
     with pytest.raises(InvestigationRelationError, match="same-origin snapshots"):
         analyze_bundle(bundle, extra_relations=(bad,))
 
-    declared = SourceDescriptor.from_snapshot(bundle.get("fix-rel-official-mirror").snapshot)
+    declared = SourceDescriptor.from_fixture(bundle.get("fix-rel-official-mirror"))
     declared = declared.with_declaration(
         kind="original", target="snap-rel-live-original", independence="independent"
     )
@@ -1177,7 +1059,7 @@ def test_analysis_rejects_bad_inputs_and_fabricated_summaries() -> None:
     with pytest.raises(InvestigationRelationError, match="list of objects"):
         RelationAnalysis.from_dict({**raw, "groups": None})
     with pytest.raises(InvestigationRelationError, match="size limit"):
-        RelationAnalysis.from_canonical_bytes(b" " * 4_194_305)
+        RelationAnalysis.from_canonical_bytes(b" " * (32 * 1024 * 1024 + 1))
     with pytest.raises(InvestigationRelationError, match="JSON"):
         RelationAnalysis.from_canonical_bytes(b"[1,2,3]")
     compact = json.dumps(raw, separators=(",", ":"))
@@ -1260,7 +1142,8 @@ def test_snapshot_excerpt_substring_and_quote_scan_cap(
     assert classify_relation(quoter, primary).kind == "quote"
     assert analyze_sources([primary, quoter]).independent_group_count == 1
 
-    # Payload-backed quote whose pair budget is exceeded stays unmerged.
+    # Payload-backed quote whose pair budget is exceeded fails closed (never
+    # silently skipped).
     payload = b"<html>The committee approved the upgraded protocol specification on Tuesday.</html>"
     p_payload = _descriptor("snap-pp", payload=payload, kind="primary")
     q_payload = _descriptor(
@@ -1270,15 +1153,375 @@ def test_snapshot_excerpt_substring_and_quote_scan_cap(
         excerpt="approved the upgraded protocol specification",
     )
     assert analyze_sources([p_payload, q_payload]).independent_group_count == 1
-    monkeypatch.setattr("trustforge.investigation_relations._MAX_QUOTE_SCAN_PAIRS", 0)
-    capped = analyze_sources([p_payload, q_payload])
-    assert capped.independent_group_count == 1
-    assert capped.unknown_group_count == 1
+    monkeypatch.setattr("trustforge.investigation_relations.MAX_QUOTE_SCAN_PAIRS", 0)
+    with pytest.raises(InvestigationRelationError, match="MAX_QUOTE_SCAN_PAIRS=0"):
+        analyze_sources([p_payload, q_payload])
 
 
-def test_double_trailing_dot_host_rejected() -> None:
-    with pytest.raises(InvestigationRelationError):
-        canonicalize_url("https://example.com../x")
+# ---------------------------------------------------------------------------
+# Review round 2 regressions (#1461): fail-closed scan, static Phase B,
+# poison-pill contradictions, semantic anchors, full-report equivalence,
+# symmetric disputes, N=2000 serialization
+# ---------------------------------------------------------------------------
+
+
+def test_quote_scan_limit_fails_closed_at_225_by_225() -> None:
+    assert 225 * 225 > MAX_QUOTE_SCAN_PAIRS
+    primaries = tuple(
+        _descriptor(f"snap-prim-{i:03d}", payload=f"<p>primary {i}</p>".encode(), kind="primary")
+        for i in range(225)
+    )
+    singletons = tuple(
+        _descriptor(f"snap-solo-{i:03d}", kind="secondary", excerpt=QUOTE_TEXT)
+        for i in range(225)
+    )
+    with pytest.raises(InvestigationRelationError, match="MAX_QUOTE_SCAN_PAIRS=50000"):
+        analyze_sources((*primaries, *singletons))
+
+    # Short excerpts (<20 chars) never enter the quote scan and stay cheap.
+    short = tuple(replace(d, snapshot=replace(d.snapshot, excerpt="short")) for d in singletons)
+    ok = analyze_sources((*primaries, *short))
+    assert ok.article_count == 450
+    assert ok.independent_group_count == 1
+
+
+def test_primary_snapshots_never_soft_merge_as_quotes() -> None:
+    body_a = f"<html>Primary A states: {QUOTE_TEXT}</html>".encode()
+    body_b = f"<html>Primary B states: {QUOTE_TEXT}</html>".encode()
+    p1 = _descriptor("snap-p1", payload=body_a, kind="primary", excerpt=QUOTE_TEXT)
+    p2 = _descriptor("snap-p2", payload=body_b, kind="primary", excerpt=QUOTE_TEXT)
+    assert classify_relation(p2, p1).kind == "unknown"
+    analysis = analyze_sources([p1, p2])
+    assert analysis.article_count == 2
+    assert analysis.independent_group_count == 1
+    assert analysis.unknown_group_count == 1
+
+
+def test_phase_b_uses_static_phase_a_snapshot_regardless_of_id_order() -> None:
+    body1 = b"<p>Alpha unique sentence one two three four.</p><p>Shared boilerplate sentence five six seven.</p>"
+    body2 = b"<p>Beta unique sentence eight nine ten.</p><p>Shared boilerplate sentence five six seven.</p>"
+    for first_id, last_id in (("snap-a-first", "snap-z-last"), ("snap-z-last", "snap-a-first")):
+        p1 = _descriptor("snap-p1", payload=body1, kind="primary")
+        p2 = _descriptor("snap-p2", payload=body2, kind="primary")
+        r_p1 = _descriptor(
+            first_id,
+            kind="secondary",
+            excerpt="Alpha unique sentence one two three four.",
+        )
+        q_both = _descriptor(
+            last_id,
+            kind="secondary",
+            excerpt="Shared boilerplate sentence five six seven.",
+        )
+        analysis = analyze_sources([p1, p2, q_both, r_p1])
+        assert analysis.article_count == 4
+        assert analysis.origin_group_count == 3
+        assert analysis.unknown_group_count == 2
+        assert analysis.group_for_snapshot("snap-p1").snapshot_ids == tuple(
+            sorted(("snap-p1", first_id))
+        )
+        assert analysis.group_for_snapshot(last_id).article_count == 1
+
+
+def test_same_origin_contradiction_poison_pill_rejected() -> None:
+    bundle = replace(_relation_bundle(), relations=())
+    poison = SourceRelation(
+        relation_id="rel-poison",
+        from_snapshot="snap-rel-official-mirror",
+        to_snapshot="snap-rel-live-original",
+        relation="contradicts",
+    )
+    with pytest.raises(InvestigationRelationError, match="contradiction between same-origin"):
+        analyze_bundle(bundle, extra_relations=(poison,))
+
+    a = _descriptor("snap-a", uri="https://example.invalid/s?utm_source=x")
+    b = _descriptor("snap-b", uri="https://example.invalid/s")
+    with pytest.raises(InvestigationRelationError, match="contradiction between same-origin"):
+        analyze_sources([a, b], (replace(poison, from_snapshot="snap-a", to_snapshot="snap-b"),))
+
+    mirror = SourceDescriptor.from_fixture(bundle.get("fix-rel-official-mirror"))
+    live = SourceDescriptor.from_fixture(bundle.get("fix-rel-live-original"))
+    critic_mirror = mirror.with_declaration(kind="contradiction", target="snap-rel-live-original")
+    with pytest.raises(InvestigationRelationError, match="contradiction between same-origin"):
+        analyze_sources([live, critic_mirror])
+
+
+def test_declared_contradiction_never_soft_merges_as_quote() -> None:
+    critic_text = "Anonymous traders claim the activation has been cancelled entirely."
+    primary_body = f"<html>Official notice refuting rumor: {critic_text}</html>".encode()
+    primary = _descriptor("snap-primary", payload=primary_body, kind="primary", excerpt=critic_text)
+    critic = _descriptor(
+        "snap-critic",
+        payload=f"<html>{critic_text}</html>".encode(),
+        kind="secondary",
+        excerpt=critic_text,
+    ).with_declaration(kind="contradiction", target="snap-primary")
+    analysis = analyze_sources([primary, critic])
+    assert analysis.article_count == 2
+    assert analysis.independent_group_count == 1
+    assert analysis.contradicting_group_count == 1
+    assert analysis.group_for_snapshot("snap-critic").role == "contradicting"
+    assert classify_relation(critic, primary).kind == "contradiction"
+
+
+def test_semantic_query_keys_and_rfc3986_urls_in_grouping() -> None:
+    ref_a = _descriptor("snap-ref-a", uri="https://docs.fixture.invalid/spec?ref=101")
+    ref_b = _descriptor("snap-ref-b", uri="https://docs.fixture.invalid/spec?ref=202")
+    mc_a = _descriptor("snap-mc-a", uri="https://docs.fixture.invalid/spec?ref=101&mc_cid=abc")
+    mc_b = _descriptor("snap-mc-b", uri="https://docs.fixture.invalid/spec?ref=101&mc_version=2")
+    rfc_a = _descriptor("snap-rfc-a", uri="https://example.invalid/a/../%7Euser?utm_source=x")
+    rfc_b = _descriptor("snap-rfc-b", uri="https://example.invalid/~user")
+    v6_a = _descriptor("snap-v6-a", uri="https://[2001:0db8:0:0:0:0:0:1]:443/doc")
+    v6_b = _descriptor("snap-v6-b", uri="https://[2001:db8::1]/doc")
+
+    analysis = analyze_sources([ref_a, ref_b, mc_a, mc_b, rfc_a, rfc_b, v6_a, v6_b])
+    assert analysis.article_count == 8
+    assert analysis.independent_group_count == 1
+    assert analysis.origin_group_count == 5
+    assert analysis.group_for_snapshot("snap-ref-a").snapshot_ids == ("snap-mc-a", "snap-ref-a")
+    assert analysis.group_for_snapshot("snap-ref-b").article_count == 1
+    assert analysis.group_for_snapshot("snap-mc-b").article_count == 1
+    assert analysis.group_for_snapshot("snap-rfc-a").snapshot_ids == ("snap-rfc-a", "snap-rfc-b")
+    assert analysis.group_for_snapshot("snap-v6-a").snapshot_ids == ("snap-v6-a", "snap-v6-b")
+
+
+def test_update_bidirectional_classification_and_semantic_anchor() -> None:
+    orig = _descriptor(
+        "snap-z-original",
+        payload=b"<p>v1 notice body</p>",
+        category="live_original",
+        kind="primary",
+        source_id="src-team",
+        uri="https://team.fixture.invalid/notice",
+        excerpt="v1 notice body",
+        captured_at="2026-10-01T09:00:00Z",
+    )
+    upd = _descriptor(
+        "snap-a-update",
+        payload=b"<p>v2 updated notice body</p>",
+        category="live_original",
+        kind="primary",
+        source_id="src-team",
+        uri="https://team.fixture.invalid/notice?utm_source=email",
+        excerpt="v2 updated notice body",
+        captured_at="2026-10-02T09:00:00Z",
+    )
+    assert classify_relation(upd, orig).kind == "update"
+    reverse = classify_relation(orig, upd)
+    assert (reverse.kind, reverse.independence) == ("original", "same_entity")
+    analysis = analyze_sources([upd, orig])
+    assert analysis.independent_group_count == 1
+    assert analysis.groups[0].anchor_snapshot_id == "snap-z-original"
+
+
+def test_classify_relation_fail_closed_and_symmetric_edges() -> None:
+    a = _descriptor("snap-a", payload=b"<p>alpha body text</p>", kind="primary")
+    b = _descriptor("snap-b", payload=b"<p>beta body text</p>", kind="secondary")
+    corrob = SourceRelation(
+        relation_id="rel-ab-ind",
+        from_snapshot="snap-b",
+        to_snapshot="snap-a",
+        relation="corroborates",
+        independence="independent",
+    )
+    quote_decl = b.with_declaration(kind="quote", target="snap-a")
+    with pytest.raises(InvestigationRelationError, match="conflicting explicit"):
+        classify_relation(quote_decl, a, relations=(corrob,))
+
+    ind_decl = b.with_declaration(kind="original", target="snap-a", independence="independent")
+    same_edge = SourceRelation(
+        relation_id="rel-ba-same",
+        from_snapshot="snap-a",
+        to_snapshot="snap-b",
+        relation="same_source_group",
+    )
+    with pytest.raises(InvestigationRelationError, match="conflicting explicit"):
+        classify_relation(ind_decl, a, relations=(same_edge,))
+
+    identical = _descriptor("snap-c", payload=b"<p>alpha body text</p>")
+    with pytest.raises(InvestigationRelationError, match="same-origin"):
+        classify_relation(
+            identical.with_declaration(kind="original", target="snap-a", independence="independent"),
+            a,
+        )
+
+    # Backward symmetric same_source_group edge is honored even with distinct URLs/hashes.
+    cls = classify_relation(b, a, relations=(same_edge,))
+    assert (cls.kind, cls.independence) == ("syndicated_copy", "same_entity")
+    assert analyze_sources([a, b], (same_edge,)).independent_group_count == 1
+
+
+def test_analyze_report_full_origin_equivalence_with_induced_independent_bfs() -> None:
+    bundle = _subset_bundle(
+        _relation_bundle(),
+        {
+            "fix-rel-live-original",
+            "fix-rel-official-mirror",
+            "fix-rel-quote",
+            "fix-rel-independent-outlet",
+        },
+    )
+    descriptors = [
+        SourceDescriptor.from_fixture(f) for f in bundle.fixtures if f.snapshot is not None
+    ]
+    rel_q_a = SourceRelation(
+        relation_id="rel-q-a",
+        from_snapshot="snap-rel-quote",
+        to_snapshot="snap-rel-live-original",
+        relation="derives_from",
+    )
+    rel_b_q = SourceRelation(
+        relation_id="rel-b-q",
+        from_snapshot="snap-rel-independent-outlet",
+        to_snapshot="snap-rel-quote",
+        relation="corroborates",
+        independence="independent",
+    )
+    ev_a = Evidence(evidence_id="ev-a", claim_id="c1", level="E3", snapshot_ids=("snap-rel-live-original",))
+    ev_b = Evidence(evidence_id="ev-b", claim_id="c1", level="E1", snapshot_ids=("snap-rel-independent-outlet",))
+    ev_q = Evidence(evidence_id="ev-q", claim_id="c2", level="E1", snapshot_ids=("snap-rel-live-original", "snap-rel-quote", "snap-rel-independent-outlet"))
+    c1 = Claim(claim_id="c1", investigation_id="inv-i4", text="c1", status="unverified", evidence_ids=("ev-a", "ev-b"))
+    c2 = Claim(claim_id="c2", investigation_id="inv-i4", text="c2", status="unverified", evidence_ids=("ev-q",))
+    report = replace(
+        bundle,
+        relations=(rel_q_a, rel_b_q),
+    ).to_report(
+        report_id="r-equiv",
+        investigation_id="inv-i4",
+        request=_request(),
+        claims=(c1, c2),
+        evidences=(ev_a, ev_b, ev_q),
+        generated_at="2026-10-03T01:00:00Z",
+    )
+    # Cited {A, B}: uncited bridge Q keeps {A, Q} equivalent, but independent
+    # BFS is restricted to the induced subgraph over {A, B}.
+    scoped = analyze_report(report, claim_id="c1", descriptors=descriptors)
+    assert scoped.article_count == 2
+    assert scoped.origin_group_count == 2
+    assert scoped.same_origin_copy_count == 0
+    assert scoped.independent_group_count == 1
+    assert scoped.unknown_group_count == 1
+
+    bridged = analyze_report(report, claim_id="c2", descriptors=descriptors)
+    assert bridged.article_count == 3
+    assert bridged.same_origin_copy_count == 1
+    assert bridged.independent_group_count == 2
+
+    # An uncited mirror M of A contradicting B propagates to A's origin group
+    # through full-report equivalence (matching I1's forbidden_group_pairs).
+    rel_m_b = SourceRelation(
+        relation_id="rel-m-b",
+        from_snapshot="snap-rel-official-mirror",
+        to_snapshot="snap-rel-independent-outlet",
+        relation="contradicts",
+    )
+    report_m = replace(bundle, relations=(rel_q_a, rel_b_q, rel_m_b)).to_report(
+        report_id="r-equiv-m",
+        investigation_id="inv-i4",
+        request=_request(),
+        claims=(replace(c1, status="unresolved"),),
+        evidences=(ev_a, ev_b),
+        generated_at="2026-10-03T01:00:00Z",
+    )
+    scoped_m = analyze_report(report_m, claim_id="c1", descriptors=descriptors)
+    assert scoped_m.independent_group_count == 1
+    assert scoped_m.contradicting_group_count == 1
+
+
+def test_relation_analysis_rejects_cross_group_duplicate_membership() -> None:
+    g1 = SourceGroup("grp-1", "snap-a", ("snap-a",), (), (), "corroborating")
+    g2 = SourceGroup("grp-2", "snap-b", ("snap-b", "snap-a"), (), (), "corroborating")
+    with pytest.raises(InvestigationRelationError, match="multiple origin groups"):
+        RelationAnalysis(
+            article_count=2,
+            independent_group_count=2,
+            contradicting_group_count=0,
+            unknown_group_count=0,
+            same_origin_copy_count=0,
+            groups=(g1, g2),
+        )
+
+
+def test_source_descriptor_with_payload_and_serialization_boundary() -> None:
+    body = b"<html>verified capture body</html>"
+    snap = _snapshot("snap-p", content=body, excerpt="verified capture")
+    desc = SourceDescriptor.from_snapshot(snap)
+    restored = SourceDescriptor.from_dict(desc.to_dict())
+    assert restored.payload == b""
+    attached = restored.with_payload(body)
+    assert attached.payload == body
+    with pytest.raises(InvestigationRelationError, match="sha256 mismatch"):
+        restored.with_payload(b"tampered body")
+    with pytest.raises(InvestigationRelationError, match="1..1048576 bytes"):
+        restored.with_payload(b"")
+
+
+def test_mutually_contradicting_corroborators_are_symmetric_dispute() -> None:
+    for b_id, c_id in (("snap-a-outlet", "snap-z-outlet"), ("snap-z-outlet", "snap-a-outlet")):
+        anchor = _descriptor("snap-anchor", kind="primary", category="live_original")
+        b = _descriptor(b_id)
+        c = _descriptor(c_id)
+        rels = (
+            SourceRelation(
+                relation_id="rel-b-a",
+                from_snapshot=b_id,
+                to_snapshot="snap-anchor",
+                relation="corroborates",
+                independence="independent",
+            ),
+            SourceRelation(
+                relation_id="rel-c-a",
+                from_snapshot=c_id,
+                to_snapshot="snap-anchor",
+                relation="corroborates",
+                independence="independent",
+            ),
+            SourceRelation(
+                relation_id="rel-b-c",
+                from_snapshot=b_id,
+                to_snapshot=c_id,
+                relation="contradicts",
+            ),
+        )
+        analysis = analyze_sources([anchor, b, c], rels)
+        assert analysis.independent_group_count == 1
+        assert analysis.contradicting_group_count == 2
+        assert analysis.unknown_group_count == 0
+        assert analysis.group_for_snapshot(b_id).role == "contradicting"
+        assert analysis.group_for_snapshot(c_id).role == "contradicting"
+
+    # Explicit adjudication via claim scoping: a claim citing only A and B
+    # resolves to 2 corroborating groups.
+    snaps = tuple(d.snapshot for d in (anchor, b, c))
+    report = InvestigationReport(
+        report_id="r-dispute",
+        investigation_id="inv-i4",
+        request=_request(),
+        claims=(
+            Claim(
+                claim_id="c-ab",
+                investigation_id="inv-i4",
+                text="A and B agree",
+                status="corroborated",
+                evidence_ids=("ev-ab",),
+            ),
+        ),
+        evidences=(
+            Evidence(
+                evidence_id="ev-ab",
+                claim_id="c-ab",
+                level="E2",
+                snapshot_ids=("snap-anchor", b_id),
+                independence="independent",
+            ),
+        ),
+        snapshots=snaps,
+        relations=rels,
+        generated_at="2026-10-03T01:00:00Z",
+    )
+    adjudicated = analyze_report(report, claim_id="c-ab")
+    assert adjudicated.article_count == 2
+    assert adjudicated.independent_group_count == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1305,6 +1548,10 @@ def test_url_grouping_is_linear_for_2000_tracked_url_variants() -> None:
     assert analysis.origin_group_count == 1
     assert len(analysis.effective_relations()) == n - 1
     assert elapsed < 0.5, f"canonical URL grouping took {elapsed:.3f}s (expected < 0.5s)"
+
+    # N=2000 self-produced analysis must round-trip through canonical bytes.
+    payload = analysis.to_canonical_bytes()
+    assert RelationAnalysis.from_canonical_bytes(payload) == analysis
 
 
 def test_module_imports_no_network_stack() -> None:
