@@ -102,16 +102,17 @@ class FakeAdmission:
         return DualBudgetAdmission(
             parent_job_id,
             (
-                ChildBudgetLease(f"br-{child_job_ids[0]}", object(), shared=False),
-                ChildBudgetLease(f"br-{child_job_ids[1]}", object(), shared=False),
+                ChildBudgetLease(f"br-{child_job_ids[0]}", object(), shared=False, reserved_cost=cost_per_child_usd),
+                ChildBudgetLease(f"br-{child_job_ids[1]}", object(), shared=False, reserved_cost=cost_per_child_usd),
             ),
         )
 
     def release_pair(self, admission) -> None:
         self.released += 1
 
-    def settle_child(self, lease, *, actual_cost_usd) -> None:
+    def settle_child(self, lease, *, actual_cost_usd):
         self.settled.append((lease.reservation_id, actual_cost_usd))
+        return "uncertain" if actual_cost_usd is None else "settled"
 
 
 def _valid_proposal(child_a: ChildAnalysisResult, child_b: ChildAnalysisResult) -> dict[str, Any]:
@@ -848,28 +849,42 @@ def test_json_idempotency_store_survives_restart(tmp_path):
     assert restarted_runner.calls == []
 
 
-def test_unexpected_synthesis_error_aborts_in_memory_reservation_for_retry():
+def test_complete_write_failure_after_dispatch_never_erases_executed_record():
+    now = [1000.0]
+
     class FlakyStore(InMemoryDualAssetIdempotencyStore):
         def __init__(self) -> None:
-            super().__init__()
+            super().__init__(clock=lambda: now[0])
             self.fail_next_complete = True
 
-        def complete(self, *, identity, result) -> None:
+        def complete(self, *, identity, result, now=None) -> None:
             if self.fail_next_complete:
                 self.fail_next_complete = False
                 raise RuntimeError("transient store failure")
-            super().complete(identity=identity, result=result)
+            super().complete(identity=identity, result=result, now=now)
 
     store = FlakyStore()
     runner = FakeRunner()
+    admission = FakeAdmission()
     orch = DualAssetOrchestrator(
-        child_runner=runner, admission=FakeAdmission(), idempotency_store=store
+        child_runner=runner, admission=admission, idempotency_store=store, lease_seconds=60
     )
     with pytest.raises(RuntimeError, match="transient store failure"):
         _run_dual(orch, key="retryable")
-    # abort() released the unfinished owner entry so the intent is not wedged.
-    retry = _run_dual(orch, key="retryable")
-    assert retry.status == "complete"
+    assert len(runner.calls) == 2
+
+    # Paid children already ran: abort() must NOT erase the dispatched record or
+    # allow an immediate duplicate paid execution while the lease is still held.
+    with pytest.raises(DualAssetInProgressError):
+        _run_dual(orch, key="retryable")
+    assert len(runner.calls) == 2
+
+    # After lease TTL expiry, takeover uses a fresh attempt_id and completes.
+    now[0] += 61.0
+    recovered = _run_dual(orch, key="retryable")
+    assert recovered.status == "complete"
+    assert len(runner.calls) == 4
+    assert runner.calls[0].attempt_id != runner.calls[2].attempt_id
 
 
 def test_multiline_question_is_normalized_and_replays_consistently():

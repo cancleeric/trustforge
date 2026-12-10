@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .agent.orchestrator import run_agent_pipeline
 from .bedrock import LLMResult
@@ -205,7 +205,13 @@ def run(coin: str, query: str, qtype: QuestionType,
         data_mode: str | None = None,
         llm_mode: str | None = None,
         force_stance_offline: bool = False,
-        run_scope_id: str = "") -> tuple[Report, list[Evidence], ExecutionLog]:
+        run_scope_id: str = "",
+        *,
+        pre_reserved: bool = False,
+        accounting_authority: str | None = None,
+        locale: str = "zh-Hant",
+        ledger_persistence_observer: Callable[[bool, float], None] | None = None,
+        ) -> tuple[Report, list[Evidence], ExecutionLog]:
     """跑完整管線：collect → 多步 agent 推理 → 報告。回傳 (report, evidence, log)。
 
     #960 run_scope_id：sentinel 預設空字串。pipeline.run 本身無 run id；web/cli 等
@@ -320,7 +326,7 @@ def run(coin: str, query: str, qtype: QuestionType,
     _wants_bedrock = (not _cap_hit) and (
         llm_mode == "bedrock" or (_online_stance_wanted and not force_stance_offline)
     )
-    if _wants_bedrock:
+    if _wants_bedrock and not pre_reserved:
         _reservation = try_reserve_request_budget()
         if _reservation is None:
             # 額度不足（被其他 in-flight 並行請求先預留走），或帳本讀取
@@ -377,9 +383,22 @@ def run(coin: str, query: str, qtype: QuestionType,
     # must retain capacity across cold starts.
     _durable_ledger_commit = False
     _online_admitted = not llm_offline or not stance_offline
+    if pre_reserved:
+        # Parent dual-asset orchestrator already holds an atomic pair reservation
+        # (#1406): do not re-reserve or self-squeeze the child offline.
+        log.record(
+            "pipeline.budget.pre_reserved",
+            params={
+                "online_admitted": _online_admitted,
+                "accounting_authority": accounting_authority or "formal",
+            },
+            summary="Parent orchestrator owns budget reservation for this run",
+        )
 
     def _observe_ledger_persistence(persisted: bool, cost_usd: float) -> None:
         nonlocal _durable_ledger_commit
+        if ledger_persistence_observer is not None:
+            ledger_persistence_observer(persisted, cost_usd)
         if cost_usd > 0:
             _durable_ledger_commit = persisted
         else:
@@ -424,6 +443,12 @@ def run(coin: str, query: str, qtype: QuestionType,
             ledger_persistence_observer=_observe_ledger_persistence,
             run_scope_id=run_scope_id,
             model_provider=providers.model,
+            locale=locale,
+            ledger_extra=(
+                {"accounting_authority": accounting_authority}
+                if accounting_authority
+                else None
+            ),
         )
         if "report" in _runtime_policies:
             _apply_report_policy(
@@ -433,7 +458,10 @@ def run(coin: str, query: str, qtype: QuestionType,
                 origin=_runtime_policy_origins.get("report"),
             )
     finally:
-        if (
+        if pre_reserved:
+            # Lease settlement/release belongs exclusively to the parent orchestrator.
+            pass
+        elif (
             _reservation is not None
             and not _durable_ledger_commit
             and budget_reservation_backend() == "dynamodb"

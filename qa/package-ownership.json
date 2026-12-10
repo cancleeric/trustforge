@@ -149,7 +149,7 @@
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/calibration_dataset.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/comparison_*.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/context_builder.py"},
-    {"owner": "agent", "priority": 60, "glob": "src/trustforge/dual_asset_*.py"},
+    {"owner": "agent", "priority": 90, "glob": "src/trustforge/dual_asset_*.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/formal_*.py"},
     {"owner": "agent", "priority": 90, "glob": "src/trustforge/formal_budget_reservation.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/hermes_preview_control_plane.py"},
