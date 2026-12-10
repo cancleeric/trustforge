@@ -97,7 +97,9 @@ Configuration Reference · 全部 25+ 環境變數、預設值、生產建議值
 | TRUSTFORGE_RUNTIME_SWITCH | 未設 | — | Runtime state 覆寫： `on `/ `off `。local dev 預設 on；production 預設 off。 |
 | TRUSTFORGE_ALLOW_PRODUCTION_CONTINUOUS | 未設 | ★ | Production 環境啟用 Hermes 連續排程的 opt-in 旗標。 在 production 中，即使 `TRUSTFORGE_RUNTIME_SWITCH=on `，沒設此旗標也 fail-closed。 |
 | TRUSTFORGE_AGENTCORE | 未設 | — | 設 `1` 時由 `resolve_providers()` 解析 AgentCore 作為 LLM／ModelProvider／AgentRuntime（#1446）。 |
-| TRUSTFORGE_AGENTCORE_RUNTIME_ARN | 未設 | ★（啟用 AgentCore 時） | AgentCore Runtime ARN；`TRUSTFORGE_AGENTCORE=1` 但未設此值時 fail-closed 拋錯，不發送 AWS 請求。 |
+| TRUSTFORGE_AGENTCORE_RUNTIME_ARN | 未設 | ★（啟用 AgentCore 時） | AgentCore Runtime ARN；`TRUSTFORGE_AGENTCORE=1` 但未設此值時 fail-closed 拋錯（預算預留會自動釋放），不發送 AWS 請求。 |
+| TRUSTFORGE_AGENTCORE_MODEL_ID | 未設 | ★（AgentCore 線上呼叫時） | AgentCore 背後模型的計價 ID，必須存在於 `ledger.PRICING`。線上 narrative／stance 放行前會檢查此 ID 是否已計價；未設或未登記時 fail-closed 降級離線，絕不以 $0 記帳釋放預留。若 AgentCore 回應自帶有效 `usage.cost_usd > 0` 則優先採用，否則以此 ID 用 `estimate_cost` 計算。 |
+| TRUSTFORGE_AGENTCORE_STANCE_MODEL_ID | 未設（沿用 `TRUSTFORGE_AGENTCORE_MODEL_ID`） | — | 選填：AgentCore 用於 online-stance 分類的獨立計價模型 ID（同樣須在 `ledger.PRICING` 登記）。 |
 
 ### 8. 前端建置
 

@@ -61,6 +61,8 @@ trustforge-core     ✗ 不得依賴 →  agent-platform-kit
 - Phase 3（#1447）：`LLMProvider.classify_stance()`、claim extraction 與
   `SourceProvider.fetch(query, coin)` 等 domain-shaped 合約解耦。
 - Phase 4（#1442）：`run_kernel()` 成為 application-to-core 唯一入口。
-- `analysis_flow.py` 內部 multi-angle daemon 的 client 建構遷移。
+- `analysis_flow.py` 內部 multi-angle daemon 的 **3 處 `BedrockClient(...)` 硬構造**
+  （`_complete_claimed_synthesis`、`_stage_claim_extraction` 的 blocked／live 兩分支）
+  遷移至 `resolve_providers()`（Phase 3 / #1447，連同既有測試的 patch 點一併遷移）。
 
 後續 Phase 3-6 見 #1442 epic。

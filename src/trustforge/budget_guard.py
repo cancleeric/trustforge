@@ -934,17 +934,40 @@ def model_is_priced(model_id: str | None) -> bool:
     return model_id in PRICING
 
 
+def _agentcore_selected() -> bool:
+    """Whether runtime provider resolution will select AgentCore (#1446)."""
+    return os.getenv("TRUSTFORGE_AGENTCORE") == "1"
+
+
+def agentcore_model_id() -> str:
+    """Configured pricing model for AgentCore calls (``TRUSTFORGE_AGENTCORE_MODEL_ID``)."""
+    return os.getenv("TRUSTFORGE_AGENTCORE_MODEL_ID", "").strip()
+
+
 def narrative_model_priced() -> bool:
-    """narrative 敘事呼叫這次實際會用到的 model（`BEDROCK_MODEL_ID` env）
-    是否已在計價表登記。直接讀 env（而非透過 `BedrockConfig()`），確保
-    每次呼叫都反映當下設定，見模組頂部 `_DEFAULT_STANCE_MODEL_ID` 註解。"""
+    """narrative 敘事呼叫這次實際會用到的 model 是否已在計價表登記。
+
+    AgentCore 模式（`TRUSTFORGE_AGENTCORE=1`）檢查 `TRUSTFORGE_AGENTCORE_MODEL_ID`
+    ——不能再拿 `BEDROCK_MODEL_ID` 當放行依據（否則純 AgentCore env 被誤擋，或
+    設了已計價 Bedrock model 卻放行未計價的 AgentCore 呼叫，記 $0 繞過每日上限）。
+    未啟用 AgentCore 時維持原 `BEDROCK_MODEL_ID` 判斷，逐字不變。
+    """
+    if _agentcore_selected():
+        return model_is_priced(agentcore_model_id())
     return model_is_priced(os.getenv("BEDROCK_MODEL_ID"))
 
 
 def stance_model_priced() -> bool:
-    """online-stance 分類呼叫這次實際會用到的 model（`BEDROCK_HAIKU_MODEL_ID`
-    env，未設定時預設值本身已是計價表內的 haiku model）是否已在計價表登記。
+    """online-stance 分類呼叫這次實際會用到的 model 是否已在計價表登記。
+
+    AgentCore 模式優先看 `TRUSTFORGE_AGENTCORE_STANCE_MODEL_ID`，未設則共用
+    `TRUSTFORGE_AGENTCORE_MODEL_ID`；Bedrock 模式維持原 `BEDROCK_HAIKU_MODEL_ID`。
     """
+    if _agentcore_selected():
+        return model_is_priced(
+            os.getenv("TRUSTFORGE_AGENTCORE_STANCE_MODEL_ID", "").strip()
+            or agentcore_model_id()
+        )
     model_id = os.getenv("BEDROCK_HAIKU_MODEL_ID") or _DEFAULT_STANCE_MODEL_ID
     return model_is_priced(model_id)
 
@@ -1018,6 +1041,12 @@ def online_stance_requested() -> bool:
     Bedrock）。env 檢查放前面短路：零設定離線 demo（env 皆未設）**完全
     不會**產生 DynamoDB config 讀，零 AWS 呼叫不變。
     """
+    if _agentcore_selected():
+        return (
+            _env_flag("TRUSTFORGE_ONLINE_STANCE")
+            and bool(os.getenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "").strip())
+            and _config_bedrock_enabled_gate()
+        )
     return (
         _env_flag("TRUSTFORGE_ONLINE_STANCE")
         and bool(os.getenv("BEDROCK_MODEL_ID"))

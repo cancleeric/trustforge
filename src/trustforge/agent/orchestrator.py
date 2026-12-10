@@ -496,7 +496,11 @@ class _ModelProviderClientBridge(OrchestratorClientLike):
             "_ModelProviderConfig", (),
             {"model_id": getattr(model_provider, "default_model", None)},
         )()
-        self.cost_events: list[dict] = []
+        shared_events = getattr(model_provider, "cost_events", None)
+        self.cost_events: list[dict] = shared_events if isinstance(shared_events, list) else []
+        # Claim extraction on this bridge is regex-only; expose the flag so
+        # Step 1 logs llm_active=False instead of claiming LLM mode (#1446).
+        self.last_claim_extraction_model_invoked = False
 
     def complete(self, system: str, prompt: str) -> LLMResult:
         resp = self._model_provider.complete(ModelRequest(system=system, prompt=prompt))
@@ -516,6 +520,8 @@ class _ModelProviderClientBridge(OrchestratorClientLike):
         question: str | None = None,
     ) -> list[Claim]:
         from ..trust.scoring import extract_claims
+
+        self.last_claim_extraction_model_invoked = False
         return extract_claims(docs)
 
     def classify_stance(self, claim_a: str, claim_b: str) -> str:
@@ -545,6 +551,12 @@ def _resolve_orchestrator_providers(
         if isinstance(providers.llm, BedrockLLMAdapter):
             client = providers.llm.client
         model_provider = providers.model
+    # Callers may pass a ModelProvider or LLMProvider directly via ``client=``;
+    # adapt any non-legacy client surface instead of crashing at Step 1 (#1446).
+    if client is not None and not isinstance(client, OrchestratorClientLike):
+        if model_provider is None:
+            model_provider = as_model_provider(client)
+        client = None
     if model_provider is None:
         model_provider = as_model_provider(client)
     if client is None:
@@ -561,6 +573,10 @@ def _is_offline_provider(
     return bool(getattr(model_provider, "offline", model_provider.provider_id == "null"))
 
 
+def _is_model_provider_offline(model_provider: ModelProvider) -> bool:
+    return bool(getattr(model_provider, "offline", model_provider.provider_id == "null"))
+
+
 def _configured_model_id(
     client: OrchestratorClientLike | None, model_provider: ModelProvider
 ) -> str | None:
@@ -569,11 +585,31 @@ def _configured_model_id(
     )
 
 
+def _requires_configured_model(
+    client: OrchestratorClientLike, model_provider: ModelProvider
+) -> bool:
+    """Bedrock/legacy clients need an explicit model_id before Step 4 (#1446).
+
+    Provider-neutral ModelProviders without ``default_model`` are still allowed
+    to run Step 4 when online; their log label falls back to ``response.model``.
+    """
+    return getattr(model_provider, "provider_id", None) in {"bedrock", "legacy"}
+
+
+def _ledger_model_id(response: ModelResponse) -> str | None:
+    """Normalize NullModelProvider's sentinel to ``None`` → ledger ``"offline"``."""
+    if response.provider == "null" or response.model in {"", "offline/null"}:
+        return None
+    return response.model
+
+
 def _completion_model_label(
     client: OrchestratorClientLike | None,
     model_provider: ModelProvider,
     response_model: str,
 ) -> str:
+    if response_model == "offline/null":
+        response_model = ""
     return _configured_model_id(client, model_provider) or response_model or "offline"
 
 
@@ -1644,26 +1680,33 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
     _t_step3 = log._now()
     narrative_service_failed = False
     _result_step3 = None
-    try:
-        _result_step3 = model_provider.complete(
-            ModelRequest(system=_loc.system_prompt(locale), prompt=prompt)
-        )
-        narrative = _result_step3.text
-        # 離線也會走到這（complete() 離線回傳 token=0 的佔位結果），故這裡永遠
-        # 記一筆：線上是真花費，離線是 $0 ——帳本兩種情況都看得到本次 Step3 呼叫。
-        log.record_llm_cost(
-            _result_step3.model or None,
-            _result_step3.usage.input_tokens,
-            _result_step3.usage.output_tokens,
-            _result_step3.usage.cost_usd,
-        )
-        if _is_offline_provider(client, model_provider):
-            narrative = _loc.offline_narrative(locale)
-    except Exception:
-        # Bedrock 失敗 → 用結構化判斷當行文降級,不中斷管線(且仍記錄此步 log)
-        # 呼叫未成功、無 usage 數字 → 不記成本
-        narrative = _loc.degraded_narrative(market_judgment, locale)
-        narrative_service_failed = True
+    _step3_offline = _is_offline_provider(client, model_provider)
+    if _step3_offline and not _is_model_provider_offline(model_provider):
+        # Fail-safe against mismatched injection (offline client + online
+        # ModelProvider): never issue a paid call whose output would be dropped.
+        narrative = _loc.offline_narrative(locale)
+        log.record_llm_cost(None, 0, 0, 0.0)
+    else:
+        try:
+            _result_step3 = model_provider.complete(
+                ModelRequest(system=_loc.system_prompt(locale), prompt=prompt)
+            )
+            narrative = _result_step3.text
+            # 離線也會走到這（complete() 離線回傳 token=0 的佔位結果），故這裡永遠
+            # 記一筆：線上是真花費，離線是 $0 ——帳本兩種情況都看得到本次 Step3 呼叫。
+            log.record_llm_cost(
+                _ledger_model_id(_result_step3),
+                _result_step3.usage.input_tokens,
+                _result_step3.usage.output_tokens,
+                _result_step3.usage.cost_usd,
+            )
+            if _step3_offline:
+                narrative = _loc.offline_narrative(locale)
+        except Exception:
+            # Bedrock 失敗 → 用結構化判斷當行文降級,不中斷管線(且仍記錄此步 log)
+            # 呼叫未成功、無 usage 數字 → 不記成本
+            narrative = _loc.degraded_narrative(market_judgment, locale)
+            narrative_service_failed = True
     _step3_elapsed = round(log._now() - _t_step3, 2)
     log.record(
         "bedrock.complete",
@@ -2000,8 +2043,15 @@ def run_agent_pipeline(
     claims = client.extract_claims_with_llm(docs, log=log)
     _step1_elapsed = round(log._now() - _t1, 2)
 
-    # 區分是否真正走了 LLM（offline / 未設模型 → regex fallback）
-    _is_llm_step1 = not (client.offline or not client.config.model_id)
+    # 區分是否真正走了 LLM：優先採用 client 暴露的實際 model_invoked 旗標
+    # （純 ModelProvider bridge / _ProviderClient 走 regex 時恆為 False）；
+    # 舊式 duck-typed fake 無此屬性時維持原本 offline/model_id 推導。
+    _invoked_flag = getattr(client, "last_claim_extraction_model_invoked", None)
+    _is_llm_step1 = (
+        bool(_invoked_flag)
+        if _invoked_flag is not None
+        else not (client.offline or not client.config.model_id)
+    )
     log.record(
         "bedrock.complete",
         params={
@@ -2147,7 +2197,10 @@ def run_agent_pipeline(
     # ------------------------------------------------------------------
     _should_step4 = (
         not _is_offline_provider(client, model_provider)
-        and _configured_model_id(client, model_provider)
+        and (
+            not _requires_configured_model(client, model_provider)
+            or _configured_model_id(client, model_provider)
+        )
         and log.remaining() > _STEP4_MIN_BUDGET_SEC
     )
     if _should_step4:
@@ -2169,7 +2222,7 @@ def run_agent_pipeline(
                 ModelRequest(system=_STEP4_SYSTEM, prompt=_review_prompt)
             )
             log.record_llm_cost(
-                _result_step4.model or None,
+                _ledger_model_id(_result_step4),
                 _result_step4.usage.input_tokens,
                 _result_step4.usage.output_tokens,
                 _result_step4.usage.cost_usd,

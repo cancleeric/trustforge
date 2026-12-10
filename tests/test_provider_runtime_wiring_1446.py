@@ -57,6 +57,8 @@ def _clean_provider_env(monkeypatch):
     for key in (
         "TRUSTFORGE_AGENTCORE",
         "TRUSTFORGE_AGENTCORE_RUNTIME_ARN",
+        "TRUSTFORGE_AGENTCORE_MODEL_ID",
+        "TRUSTFORGE_AGENTCORE_STANCE_MODEL_ID",
         "BEDROCK_MODEL_ID",
         "BEDROCK_HAIKU_MODEL_ID",
         "TRUSTFORGE_ONLINE_STANCE",
@@ -295,6 +297,7 @@ def test_agentcore_model_provider_uses_boto3_runtime_contract_and_parses_usage(m
     from unittest import mock
 
     monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:aws:bedrock:us-east-1:123:runtime/secret-id")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
     boto_client = mock.Mock()
     boto_client.invoke_agent_runtime.return_value = {
         "runtimeSessionId": "12345678-1234-1234-1234-123456789012",
@@ -315,6 +318,8 @@ def test_agentcore_model_provider_uses_boto3_runtime_contract_and_parses_usage(m
     assert resp.structured == {"direction": "bullish"}
     assert resp.usage.input_tokens == 12
     assert resp.usage.output_tokens == 7
+    # Runtime omitted cost_usd → fallback to estimate_cost(_PRICED_MODEL, 12, 7).
+    assert resp.usage.cost_usd == pytest.approx(0.000047)
     assert provider.usage().total_tokens == 19
     sent = boto_client.invoke_agent_runtime.call_args.kwargs
     assert sent["agentRuntimeArn"] == "arn:aws:bedrock:us-east-1:123:runtime/secret-id"
@@ -450,12 +455,11 @@ def test_pipeline_live_bedrock_shares_single_resolved_client_across_all_consumer
     assert resolutions["llm"]["configured"] == "bedrock"
 
 
-def test_pipeline_agentcore_mode_runs_end_to_end_via_resolver(monkeypatch):
-    """TRUSTFORGE_AGENTCORE=1 drives pipeline LLM work through AgentCore (mocked, $0 AWS)."""
+def test_pipeline_agentcore_mode_runs_end_to_end_via_real_pricing_gate(monkeypatch):
+    """Pure AgentCore env (no BEDROCK_MODEL_ID, no gate monkeypatch) runs online
+    only when TRUSTFORGE_AGENTCORE_MODEL_ID is priced, and records real cost."""
     monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
-    # Budget guard still governs admission before provider resolution (fail-closed).
-    monkeypatch.setattr(pl, "narrative_model_priced", lambda: True)
-    monkeypatch.setattr(pl, "stance_model_priced", lambda: True)
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
     monkeypatch.setattr(pl, "collect", lambda *a, **kw: _docs())
     monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
 
@@ -463,7 +467,14 @@ def test_pipeline_agentcore_mode_runs_end_to_end_via_resolver(monkeypatch):
 
     def fake_invoker(*, agent_name, input_text, session_id=None, runtime_payload=None):
         calls.append(input_text)
-        return {"run_id": "ac-1", "status": "succeeded", "output": {"completion": "AgentCore 管線敘述"}}
+        return {
+            "run_id": "ac-1",
+            "status": "succeeded",
+            "output": {
+                "completion": "AgentCore 管線敘述",
+                "usage": {"input_tokens": 200, "output_tokens": 50},
+            },
+        }
 
     real_resolve = pl.resolve_providers
 
@@ -487,6 +498,10 @@ def test_pipeline_agentcore_mode_runs_end_to_end_via_resolver(monkeypatch):
     assert resolutions["llm"]["resolved"] == "agentcore"
     assert resolutions["model"]["resolved"] == "agentcore"
     assert resolutions["runtime"]["resolved"] == "agentcore"
+    costs = [c for c in _cost_events(log) if c["model"] == _PRICED_MODEL]
+    assert costs and all(c["cost_usd"] > 0 for c in costs), (
+        f"AgentCore paid calls must never be recorded as $0: {_cost_events(log)}"
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -502,9 +517,11 @@ class _StubPricedBedrockClient:
         self.offline = offline
         self.stance_offline = offline if stance_offline is None else stance_offline
         self.cost_events: list[dict] = []
+        self.last_claim_extraction_model_invoked = False
 
     def extract_claims_with_llm(self, docs, log=None, *, mode=None, question=None):
         from trustforge.trust.scoring import extract_claims
+        self.last_claim_extraction_model_invoked = False
         return extract_claims(docs)
 
     def complete(self, system: str, prompt: str) -> LLMResult:
@@ -568,3 +585,382 @@ def test_bedrock_model_provider_and_llm_adapter_share_underlying_client():
     ps = resolve_providers(llm=BedrockLLMAdapter(client=client), offline=True)
     assert isinstance(ps.model, BedrockModelProvider)
     assert ps.model.client is client
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 6. P1/P2 review findings: cost-gate integrity, reservation release, type safety
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_agentcore_without_priced_model_fails_closed_and_never_calls_invoker(monkeypatch):
+    """Pure AgentCore env without TRUSTFORGE_AGENTCORE_MODEL_ID must NOT be admitted
+    online even if BEDROCK_MODEL_ID is priced, and must release its reservation."""
+    from trustforge.budget_guard import _RESERVATION
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    monkeypatch.setenv("BEDROCK_MODEL_ID", _PRICED_MODEL)  # must NOT admit AgentCore
+    monkeypatch.setattr(pl, "collect", lambda *a, **kw: _docs())
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+
+    calls: list[str] = []
+
+    def fake_invoker(**kwargs):
+        calls.append(kwargs)
+        return {"run_id": "x", "status": "succeeded", "output": {"completion": "should not run"}}
+
+    real_resolve = pl.resolve_providers
+    monkeypatch.setattr(
+        pl, "resolve_providers",
+        lambda **kw: real_resolve(**kw, agentcore_invoker=fake_invoker),
+    )
+
+    report, _ev, log = pl.run(
+        "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,
+        data_mode="sample", llm_mode="bedrock", run_scope_id="phase2-ac-unpriced",
+    )
+
+    assert calls == [], "unpriced AgentCore must never receive a paid invocation"
+    assert any("TRUSTFORGE_AGENTCORE_MODEL_ID" in s and "尚未登記計價" in s for s in report.limits)
+    assert all(c["cost_usd"] == 0.0 for c in _cost_events(log))
+    assert _RESERVATION._reserved == pytest.approx(0.0)
+
+
+def test_agentcore_unpriced_model_blocks_online_stance_only(monkeypatch):
+    """Narrative off + online-stance requested under AgentCore requires priced stance model."""
+    from trustforge.budget_guard import _RESERVATION
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    monkeypatch.setenv("TRUSTFORGE_ONLINE_STANCE", "1")
+    monkeypatch.setattr(pl, "collect", lambda *a, **kw: _docs())
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+
+    calls: list[str] = []
+    real_resolve = pl.resolve_providers
+    monkeypatch.setattr(
+        pl, "resolve_providers",
+        lambda **kw: real_resolve(**kw, agentcore_invoker=lambda **k: calls.append(k)),
+    )
+
+    report, _ev, log = pl.run(
+        "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,
+        data_mode="live", llm_mode="off", run_scope_id="phase2-ac-stance-unpriced",
+    )
+
+    assert calls == []
+    assert any("TRUSTFORGE_AGENTCORE_MODEL_ID" in s for s in report.limits)
+    assert _RESERVATION._reserved == pytest.approx(0.0)
+
+
+def test_agentcore_honors_runtime_cost_usd_and_prices_stance_cost_events(monkeypatch):
+    """Runtime-provided cost_usd > 0 wins; stance calls emit harvestable cost_events."""
+    from trustforge.pipeline import _ProviderClient
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
+
+    def fake_invoker(*, agent_name, input_text, session_id=None, runtime_payload=None):
+        if (runtime_payload or {}).get("response_format") == "json":
+            return {
+                "run_id": "s1", "status": "succeeded",
+                "output": {
+                    "label": "contradiction",
+                    "usage": {"input_tokens": 40, "output_tokens": 10, "cost_usd": 0.012345},
+                },
+            }
+        return {
+            "run_id": "c1", "status": "succeeded",
+            "output": {
+                "completion": "runtime priced",
+                "usage": {"input_tokens": 100, "output_tokens": 20, "cost_usd": 0.025},
+            },
+        }
+
+    provider = AgentCoreModelProvider(invoker=fake_invoker)
+    resp = provider.complete(ModelRequest(system="s", prompt="p"))
+    assert resp.usage.cost_usd == pytest.approx(0.025)
+
+    llm = AgentCoreLLMAdapter(invoker=fake_invoker, offline=True, stance_offline=False)
+    client = _ProviderClient(llm, offline=True, stance_offline=False)
+    assert client.classify_stance("A 看漲", "B 看跌") == "contradiction"
+    assert client.cost_events == [{
+        "model": _PRICED_MODEL, "tokens_in": 40, "tokens_out": 10, "cost_usd": 0.012345,
+    }]
+
+    log = ExecutionLog()
+    from trustforge.agent.orchestrator import _harvest_stance_cost_events
+    _harvest_stance_cost_events(client, log)
+    assert client.cost_events == []
+    assert _cost_events(log) == [{
+        "model": _PRICED_MODEL, "tokens_in": 40, "tokens_out": 10, "cost_usd": 0.012345,
+        "hermes": _cost_events(log)[0]["hermes"],
+    }]
+
+
+def test_agentcore_paid_usage_without_price_or_cost_usd_raises_model_provider_error():
+    def fake_invoker(**_kwargs):
+        return {
+            "run_id": "x", "status": "succeeded",
+            "output": {"completion": "paid", "usage": {"input_tokens": 10, "output_tokens": 5}},
+        }
+
+    provider = AgentCoreModelProvider(invoker=fake_invoker, model_id="unpriced-model")
+    with pytest.raises(ModelProviderError, match="without a priced model"):
+        provider.complete(ModelRequest(system="s", prompt="p"))
+    assert provider.usage(cumulative=True).cost_usd == 0.0
+
+
+def test_resolver_failure_releases_budget_reservation_across_repeated_runs(monkeypatch):
+    """P1-2: resolve_providers() raising inside try...finally must not leak _reservation."""
+    from trustforge.budget_guard import _RESERVATION
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
+    monkeypatch.delenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", raising=False)
+    monkeypatch.setattr(pl, "collect", lambda *a, **kw: _docs())
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="TRUSTFORGE_AGENTCORE_RUNTIME_ARN"):
+            pl.run(
+                "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,
+                data_mode="sample", llm_mode="bedrock", run_scope_id="phase2-reservation-leak",
+            )
+        assert _RESERVATION._reserved == pytest.approx(0.0)
+
+
+def test_as_model_provider_handles_custom_llm_with_provider_id():
+    """P2-3: runtime_checkable ModelProvider must not misclassify legacy LLMProvider."""
+
+    class CustomLLM:
+        provider_id = "custom-legacy"
+
+        def __init__(self):
+            self.calls: list[tuple[str, str]] = []
+
+        def complete(self, system: str, prompt: str) -> str:
+            self.calls.append((system, prompt))
+            return "custom text"
+
+        def classify_stance(self, a: str, b: str) -> str:
+            return "entailment"
+
+    from trustforge.ports import as_model_provider
+
+    custom = CustomLLM()
+    adapted = as_model_provider(custom)
+    resp = adapted.complete(ModelRequest(system="sys", prompt="usr"))
+    assert resp.text == "custom text"
+    assert custom.calls == [("sys", "usr")]
+
+
+def test_run_agent_pipeline_accepts_model_provider_and_llm_provider_via_client_kwarg():
+    """P2-4: passing providers directly as client= must bridge instead of crashing."""
+    from trustforge.ports import FakeLLMProvider, FakeModelProvider
+
+    model = FakeModelProvider(default_text="model via client kwarg")
+    report_m, ev_m = run_agent_pipeline(
+        "分析 BTC", "BTC", QuestionType.MULTI_SOURCE, _docs(),
+        client=model, run_scope_id="phase2-client-model",
+    )
+    assert report_m.coin == "BTC" and ev_m
+    assert model.calls, "ModelProvider passed as client= must receive completions"
+
+    llm = FakeLLMProvider(default_response="llm via client kwarg")
+    report_l, ev_l = run_agent_pipeline(
+        "分析 BTC", "BTC", QuestionType.MULTI_SOURCE, _docs(),
+        client=llm, run_scope_id="phase2-client-llm",
+    )
+    assert report_l.coin == "BTC" and ev_l
+    assert any(c["method"] == "complete" for c in llm.calls)
+
+
+def test_pure_model_provider_step1_honesty_step4_review_and_direction(monkeypatch):
+    """P2-5: pure ModelProvider logs llm_active=False, runs Step 4, drives _direction."""
+    from trustforge.agent import orchestrator as orch
+
+    class _PurePricedProvider(BaseModelProvider):
+        provider_id = "pure-priced"
+        default_model = _PRICED_MODEL
+        offline = False
+
+        def __init__(self):
+            super().__init__()
+            self.calls: list[ModelRequest] = []
+
+        def complete(self, request: ModelRequest) -> ModelResponse:
+            self.calls.append(request)
+            text = (
+                '["補充限制一", "LIMITS_OK"]'
+                if request.system == orch._STEP4_SYSTEM
+                else '{"direction": "bullish", "confidence": 0.9, "reasoning": "pure"}'
+                if "JSON" in request.system
+                else "純 ModelProvider 敘述"
+            )
+            return ModelResponse(
+                text=text, model=_PRICED_MODEL, provider=self.provider_id,
+                usage=self._track_usage(ModelUsage(
+                    input_tokens=100, output_tokens=20, total_tokens=120, cost_usd=0.0002,
+                )),
+            )
+
+    provider = _PurePricedProvider()
+    fixed_now = 1_700_000_500.0
+    log = ExecutionLog(now_fn=lambda: fixed_now)
+    report, _ev = run_agent_pipeline(
+        "分析 BTC", "BTC", QuestionType.MULTI_SOURCE, _docs(),
+        model_provider=provider, log=log, now_fn=lambda: fixed_now,
+        run_scope_id="phase2-pure-provider",
+    )
+
+    steps = {e["params"]["step"]: e["params"] for e in log.events if e["tool"] == "bedrock.complete"}
+    assert steps[1]["llm_active"] is False, "regex-only bridge must not claim LLM mode"
+    assert 4 in steps, "online pure ModelProvider must run Step 4"
+    assert steps[4]["model"] == _PRICED_MODEL
+    assert "補充限制一" in report.limits
+
+    # Without default_model, Step 4 still runs and labels from response.model.
+    class _NoDefaultModelProvider(_PurePricedProvider):
+        provider_id = "pure-no-default"
+        default_model = None
+
+    no_default = _NoDefaultModelProvider()
+    log2 = ExecutionLog(now_fn=lambda: fixed_now)
+    run_agent_pipeline(
+        "分析 BTC", "BTC", QuestionType.MULTI_SOURCE, _docs(),
+        model_provider=no_default, log=log2, now_fn=lambda: fixed_now,
+        run_scope_id="phase2-pure-no-default",
+    )
+    steps2 = {e["params"]["step"]: e["params"] for e in log2.events if e["tool"] == "bedrock.complete"}
+    assert steps2[1]["llm_active"] is False
+    assert 4 in steps2 and steps2[4]["model"] == _PRICED_MODEL
+
+    # _direction consumes the same pure ModelProvider when kernel_judgment is absent.
+    scored = [
+        type("SC", (), {
+            "claim": type("C", (), {
+                "doc": type("D", (), {"kind": "price"})(),
+                "text": "BTC 上漲",
+            })(),
+        })()
+    ]
+    assert orch._direction(scored, model_provider=provider) == "偏多"
+
+
+def test_resolve_providers_explicit_model_and_offline_llm_consistency(monkeypatch):
+    """P2-6: explicit model derives matching llm; explicit offline llm blocks env runtime."""
+    from trustforge.ports import FakeModelProvider, NullLLMAdapter
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+
+    fake_model = FakeModelProvider(default_text="explicit model")
+    ps = resolve_providers(model=fake_model)
+    assert not isinstance(ps.llm, NullLLMAdapter)
+    assert ps.llm.complete("s", "p") == "explicit model"
+    assert isinstance(ps.runtime, NullAgentRuntime)
+    by_key = {r.key: r for r in ps.resolutions}
+    assert by_key["llm"].resolved == by_key["model"].resolved == "explicit"
+    assert by_key["runtime"].configured == "explicit"
+    assert by_key["runtime"].resolved == "null"
+
+    ps_offline = resolve_providers(llm=NullLLMAdapter())
+    assert isinstance(ps_offline.runtime, NullAgentRuntime), (
+        "explicit offline llm must not be paired with env-selected online AgentCoreRuntime"
+    )
+
+
+def test_step3_does_not_call_online_provider_when_client_is_offline():
+    """P2-6: offline client + online ModelProvider must never issue a paid call."""
+    calls: list[ModelRequest] = []
+
+    class _OnlineSpy(BaseModelProvider):
+        provider_id = "online-spy"
+        offline = False
+
+        def complete(self, request: ModelRequest) -> ModelResponse:
+            calls.append(request)
+            return ModelResponse(text="PAID", model="m", provider=self.provider_id)
+
+    from trustforge.agent.orchestrator import build_report
+    from trustforge.trust.scoring import Claim, aggregate, score
+
+    docs = _docs()
+    claims = [Claim(f"{d.id}#0", d.text, d) for d in docs]
+    scored = score(claims, now=1_700_000_300.0, offline=True)
+    brief = aggregate(scored, "分析 BTC", coin="BTC")
+    log = ExecutionLog()
+    report, _ev = build_report(
+        "分析 BTC", "BTC", QuestionType.MULTI_SOURCE, brief,
+        client=BedrockClient(offline=True),
+        model_provider=_OnlineSpy(),
+        log=log,
+        run_scope_id="phase2-offline-no-paid-call",
+    )
+    assert calls == [], "offline Step 3 must not invoke an online paid ModelProvider"
+    assert all(c["cost_usd"] == 0.0 and c["model"] == "offline" for c in _cost_events(log))
+    assert report.coin == "BTC"
+
+
+def test_null_model_provider_cost_label_and_kit_llm_provider_alias():
+    """P2-7: NullModelProvider records 'offline' in ledger; kit keeps LLMProvider alias."""
+    from agent_platform_kit import LLMProvider as KitLLMProvider
+    from trustforge.ports import NullModelProvider
+
+    class _LegacyKitImpl:
+        def complete(self, prompt: str, *, max_tokens=None, model=None) -> str:
+            return "ok"
+
+    assert isinstance(_LegacyKitImpl(), KitLLMProvider)
+
+    log = ExecutionLog()
+    report, _ev = run_agent_pipeline(
+        "分析 BTC", "BTC", QuestionType.MULTI_SOURCE, _docs(),
+        model_provider=NullModelProvider(), log=log, run_scope_id="phase2-null-label",
+    )
+    assert report.coin == "BTC"
+    costs = _cost_events(log)
+    assert costs and all(c["model"] == "offline" and c["cost_usd"] == 0.0 for c in costs)
+
+
+def test_agentcore_online_stance_wiring_harvests_real_cost_and_keeps_narrative_free(monkeypatch):
+    """AgentCore narrative-offline + stance-online: stance pays & is harvested; narrative $0."""
+    from trustforge.agent.orchestrator import _harvest_stance_cost_events
+    from trustforge.pipeline import _client_from_llm_provider
+    from trustforge.trust.scoring import build_stance_fn
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
+
+    def fake_invoker(*, agent_name, input_text, session_id=None, runtime_payload=None):
+        return {
+            "run_id": "st-1", "status": "succeeded",
+            "output": {
+                "label": "contradiction",
+                "usage": {"input_tokens": 60, "output_tokens": 15},
+            },
+        }
+
+    ps = resolve_providers(
+        offline=True, stance_offline=False, agentcore_invoker=fake_invoker,
+    )
+    client = _client_from_llm_provider(ps.llm, offline=True, stance_offline=False)
+    assert ps.model is not None and ps.model.offline is True
+
+    stance_fn = build_stance_fn(stance_client=client)
+    assert stance_fn is not None
+    label = stance_fn("ZQXW 現貨買盤強勁大漲突破", "ZQXW 合約賣壓沉重大跌崩盤")
+    assert label == "contradiction"
+
+    log = ExecutionLog()
+    _harvest_stance_cost_events(client, log)
+    stance_costs = [c for c in _cost_events(log) if c["model"] == _PRICED_MODEL]
+    assert len(stance_costs) == 1
+    assert stance_costs[0]["tokens_in"] == 60
+    assert stance_costs[0]["cost_usd"] == pytest.approx(0.000135)
+
+    # Narrative completion through resolved offline AgentCoreModelProvider costs $0.
+    narrative = ps.model.complete(ModelRequest(system="s", prompt="p"))
+    assert narrative.usage.cost_usd == 0.0
+    assert narrative.usage.total_tokens == 0

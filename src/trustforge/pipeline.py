@@ -5,12 +5,14 @@
 """
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from .agent.orchestrator import run_agent_pipeline
 from .bedrock import LLMResult
 from .brand_logos import source_display_name
 from .budget_guard import (
+    agentcore_model_id,
     daily_cap_exceeded,
     narrative_model_priced,
     online_stance_requested,
@@ -40,22 +42,33 @@ class _ProviderClient:
         self._provider = provider
         self.offline = offline
         self.stance_offline = stance_offline
-        self.cost_events: list[dict] = []
-        self.config = type("_ProviderClientConfig", (), {"model_id": None})()
+        # Share stance cost_events with the underlying adapter (e.g. AgentCore)
+        # so orchestrator._harvest_stance_cost_events drains the real events.
+        shared_events = getattr(provider, "cost_events", None)
+        self.cost_events: list[dict] = shared_events if isinstance(shared_events, list) else []
+        self.config = type(
+            "_ProviderClientConfig", (),
+            {"model_id": getattr(provider, "model_id", None)},
+        )()
+        # Claim extraction on this bridge is deterministic regex, never LLM.
+        self.last_claim_extraction_model_invoked = False
 
     def complete(self, system: str, prompt: str) -> LLMResult:
         if self.offline:
             return LLMResult(text="[offline]", input_tokens=0, output_tokens=0, model_id=None)
+        text = self._provider.complete(system, prompt)
+        usage = getattr(self._provider, "last_usage", None)
         return LLMResult(
-            text=self._provider.complete(system, prompt),
-            input_tokens=0,
-            output_tokens=0,
-            model_id=None,
+            text=text,
+            input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
+            output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
+            model_id=getattr(self._provider, "last_model", None),
         )
 
     def extract_claims_with_llm(self, docs, log=None):
         from .trust.scoring import extract_claims
 
+        self.last_claim_extraction_model_invoked = False
         return extract_claims(docs)
 
     def classify_stance(self, claim_a: str, claim_b: str) -> str:
@@ -334,35 +347,6 @@ def run(coin: str, query: str, qtype: QuestionType,
     elif _online_stance_wanted and force_stance_offline:
         _degrade_reason = "rate_limit"
 
-    # Resolve LLM / ModelProvider / AgentRuntime through the central resolver
-    # (#1446) instead of constructing BedrockClient directly. Budget/cap/pricing
-    # gates above remain the sole authority on `llm_offline` / `stance_offline`.
-    providers = resolve_providers(
-        offline=llm_offline,
-        stance_offline=stance_offline,
-        default_llm="bedrock",
-    )
-    for resolution in providers.resolutions:
-        if resolution.key in {"llm", "model"}:
-            resolution.invoked = True
-        log.record(
-            "provider.resolve",
-            params={
-                "key": resolution.key,
-                "configured": resolution.configured,
-                "resolved": resolution.resolved,
-                "invoked": resolution.invoked,
-                "revision": resolution.revision,
-                "fallback_reason": resolution.fallback_reason,
-            },
-            summary=f"provider {resolution.key}: {resolution.resolved}",
-        )
-    llm_client = _client_from_llm_provider(
-        providers.llm,
-        offline=llm_offline,
-        stance_offline=stance_offline,
-    )
-
     # Fail closed: after capacity has been reserved, accounting is uncertain
     # until the ledger observer positively proves a durable commit or confirms
     # that this run incurred zero model cost.  Exceptions before the observer
@@ -374,6 +358,34 @@ def run(coin: str, query: str, qtype: QuestionType,
         _durable_ledger_commit = cost_usd <= 0 or persisted
 
     try:
+        # Resolve LLM / ModelProvider / AgentRuntime inside try...finally so a
+        # resolver failure (e.g. TRUSTFORGE_AGENTCORE=1 without runtime ARN)
+        # always releases the budget reservation acquired above (#1446 P1).
+        providers = resolve_providers(
+            offline=llm_offline,
+            stance_offline=stance_offline,
+            default_llm="bedrock",
+        )
+        for resolution in providers.resolutions:
+            if resolution.key in {"llm", "model"}:
+                resolution.invoked = True
+            log.record(
+                "provider.resolve",
+                params={
+                    "key": resolution.key,
+                    "configured": resolution.configured,
+                    "resolved": resolution.resolved,
+                    "invoked": resolution.invoked,
+                    "revision": resolution.revision,
+                    "fallback_reason": resolution.fallback_reason,
+                },
+                summary=f"provider {resolution.key}: {resolution.resolved}",
+            )
+        llm_client = _client_from_llm_provider(
+            providers.llm,
+            offline=llm_offline,
+            stance_offline=stance_offline,
+        )
         report, evidence = run_agent_pipeline(
             query, coin, qtype, docs,
             client=llm_client, log=log,
@@ -403,10 +415,18 @@ def run(coin: str, query: str, qtype: QuestionType,
         else:
             release_request_budget(_reservation)
     if _degrade_reason == "unpriced_model":
-        report.limits.append(
-            "本次未使用線上深度分析（所設定的 Bedrock 模型尚未登記計價，"
-            "為避免預算失控已自動降級為離線分析）。"
-        )
+        if os.environ.get("TRUSTFORGE_AGENTCORE") == "1":
+            _agentcore_pricing_model = agentcore_model_id() or "（未設定）"
+            report.limits.append(
+                "本次未使用線上深度分析（所設定的 AgentCore 模型 "
+                f"{_agentcore_pricing_model} 尚未登記計價（TRUSTFORGE_AGENTCORE_MODEL_ID），"
+                "為避免預算失控已自動降級為離線分析）。"
+            )
+        else:
+            report.limits.append(
+                "本次未使用線上深度分析（所設定的 Bedrock 模型尚未登記計價，"
+                "為避免預算失控已自動降級為離線分析）。"
+            )
     elif _degrade_reason == "cap":
         report.limits.append(
             "本次未使用線上深度分析（今日 Bedrock 預算已達上限，已自動降級為"

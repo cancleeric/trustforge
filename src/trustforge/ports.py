@@ -609,30 +609,93 @@ class _LegacyLLMModelProvider(BaseModelProvider):
     def __init__(self, llm: LLMProvider) -> None:
         super().__init__()
         self._llm = llm
-        self.provider_id = type(llm).__name__
+        self.provider_id = getattr(llm, "provider_id", None) or type(llm).__name__
 
     @property
     def offline(self) -> bool:
-        return isinstance(self._llm, NullLLMAdapter)
+        return isinstance(self._llm, NullLLMAdapter) or bool(
+            getattr(self._llm, "offline", False)
+        )
+
+    @property
+    def default_model(self) -> str | None:
+        return getattr(self._llm, "model_id", None)
 
     def complete(self, request: ModelRequest) -> ModelResponse:
+        from .ledger import estimate_cost
         text = self._llm.complete(request.system, request.prompt)
+        raw_usage = getattr(self._llm, "last_usage", None)
+        model_id = getattr(self._llm, "last_model", None) or request.model or ""
+        input_tokens = int(getattr(raw_usage, "input_tokens", 0) or 0)
+        output_tokens = int(getattr(raw_usage, "output_tokens", 0) or 0)
+        cost_usd = float(
+            getattr(raw_usage, "cost_usd", 0.0)
+            or estimate_cost(model_id, input_tokens, output_tokens)
+        )
+        usage = self._track_usage(ModelUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
+            cost_usd=cost_usd,
+        ))
         return ModelResponse(
             text=text,
-            model=request.model or "",
+            model=model_id,
             provider=self.provider_id,
-            usage=self._track_usage(ModelUsage()),
+            usage=usage,
             structured=parse_json_text(text) if request.response_format == "json" else None,
         )
 
 
+class _ModelProviderLLMAdapter:
+    """Adapt a ``ModelProvider`` to the legacy ``LLMProvider`` surface."""
+
+    def __init__(self, model: ModelProvider) -> None:
+        self._model = model
+        self.offline = bool(getattr(model, "offline", model.provider_id == "null"))
+        self.stance_offline = self.offline
+        shared_events = getattr(model, "cost_events", None)
+        self.cost_events: list[dict] = shared_events if isinstance(shared_events, list) else []
+
+    def complete(self, system: str, prompt: str) -> str:
+        if self.offline:
+            return "[offline]"
+        return self._model.complete(ModelRequest(system=system, prompt=prompt)).text
+
+    def classify_stance(self, claim_a: str, claim_b: str) -> str:
+        classify = getattr(self._model, "classify_stance", None)
+        if callable(classify) and not self.stance_offline:
+            return classify(claim_a, claim_b)
+        return "neutral"
+
+
+def _takes_model_request(fn: Any) -> bool:
+    """True when ``complete`` accepts a single ``ModelRequest`` argument."""
+    try:
+        params = [
+            p for p in inspect.signature(fn).parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+    except (TypeError, ValueError):
+        return False
+    return len(params) == 1 and params[0].name in {"request", "req"}
+
+
 def as_model_provider(target: Any) -> ModelProvider:
-    """Return ``target`` as a ``ModelProvider``, adapting legacy clients when needed."""
-    if isinstance(target, ModelProvider):
-        return target
+    """Return ``target`` as a ``ModelProvider``, adapting legacy clients when needed.
+
+    ``@runtime_checkable ModelProvider`` only checks for ``provider_id`` and
+    ``complete`` attributes, so a legacy ``LLMProvider`` that happens to carry
+    ``provider_id`` (with ``complete(system, prompt) -> str``) must be detected
+    via ``LLMProvider`` + signature *before* accepting it as a ``ModelProvider``.
+    """
     if isinstance(target, (BedrockLLMAdapter, AgentCoreLLMAdapter)):
         return _model_provider_for_llm(target)
-    if hasattr(target, "classify_stance") and not hasattr(target, "config"):
+    if isinstance(target, ModelProvider) and (
+        not isinstance(target, LLMProvider) or _takes_model_request(target.complete)
+    ):
+        return target
+    if isinstance(target, LLMProvider) and not hasattr(target, "config"):
         return _LegacyLLMModelProvider(target)
     return _LegacyClientModelProvider(target)
 
@@ -793,6 +856,46 @@ def _agentcore_output_text(output: dict[str, Any]) -> str:
     return json.dumps(output, ensure_ascii=False)
 
 
+def _agentcore_usage_and_cost(
+    output: dict[str, Any], *, fallback_model: str | None
+) -> tuple[ModelUsage, str]:
+    """Extract usage and compute cost via runtime ``cost_usd`` or ``estimate_cost``.
+
+    A paid response (``input_tokens + output_tokens > 0``) with neither a positive
+    runtime ``cost_usd`` nor a priced model in ``ledger.PRICING`` raises
+    ``ModelProviderError`` — never silently records a paid call as $0.
+    """
+    from .ledger import estimate_cost
+
+    raw_usage = output.get("usage") or {}
+    input_tokens = int(raw_usage.get("input_tokens", raw_usage.get("inputTokens", 0)) or 0)
+    output_tokens = int(raw_usage.get("output_tokens", raw_usage.get("outputTokens", 0)) or 0)
+    model = str(output.get("model") or fallback_model or "")
+    cost_usd = float(raw_usage.get("cost_usd", 0.0) or 0.0)
+    if cost_usd <= 0 and (input_tokens + output_tokens) > 0:
+        cost_usd = estimate_cost(model or None, input_tokens, output_tokens)
+        if cost_usd <= 0:
+            raise ModelProviderError(
+                "AgentCore returned token usage without a priced model or cost_usd",
+                category="unknown",
+            )
+    return (
+        ModelUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
+            cost_usd=round(cost_usd, 6),
+        ),
+        model,
+    )
+
+
+def _configured_agentcore_model(model_id: str | None) -> str | None:
+    if model_id is not None:
+        return model_id.strip() or None
+    return os.environ.get("TRUSTFORGE_AGENTCORE_MODEL_ID", "").strip() or None
+
+
 class AgentCoreLLMAdapter:
     """AgentCore-backed legacy ``LLMProvider`` (complete + fail-safe stance classification)."""
 
@@ -805,6 +908,9 @@ class AgentCoreLLMAdapter:
         invoker: Callable[..., dict[str, Any]] | None = None,
         client: Any | None = None,
         transport: _AgentCoreTransport | None = None,
+        offline: bool = False,
+        stance_offline: bool | None = None,
+        model_id: str | None = None,
     ) -> None:
         self._transport = transport or _AgentCoreTransport(
             runtime_arn=runtime_arn,
@@ -813,12 +919,20 @@ class AgentCoreLLMAdapter:
             client=client,
         )
         self._session_id = session_id
+        self.offline = offline
+        self.stance_offline = offline if stance_offline is None else stance_offline
+        self.model_id = _configured_agentcore_model(model_id)
+        self.last_usage: ModelUsage | None = None
+        self.last_model: str | None = None
+        self.cost_events: list[dict] = []
 
     @property
     def transport(self) -> _AgentCoreTransport:
         return self._transport
 
     def complete(self, system: str, prompt: str) -> str:
+        if self.offline:
+            return ""
         result = self._transport.invoke(
             input_text=prompt,
             session_id=self._session_id,
@@ -826,10 +940,21 @@ class AgentCoreLLMAdapter:
         )
         if result.get("status") != "succeeded":
             raise RuntimeError(str((result.get("output") or {}).get("error", "AgentCore failed")))
-        return _agentcore_output_text(result.get("output") or {})
+        output = result.get("output") or {}
+        usage, model = _agentcore_usage_and_cost(output, fallback_model=self.model_id)
+        self.last_usage = usage
+        self.last_model = model or None
+        return _agentcore_output_text(output)
 
     def classify_stance(self, claim_a: str, claim_b: str) -> str:
-        """Classify semantic relation; any failure fails safe to ``"neutral"``."""
+        """Classify semantic relation; records real usage in ``cost_events``.
+
+        Mirrors ``BedrockClient.classify_stance``: offline/stance_offline or any
+        failure fails safe to ``"neutral"`` without raising, while successful
+        paid calls accumulate token/cost events for orchestrator harvesting.
+        """
+        if self.stance_offline:
+            return "neutral"
         try:
             result = self._transport.invoke(
                 input_text=(
@@ -846,6 +971,15 @@ class AgentCoreLLMAdapter:
             if result.get("status") != "succeeded":
                 return "neutral"
             output = result.get("output") or {}
+            usage, model = _agentcore_usage_and_cost(output, fallback_model=self.model_id)
+            self.last_usage = usage
+            self.last_model = model or None
+            self.cost_events.append({
+                "model": model or "offline",
+                "tokens_in": usage.input_tokens,
+                "tokens_out": usage.output_tokens,
+                "cost_usd": usage.cost_usd,
+            })
             structured = output.get("structured")
             if not isinstance(structured, dict):
                 structured = parse_json_text(_agentcore_output_text(output))
@@ -859,8 +993,6 @@ class AgentCoreModelProvider(BaseModelProvider):
     """AgentCore-backed ``ModelProvider`` (complete / structured_output / usage)."""
 
     provider_id = "agentcore"
-    offline = False
-    default_model = "agentcore/runtime"
 
     def __init__(
         self,
@@ -871,6 +1003,8 @@ class AgentCoreModelProvider(BaseModelProvider):
         invoker: Callable[..., dict[str, Any]] | None = None,
         client: Any | None = None,
         transport: _AgentCoreTransport | None = None,
+        offline: bool = False,
+        model_id: str | None = None,
     ) -> None:
         super().__init__()
         self._transport = transport or _AgentCoreTransport(
@@ -880,8 +1014,19 @@ class AgentCoreModelProvider(BaseModelProvider):
             client=client,
         )
         self._session_id = session_id
+        self.offline = offline
+        self._configured_model_id = _configured_agentcore_model(model_id)
+        self.default_model = self._configured_model_id or "agentcore/runtime"
 
     def complete(self, request: ModelRequest) -> ModelResponse:
+        if self.offline:
+            return ModelResponse(
+                text="",
+                model="",
+                provider=self.provider_id,
+                usage=self._track_usage(ModelUsage()),
+                structured={} if request.response_format == "json" else None,
+            )
         payload: dict[str, Any] = {
             "system": request.system,
             "prompt": request.prompt,
@@ -917,19 +1062,13 @@ class AgentCoreModelProvider(BaseModelProvider):
         structured = output.get("structured")
         if not isinstance(structured, (dict, list)):
             structured = parse_json_text(text) if request.response_format == "json" else None
-        raw_usage = output.get("usage") or {}
-        input_tokens = int(raw_usage.get("input_tokens", raw_usage.get("inputTokens", 0)) or 0)
-        output_tokens = int(raw_usage.get("output_tokens", raw_usage.get("outputTokens", 0)) or 0)
-        cost_usd = float(raw_usage.get("cost_usd", 0.0) or 0.0)
-        usage = self._track_usage(ModelUsage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            total_tokens=input_tokens + output_tokens,
-            cost_usd=cost_usd,
-        ))
+        usage, response_model = _agentcore_usage_and_cost(
+            output, fallback_model=request.model or self._configured_model_id
+        )
+        usage = self._track_usage(usage)
         return ModelResponse(
             text=text,
-            model=request.model or str(output.get("model") or "agentcore/runtime"),
+            model=request.model or response_model or "agentcore/runtime",
             provider=self.provider_id,
             usage=usage,
             structured=structured,
@@ -1058,7 +1197,9 @@ def _resolve_llm_from_env(
 ) -> tuple[LLMProvider, str]:
     """根據環境變數與預設後端選擇 LLM adapter。"""
     if os.environ.get("TRUSTFORGE_AGENTCORE") == "1":
-        return AgentCoreLLMAdapter(invoker=agentcore_invoker), "agentcore"
+        return AgentCoreLLMAdapter(
+            invoker=agentcore_invoker, offline=False, stance_offline=stance_offline
+        ), "agentcore"
 
     if os.environ.get("BEDROCK_MODEL_ID") or default_llm == "bedrock":
         client = _make_bedrock_client(
@@ -1081,7 +1222,11 @@ def _model_provider_for_llm(llm: LLMProvider) -> ModelProvider:
     if isinstance(llm, BedrockLLMAdapter):
         return BedrockModelProvider(client=llm.client)
     if isinstance(llm, AgentCoreLLMAdapter):
-        return AgentCoreModelProvider(transport=llm.transport)
+        return AgentCoreModelProvider(
+            transport=llm.transport,
+            offline=llm.offline,
+            model_id=llm.model_id,
+        )
     return as_model_provider(llm)
 
 
@@ -1109,15 +1254,29 @@ def resolve_providers(
     client/transport so provider identity is consistent across all consumers.
     """
     resolutions: list[ProviderResolution] = []
+    has_explicit_llm_or_model = llm is not None or model is not None
 
     # --- LLM (legacy bridge until Phase 3 domain decoupling) ---
     if llm is not None:
         resolved_llm = llm
         llm_configured = llm_resolved = "explicit"
         llm_fallback = ""
+    elif model is not None:
+        # Explicit ModelProvider without explicit llm: derive a consistent llm
+        # bridge instead of leaving llm as an unrelated NullLLMAdapter.
+        resolved_llm = _ModelProviderLLMAdapter(model)
+        llm_configured = llm_resolved = "explicit"
+        llm_fallback = ""
     elif offline:
         llm_fallback = "offline=True"
-        if default_llm == "bedrock":
+        if os.environ.get("TRUSTFORGE_AGENTCORE") == "1":
+            resolved_llm = AgentCoreLLMAdapter(
+                offline=True,
+                stance_offline=stance_offline,
+                invoker=agentcore_invoker,
+            )
+            llm_configured, llm_resolved = "offline", "agentcore"
+        elif default_llm == "bedrock":
             resolved_llm = BedrockLLMAdapter(
                 client=_make_bedrock_client(
                     bedrock_client_factory, offline=True, stance_offline=stance_offline
@@ -1167,21 +1326,38 @@ def resolve_providers(
         resolutions.append(ProviderResolution(
             key="runtime", configured="explicit", resolved="explicit", invoked=False,
         ))
+    elif has_explicit_llm_or_model:
+        # Explicit llm/model must not be silently paired with an env-selected
+        # online AgentCoreRuntime (e.g. explicit NullLLMAdapter + AGENTCORE=1).
+        if isinstance(resolved_llm, AgentCoreLLMAdapter):
+            resolved_runtime = AgentCoreRuntime(transport=resolved_llm.transport)
+            runtime_resolved = "agentcore"
+        elif isinstance(resolved_model, AgentCoreModelProvider):
+            resolved_runtime = AgentCoreRuntime(transport=resolved_model._transport)
+            runtime_resolved = "agentcore"
+        else:
+            resolved_runtime = NullAgentRuntime()
+            runtime_resolved = "null"
+        resolutions.append(ProviderResolution(
+            key="runtime", configured="explicit", resolved=runtime_resolved,
+            invoked=False,
+            fallback_reason="" if runtime_resolved == "agentcore"
+            else "explicit provider does not select AgentCore runtime",
+        ))
+    elif isinstance(resolved_llm, AgentCoreLLMAdapter):
+        resolved_runtime = AgentCoreRuntime(transport=resolved_llm.transport)
+        resolutions.append(ProviderResolution(
+            key="runtime",
+            configured="offline" if offline else "agentcore",
+            resolved="agentcore",
+            invoked=False,
+            fallback_reason="offline=True" if offline else "",
+        ))
     elif offline:
         resolved_runtime = NullAgentRuntime()
         resolutions.append(ProviderResolution(
             key="runtime", configured="offline", resolved="null",
             invoked=False, fallback_reason="offline=True",
-        ))
-    elif os.environ.get("TRUSTFORGE_AGENTCORE") == "1":
-        resolved_runtime = AgentCoreRuntime(
-            transport=resolved_llm.transport
-            if isinstance(resolved_llm, AgentCoreLLMAdapter)
-            else None,
-            invoker=None if isinstance(resolved_llm, AgentCoreLLMAdapter) else agentcore_invoker,
-        )
-        resolutions.append(ProviderResolution(
-            key="runtime", configured="agentcore", resolved="agentcore", invoked=False,
         ))
     else:
         resolved_runtime = NullAgentRuntime()

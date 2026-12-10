@@ -21,6 +21,19 @@ from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 # Port: Model Provider（complete / structured_output / usage）
 # ═══════════════════════════════════════════════════════════════════════════════
 
+@runtime_checkable
+class LLMProvider(Protocol):
+    """Phase 1 compatibility protocol for plain text completion.
+
+    Retained as a non-breaking alias for Phase 1 consumers; new code should
+    depend on ``ModelProvider`` (which also carries usage and structured output).
+    """
+
+    def complete(self, prompt: str, *, max_tokens: int | None = None,
+                 model: str | None = None) -> str:
+        """Return a text completion; implementations own auth, quota, and timeout."""
+        ...
+
 ModelErrorCategory = Literal[
     "provider_unavailable",
     "rate_limited",
