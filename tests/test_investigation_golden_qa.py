@@ -1,0 +1,476 @@
+"""Investigation Mode I7 golden-set acceptance, QA, and operator guide tests (#1464).
+
+Locks 20/20 golden cases (5 live / 5 deleted-archive / 3 duplicated / 3
+contradictory / 2 insufficient / 2 unresolved), 100% citation validity,
+zero original-source mislabels, zero unsupported affirmative conclusions,
+cross-PYTHONHASHSEED determinism, offline-only execution, fail-closed QA
+auditors, and the operator runbook's fixed CLI commands.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+from dataclasses import replace
+
+import pytest
+
+from trustforge.investigation_cli import InvestigationSpec, build_report, build_request_and_claims
+from trustforge.investigation_fixtures import FixtureBundle, load_fixture_bundle, sha256_digest
+from trustforge.investigation_golden_qa import (
+    CATEGORY_TARGETS,
+    GOLDEN_SET_SCHEMA,
+    MIN_CITATION_VALIDITY,
+    QA_JSON_FILENAME,
+    QA_MARKDOWN_FILENAME,
+    InvestigationGoldenQAError,
+    audit_citations,
+    audit_original_source_mislabels,
+    audit_unsupported_affirmatives,
+    compute_golden_set_digest,
+    load_golden_manifest,
+    render_qa_markdown,
+    run_golden_qa,
+    write_qa_evidence,
+)
+from trustforge.investigation_recovery import (
+    InferenceInput,
+    ReproductionInput,
+    recover_request,
+    recover_with_providers,
+)
+from trustforge.investigation_report import build_report_from_recovery
+from trustforge.investigation_report_models import UNKNOWN_REASONS
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+FIXTURE_DIR = ROOT / "tests" / "fixtures" / "investigation"
+GOLDEN_MANIFEST = FIXTURE_DIR / "golden_set_v1" / "manifest.json"
+SRC_QA = ROOT / "src" / "trustforge" / "investigation_golden_qa.py"
+SCRIPT_QA = ROOT / "scripts" / "run_investigation_golden_qa.py"
+OPERATOR_GUIDE = ROOT / "docs" / "runbooks" / "INVESTIGATION-MODE-OPERATOR-GUIDE.md"
+I3_BUNDLE = FIXTURE_DIR / "recovery_fixtures_v1.json"
+AS_OF = "2026-12-11T00:00:00Z"
+
+EXPECTED_CASE_IDS = (
+    "live-01", "live-02", "live-03", "live-04", "live-05",
+    "arch-01", "arch-02", "arch-03", "arch-04", "arch-05",
+    "dup-01", "dup-02", "dup-03",
+    "contra-01", "contra-02", "contra-03",
+    "insuf-01", "insuf-02",
+    "unres-01", "unres-02",
+)
+
+
+def _subprocess_env(**extra: str) -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONPATH": f"{ROOT / 'src'}:{ROOT}",
+        "PYTHONHASHSEED": "0",
+    }
+    env.update(extra)
+    return env
+
+
+def _run_py(*args: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, *args], cwd=str(ROOT), env=_subprocess_env(**(env_extra or {})),
+        capture_output=True, text=True, timeout=90,
+    )
+
+
+def _load_case(manifest, case_id: str):
+    return next(c for c in manifest.cases if c.case_id == case_id)
+
+
+# ---------------------------------------------------------------------------
+# Golden-set structure and 20/20 acceptance gates
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_exact_twenty_case_distribution_and_isolated_bundles() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    assert GOLDEN_SET_SCHEMA == "trustforge.investigation.golden_set/v1"
+    assert tuple(c.case_id for c in manifest.cases) == EXPECTED_CASE_IDS
+    counts = {cat: sum(1 for c in manifest.cases if c.category == cat) for cat in CATEGORY_TARGETS}
+    assert counts == {"live_source": 5, "deleted_archive_source": 5, "duplicated_coverage": 3,
+                      "contradictory": 3, "insufficient_evidence": 2, "unresolved": 2}
+    bundles = [c.bundle for c in manifest.cases if c.bundle is not None]
+    assert len(bundles) == len(set(bundles)) == 19
+    assert _load_case(manifest, "unres-01").bundle is None
+    assert compute_golden_set_digest({c.case_id: c.expected["report_digest"] for c in manifest.cases}) == manifest.golden_set_digest
+
+
+def test_golden_qa_twenty_of_twenty_pass_and_acceptance_gates() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    report = run_golden_qa(manifest)
+    assert report.passed is True, [c.failures for c in report.cases if not c.passed]
+    assert (report.total_cases, report.passed_cases, report.failed_cases) == (20, 20, 0)
+    assert report.citation_validity == 1.0 >= MIN_CITATION_VALIDITY
+    assert (report.citations_valid, report.citations_total) == (32, 32)
+    assert report.original_source_mislabels == 0
+    assert report.unsupported_affirmative_conclusions == 0
+    assert all(report.gates.values()) and len(report.gates) == 6
+    assert report.golden_set_digest == manifest.golden_set_digest
+    assert all(r.latency_ms >= 0.0 for r in report.cases)
+
+    by_id = {c.case_id: c for c in report.cases}
+    for cid in ("live-01", "live-02", "live-03", "live-04", "live-05"):
+        assert (by_id[cid].status, by_id[cid].evidence_level) == ("verified", "E3" if cid != "live-05" else "E4")
+        assert by_id[cid].is_original_source is True
+    for cid in ("arch-01", "arch-02", "arch-04", "arch-05"):
+        assert (by_id[cid].status, by_id[cid].evidence_level) == ("verified", "E3")
+        assert by_id[cid].is_original_source is False
+    assert (by_id["arch-03"].status, by_id["arch-03"].evidence_level) == ("unverified", "E1")
+    assert by_id["dup-01"].group_summary["same_origin_copy_count"] >= 1
+    assert by_id["dup-02"].group_summary["same_origin_copy_count"] >= 1
+    assert by_id["dup-03"].group_summary["same_origin_copy_count"] >= 1
+    assert by_id["dup-03"].status == "unverified" and by_id["dup-03"].conclusion_affirmative is False
+    for cid in ("contra-01", "contra-02", "contra-03"):
+        assert by_id[cid].status == "unresolved" and by_id[cid].exit_code == 3
+        assert "unresolved_contradiction" in by_id[cid].unknown_reasons
+    for cid in ("insuf-01", "insuf-02"):
+        assert by_id[cid].status == "unverified" and by_id[cid].conclusion_affirmative is False
+    for cid in ("unres-01", "unres-02"):
+        assert by_id[cid].status == "unresolved" and by_id[cid].conclusion_affirmative is False
+
+    # Canonical QA comparison bytes exclude volatile latency and stay identical across runs.
+    assert report.to_canonical_bytes() == run_golden_qa(manifest).to_canonical_bytes()
+
+
+def test_qa_markdown_and_json_evidence_cover_every_category_and_case(tmp_path: pathlib.Path) -> None:
+    report = run_golden_qa(load_golden_manifest(GOLDEN_MANIFEST))
+    json_path, md_path = write_qa_evidence(report, tmp_path / "qa")
+    assert json_path.name == QA_JSON_FILENAME and md_path.name == QA_MARKDOWN_FILENAME
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["passed"] is True and payload["passed_cases"] == 20
+    assert len(payload["category_summaries"]) == 6 and len(payload["cases"]) == 20
+    assert payload["latency_ms"]["max"] >= payload["latency_ms"]["mean"] > 0
+
+    md = md_path.read_text(encoding="utf-8")
+    assert md == render_qa_markdown(report)
+    for summary in report.category_summaries:
+        assert f"`{summary.category}` | {summary.passed}/{summary.total}" in md
+    for case in report.cases:
+        assert f"`{case.case_id}`" in md and f"### {case.case_id} —" in md
+    for gate in report.gates:
+        assert f"| `{gate}` | PASS |" in md
+    assert "Citation validity**: 100.00% (32/32" in md
+
+
+# ---------------------------------------------------------------------------
+# Reproducibility: cross-PYTHONHASHSEED, CLI script, and offline guarantee
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.subprocess
+def test_golden_qa_deterministic_across_pythonhashseed() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    expected_lines = [f"{c.case_id} {c.expected['report_digest']}" for c in manifest.cases]
+    expected_lines.append(f"golden_set_digest {manifest.golden_set_digest}")
+    outputs: list[str] = []
+    for seed in ("0", "1", "42", "random"):
+        res = _run_py(str(SCRIPT_QA), "--print-digests", "--quiet", env_extra={"PYTHONHASHSEED": seed})
+        assert res.returncode == 0, res.stderr
+        outputs.append(res.stdout)
+    assert len(set(outputs)) == 1
+    assert outputs[0].splitlines() == expected_lines
+
+
+@pytest.mark.subprocess
+def test_qa_script_cli_writes_evidence_and_maps_input_errors(tmp_path: pathlib.Path) -> None:
+    out_dir = tmp_path / "evidence"
+    ok = _run_py(str(SCRIPT_QA), "--out", str(out_dir))
+    assert ok.returncode == 0, ok.stderr
+    assert "PASS (20/20 cases)" in ok.stdout
+    assert (out_dir / QA_JSON_FILENAME).is_file() and (out_dir / QA_MARKDOWN_FILENAME).is_file()
+
+    missing = _run_py(str(SCRIPT_QA), "--golden-set", str(tmp_path / "missing.json"))
+    assert missing.returncode == 2 and "error:" in missing.stderr
+
+
+@pytest.mark.subprocess
+def test_golden_qa_runs_offline_with_network_calls_blocked() -> None:
+    code = (
+        "import socket, urllib.request\n"
+        "def _blocked(*a, **k): raise AssertionError('network access attempted')\n"
+        "socket.socket.connect = _blocked\n"
+        "socket.create_connection = _blocked\n"
+        "socket.getaddrinfo = _blocked\n"
+        "urllib.request.urlopen = _blocked\n"
+        "from trustforge.investigation_golden_qa import load_golden_manifest, run_golden_qa\n"
+        f"report = run_golden_qa(load_golden_manifest({str(GOLDEN_MANIFEST)!r}))\n"
+        "assert report.passed and report.citation_validity == 1.0, report.to_dict()\n"
+        "print('OFFLINE_OK', report.passed_cases, report.citations_total)\n"
+    )
+    res = _run_py("-c", code)
+    assert res.returncode == 0, res.stderr
+    assert "OFFLINE_OK 20 32" in res.stdout
+
+
+def test_module_has_no_network_imports_and_platform_ownership() -> None:
+    text = SRC_QA.read_text(encoding="utf-8")
+    for banned in ("socket", "urllib", "requests", "httpx", "aiohttp", "http.client", "ssl", "boto3"):
+        assert f"import {banned}" not in text and f"from {banned}" not in text
+
+    spec = importlib.util.spec_from_file_location("build_package_inventory_i7", ROOT / "scripts" / "build_package_inventory.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    rules = mod._rules(mod.load_manifest(ROOT / "qa" / "package-ownership.json"))
+    assert mod.classify("src/trustforge/investigation_golden_qa.py", rules)[0] == "platform"
+    assert "platform" in mod.classify_test("tests/test_investigation_golden_qa.py", rules)[0]
+
+
+# ---------------------------------------------------------------------------
+# Python API boundaries: all providers failing, E0 inference, E4-only reproduction
+# ---------------------------------------------------------------------------
+
+
+class _FailingProvider:
+    def __init__(self, rung: str) -> None:
+        self.rung = rung
+        self.name = f"down-{rung}"
+
+    def retrieve(self, request, claim):
+        raise RuntimeError(f"upstream {self.rung} unavailable")
+
+
+def test_all_providers_failing_yield_unresolved_with_provider_exception() -> None:
+    from trustforge.investigation_recovery import PROVIDER_RUNGS
+
+    spec = InvestigationSpec(claims=("Aurora unannounced upgrade exists.",), as_of=AS_OF)
+    req, claims, _ = build_request_and_claims(spec, as_of=AS_OF)
+    result = recover_with_providers(
+        req, claims[0], providers=tuple(_FailingProvider(r) for r in PROVIDER_RUNGS), generated_at=AS_OF
+    )
+    assert result.claim.status == "unresolved" and result.evidence_level == ""
+    assert result.evidences == ()
+    errors = [a for a in result.attempts if a.outcome == "error"]
+    assert len(errors) == 6
+    assert all(a.failure_reason == "provider_exception" for a in errors)
+    assert all(a.failures[0].provider == f"down-{a.rung}" for a in errors)
+
+
+def test_e4_reproduction_only_settles_reproduction_and_never_marks_original(tmp_path: pathlib.Path) -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    case = _load_case(manifest, "insuf-01")
+    bundle = load_fixture_bundle(manifest.resolve_bundle(case))
+    snap = bundle.fixtures[0].snapshot
+    assert snap is not None
+    spec = InvestigationSpec(claims=("Aurora v2.4 activates on 2026-10-15.",), target_urls=(bundle.fixtures[0].requested_url,), as_of=AS_OF)
+    req, claims, targets = build_request_and_claims(spec, as_of=AS_OF)
+    artifact = sha256_digest(b"independent-replay-of-aurora-v24-telemetry")
+    batch = recover_request(
+        req, claims, bundle=bundle, target_urls_by_claim=targets,
+        reproductions_by_claim={claims[0].claim_id: (ReproductionInput(
+            reproduced_from=artifact, snapshot_ids=(snap.snapshot_id,),
+            note="Independently recomputed validator activation Merkle proof from raw telemetry.",
+        ),)},
+        generated_at=AS_OF,
+    )
+    doc = build_report_from_recovery(batch, report_id="rep-golden-e4-only", as_of=AS_OF, fixtures=bundle.fixtures)
+    claim = doc.claims[0]
+    assert (claim.status, claim.evidence_level) == ("verified", "E4")
+    assert claim.recovery is not None and claim.recovery.settled_rung == "reproduction"
+    assert claim.recovery.is_original_source is False
+    assert all(not ev.is_original_source for ev in claim.evidences)
+    assert all(not entry.is_original_source for entry in doc.timeline)
+    fixture_by_sid = {f.snapshot.snapshot_id: f for f in bundle.fixtures if f.snapshot is not None}
+    assert audit_original_source_mislabels(doc, fixture_by_sid) == (0, ())
+    assert audit_unsupported_affirmatives(doc, fixture_by_sid) == (0, ())
+
+    # E0 inference on an empty bundle is unverified and never affirmative.
+    empty = FixtureBundle(bundle_id="bundle-empty-e0", description="empty", created_at=AS_OF, fixtures=())
+    batch_e0 = recover_request(
+        req, claims, bundle=empty, target_urls_by_claim=targets,
+        inferences={claims[0].claim_id: InferenceInput(rationale="Cadence extrapolation only; no source.")},
+        generated_at=AS_OF,
+    )
+    doc_e0 = build_report_from_recovery(batch_e0, report_id="rep-golden-e0-only", as_of=AS_OF, fixtures=())
+    assert (doc_e0.claims[0].status, doc_e0.claims[0].evidence_level) == ("unverified", "E0")
+    assert doc_e0.claims[0].conclusion.is_affirmative is False
+    assert audit_unsupported_affirmatives(doc_e0, {}) == (0, ())
+
+
+# ---------------------------------------------------------------------------
+# Adversarial QA auditor checks: tampering must fail closed
+# ---------------------------------------------------------------------------
+
+
+def test_audit_citations_detects_missing_bundle_out_of_scope_and_dropped_required() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    case = _load_case(manifest, "live-01")
+    bundle = load_fixture_bundle(manifest.resolve_bundle(case))
+    doc = build_report(case.build_spec(bundle_path=manifest.resolve_bundle(case), as_of=AS_OF, out_dir=pathlib.Path("unused")), bundle=bundle)
+    claim = doc.claims[0]
+    fixture_by_sid = {f.snapshot.snapshot_id: f for f in bundle.fixtures if f.snapshot is not None}
+
+    missing = audit_citations(claim, bundle=FixtureBundle(bundle_id="b-empty", description="e", created_at=AS_OF, fixtures=()), fixture_by_sid={}, expected=case.expected)
+    assert missing and all(not c.valid and not c.exists_in_bundle for c in missing)
+
+    out_of_scope = replace(claim, recovery=replace(claim.recovery, target_urls=("https://unrelated.fixture.invalid/x",)))
+    scoped = audit_citations(out_of_scope, bundle=bundle, fixture_by_sid=fixture_by_sid, expected=case.expected)
+    assert any("citation_outside_target_url_scope" in c.failures for c in scoped)
+
+    entry = doc.timeline[0]
+    tampered_timeline = {entry.snapshot_id: replace(entry, content_hash="sha256:" + "0" * 64)}
+    tl_bad = audit_citations(claim, bundle=bundle, fixture_by_sid=fixture_by_sid, expected=case.expected, timeline_by_sid=tampered_timeline)
+    assert any("timeline_hash_or_group_mismatch" in c.failures and not c.valid for c in tl_bad)
+    tl_missing = audit_citations(claim, bundle=bundle, fixture_by_sid=fixture_by_sid, expected=case.expected, timeline_by_sid={})
+    assert any("snapshot_missing_from_timeline" in c.failures and not c.exists_in_bundle for c in tl_missing)
+
+    extra_req = {
+        **case.expected,
+        "required_citations": (*case.expected["required_citations"], {
+            "snapshot_id": "snap-g-live01-dropped", "uri": "https://aurora.fixture.invalid/dropped",
+            "captured_at": "2026-12-11T00:01:00Z", "stance": "supporting",
+            "is_original_source": False, "excerpt_contains": [],
+        }),
+    }
+    dropped = audit_citations(claim, bundle=bundle, fixture_by_sid=fixture_by_sid, expected=extra_req)
+    assert any("required_citation_not_cited_by_claim" in c.failures for c in dropped)
+
+
+def test_audit_original_source_mislabels_and_unsupported_affirmatives_catch_tampering() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+
+    def _doc(case_id: str):
+        case = _load_case(manifest, case_id)
+        bundle_path = manifest.resolve_bundle(case)
+        bundle = load_fixture_bundle(bundle_path) if bundle_path is not None else None
+        spec = case.build_spec(bundle_path=bundle_path, as_of=AS_OF, out_dir=pathlib.Path("unused"))
+        doc = build_report(spec, bundle=bundle)
+        fx_map = {f.snapshot.snapshot_id: f for f in bundle.fixtures if f.snapshot is not None} if bundle else {}
+        return doc, fx_map
+
+    # Mirror E3 must never be marked as original on evidence, attempt, recovery, or timeline.
+    arch_doc, arch_fx = _doc("arch-01")
+    assert audit_original_source_mislabels(arch_doc, arch_fx) == (0, ())
+    claim = arch_doc.claims[0]
+    bad_ev = replace(claim.evidences[0], is_original_source=True)
+    bad_att = replace(claim.recovery.attempts[1], is_original_source=True)
+    tampered_claim = replace(
+        claim, evidences=(bad_ev, *claim.evidences[1:]),
+        recovery=replace(claim.recovery, is_original_source=True, attempts=(claim.recovery.attempts[0], bad_att, *claim.recovery.attempts[2:])),
+    )
+    bad_entry = replace(arch_doc.timeline[0], category="unknown", is_original_source=True)
+    bad_timeline = tuple(bad_entry if t.snapshot_id == bad_entry.snapshot_id else t for t in arch_doc.timeline)
+    tampered_doc = replace(arch_doc, claims=(tampered_claim,), timeline=bad_timeline)
+    count, details = audit_original_source_mislabels(tampered_doc, arch_fx)
+    assert count == 4 and len(details) == 4
+
+    # No-evidence / E0 / below-threshold claims must never emit affirmative conclusions.
+    # I5 DTO constructors already block these states; exercise the QA auditor directly
+    # on tampered in-memory shapes to prove defense-in-depth detection.
+    from types import SimpleNamespace
+
+    no_ev = SimpleNamespace(
+        claim_id="claim-no-ev", status="verified", evidence_level="",
+        conclusion=SimpleNamespace(is_affirmative=True, headline="Verified"),
+        has_sourced_evidence=False, unknowns=(SimpleNamespace(reason="no_evidence"),),
+        evidences=(), group_summary={"contradicting_group_count": 0, "independent_group_count": 0},
+    )
+    assert audit_unsupported_affirmatives(SimpleNamespace(claims=(no_ev,)), {})[0] == 1
+
+    e0_only = SimpleNamespace(
+        claim_id="claim-e0", status="corroborated", evidence_level="E0",
+        conclusion=SimpleNamespace(is_affirmative=True, headline="Corroborated"),
+        has_sourced_evidence=True, unknowns=(),
+        evidences=(SimpleNamespace(is_linked=True, is_sourced=False, snapshot_ids=()),),
+        group_summary={"contradicting_group_count": 0, "independent_group_count": 2},
+    )
+    assert audit_unsupported_affirmatives(SimpleNamespace(claims=(e0_only,)), {})[0] == 1
+
+    dup_doc, dup_fx = _doc("dup-01")
+    dclaim = dup_doc.claims[0]
+    assert audit_unsupported_affirmatives(dup_doc, dup_fx) == (0, ())
+    low_group = SimpleNamespace(
+        claim_id=dclaim.claim_id, status="corroborated", evidence_level="E2",
+        conclusion=dclaim.conclusion, has_sourced_evidence=True, unknowns=(),
+        evidences=dclaim.evidences,
+        group_summary={**dclaim.group_summary, "independent_group_count": 1},
+    )
+    assert audit_unsupported_affirmatives(SimpleNamespace(claims=(low_group,)), dup_fx)[0] == 1
+
+
+def test_digest_and_manifest_tampering_fail_closed(tmp_path: pathlib.Path) -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    raw = json.loads(GOLDEN_MANIFEST.read_text(encoding="utf-8"))
+
+    # Wrong per-case report_digest (with matching rollup) fails the case and digests_match gate.
+    shutil.copytree(GOLDEN_MANIFEST.parent / "bundles", tmp_path / "bundles")
+    bad = json.loads(json.dumps(raw))
+    bad["cases"][0]["expected"]["report_digest"] = "sha256:" + "f" * 64
+    bad["golden_set_digest"] = compute_golden_set_digest({c["case_id"]: c["expected"]["report_digest"] for c in bad["cases"]})
+    bad_path = tmp_path / "bad-digest.json"
+    bad_path.write_text(json.dumps(bad), encoding="utf-8")
+    report = run_golden_qa(load_golden_manifest(bad_path))
+    assert report.passed is False and report.gates["digests_match"] is False
+    assert report.passed_cases == 19
+    assert any(f.startswith("report_digest:") for f in report.cases[0].failures)
+
+    for mutate, match in (
+        (lambda d: d["category_targets"].update({"live_source": 4}), "category_targets"),
+        (lambda d: d["cases"].__setitem__(1, {**d["cases"][1], "case_id": "live-01"}), "duplicate case_id"),
+        (lambda d: d.update({"golden_set_digest": "sha256:" + "0" * 64}), "golden_set_digest"),
+        (lambda d: d.update({"unexpected": True}), "unknown fields"),
+    ):
+        broken = json.loads(json.dumps(raw))
+        mutate(broken)
+        target = tmp_path / "broken.json"
+        target.write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(InvestigationGoldenQAError, match=match):
+            load_golden_manifest(target)
+    assert manifest.golden_set_digest == raw["golden_set_digest"]
+
+
+# ---------------------------------------------------------------------------
+# Operator documentation: required sections + executable five fixed commands
+# ---------------------------------------------------------------------------
+
+
+def test_operator_guide_covers_required_topics_and_five_fixed_cli_commands() -> None:
+    assert OPERATOR_GUIDE.is_file(), "missing docs/runbooks/INVESTIGATION-MODE-OPERATOR-GUIDE.md"
+    text = OPERATOR_GUIDE.read_text(encoding="utf-8")
+    for token in (
+        "trustforge.cli investigate", "exit code", "`0`", "`1`", "`2`", "`3`",
+        "live", "official_mirror", "index_cache", "archive", "secondary_quote", "inference", "unresolved",
+        "E0", "E1", "E2", "E3", "E4", "is_original_source",
+        *UNKNOWN_REASONS,
+        "Known limitations", "PYTHONHASHSEED", "run_investigation_golden_qa.py",
+        "Release checklist", "URL", "Python API", "ML clustering",
+    ):
+        assert token in text, f"operator guide missing {token!r}"
+
+    # Extract the five fenced bash blocks tagged `# fixed-case:N` and execute them offline.
+    lines = text.splitlines()
+    commands: list[tuple[int, list[str]]] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if line.strip() == "```bash" and idx + 1 < len(lines) and lines[idx + 1].startswith("# fixed-case:"):
+            case_no = int(lines[idx + 1].split(":", 1)[1].strip())
+            block: list[str] = []
+            idx += 2
+            while idx < len(lines) and lines[idx].strip() != "```":
+                block.append(lines[idx])
+                idx += 1
+            commands.append((case_no, block))
+        idx += 1
+    assert [n for n, _ in commands] == [1, 2, 3, 4, 5]
+
+    env = _subprocess_env()
+    for case_no, block in commands:
+        script = "\n".join(block)
+        res = subprocess.run(
+            ["/bin/bash", "-c", script], cwd=str(ROOT), env=env,
+            capture_output=True, text=True, timeout=60,
+        )
+        expected_rc = 3 if case_no in (4, 5) else 0
+        assert res.returncode == expected_rc, f"fixed-case:{case_no} rc={res.returncode}\n{res.stdout}\n{res.stderr}"
