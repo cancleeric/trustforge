@@ -90,7 +90,7 @@ _WHITESPACE = re.compile(r"\s+")
 _SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):(.*)$", re.DOTALL)
 _AUTHORITY_SPLIT_RE = re.compile(r"[/?#]")
 _PARAM_SPLIT_RE = re.compile(r"[&;?]")
-_USERINFO_RE = re.compile(r"(?i)\b(https?:(?://+|/+|\\+))[^/@\s]+@")
+_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*:(?://+|/+|\\+)?)[^/@\s]+@")
 
 # Query/fragment keys that commonly carry credentials, session tokens, or signed
 # capabilities.  Both exact lowercase names and separator-stripped compact forms

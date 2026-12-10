@@ -1069,6 +1069,9 @@ def test_export_uses_write_atomic_and_request_uses_read_regular_file(
         "https:/user:FixtureSecretPw888@example.com/hook",
         "https:\\user:FixtureSecretPw888@example.com/hook",
         "https:///user:FixtureSecretPw888@example.com/hook",
+        "ftp://user:FixtureSecretPw888@example.com/hook",
+        "ws://user:FixtureSecretPw888@example.com/hook",
+        "http:user:FixtureSecretPw888@example.com/hook",
     ],
 )
 def test_fixture_raw_json_userinfo_variants_never_leak_password(
