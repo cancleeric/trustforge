@@ -38,12 +38,12 @@ Relation kinds (:data:`RELATION_KINDS`)
 Scale limit (fail closed)
 -------------------------
 Soft verbatim-quote inference scans active unlinked non-primary singletons
-against active primary captures over a frozen Phase A component snapshot and
-batches unions afterwards.  If ``len(active_quote_candidates) *
-len(distinct_active_primary_roots)`` exceeds :data:`MAX_QUOTE_SCAN_PAIRS`,
-:func:`analyze_sources` raises :class:`InvestigationRelationError` rather than
-silently skipping same-origin quotes (uncited snapshots in claim-scoped
-:func:`analyze_report` do not consume the quota).
+against primaries in active Phase A roots (including uncited text carriers in
+those roots) and batches unions afterwards.  If ``len(active_quote_candidates)
+* len(distinct_target_primary_roots)`` exceeds :data:`MAX_QUOTE_SCAN_PAIRS`, or
+actual comparisons exceed :data:`MAX_QUOTE_COMPARISONS`,
+:func:`analyze_sources` raises :class:`InvestigationRelationError` (fail
+closed; uncited singleton candidates never consume quota).
 
 Independence, disputes, and dedup invariants
 --------------------------------------------
@@ -118,8 +118,11 @@ GROUP_ROLES: tuple[str, ...] = ("corroborating", "contradicting", "unknown")
 # Short strings ("the", "a") occurring in a payload do not prove quotation.
 MIN_QUOTE_EXCERPT_CHARS = 20
 
-# Maximum singleton x primary pairs for soft verbatim-quote inference (fail closed).
+# Maximum active-candidate x distinct-primary-root pairs (fail closed).
 MAX_QUOTE_SCAN_PAIRS = 50_000
+
+# Maximum actual _is_verbatim_quote calls across mirrors (fail closed).
+MAX_QUOTE_COMPARISONS = 1_000_000
 
 _MAX_COLLECTION_ITEMS = 10_000
 _MAX_PAYLOAD_BYTES = 1_048_576
@@ -1286,17 +1289,20 @@ def analyze_sources(
     ]
 
     # Phase B: fail-closed verbatim-quote scan on a frozen Phase A snapshot.
-    # Quota counts active candidates x distinct active Phase A primary roots;
-    # uncited snapshots never consume quota, and same-component mirrors do not
-    # multiply the distinct-root budget.  Full-set guards below still cover all.
+    # Candidates are active-only (claim scope bounds DoS); targets include all
+    # primaries in Phase A roots with active members so an uncited original
+    # text carrier still anchors its cited mirrors.  Quota = active candidates
+    # x distinct target primary roots; actual comparisons are also hard-capped.
     phase_a_root = {sid: uf.find(sid) for sid in by_id}
     component_sizes: dict[str, int] = {}
     for root in phase_a_root.values():
         component_sizes[root] = component_sizes.get(root, 0) + 1
-    primaries = [
-        d for d in active if d.snapshot.kind == "primary" and (d.payload or d.snapshot.excerpt)
-    ]
-    distinct_primary_roots = {phase_a_root[d.snapshot_id] for d in primaries}
+    active_roots = {phase_a_root[d.snapshot_id] for d in active}
+    primaries_by_root: dict[str, list[SourceDescriptor]] = {}
+    for d in ordered:
+        root = phase_a_root[d.snapshot_id]
+        if root in active_roots and d.snapshot.kind == "primary" and (d.payload or d.snapshot.excerpt):
+            primaries_by_root.setdefault(root, []).append(d)
     quote_candidates = [
         d
         for d in active
@@ -1305,24 +1311,33 @@ def analyze_sources(
         and d.declared_kind not in {"original", "contradiction"}
         and len(d.snapshot.excerpt.strip()) >= MIN_QUOTE_EXCERPT_CHARS
     ]
-    scan_pairs = len(quote_candidates) * len(distinct_primary_roots)
+    scan_pairs = len(quote_candidates) * len(primaries_by_root)
     if scan_pairs > MAX_QUOTE_SCAN_PAIRS:
         raise InvestigationRelationError(
             f"verbatim quote scan requires {scan_pairs} pairs "
             f"({len(quote_candidates)} candidates x "
-            f"{len(distinct_primary_roots)} distinct primary roots), "
+            f"{len(primaries_by_root)} distinct primary roots), "
             f"exceeding MAX_QUOTE_SCAN_PAIRS={MAX_QUOTE_SCAN_PAIRS}"
         )
     pending_merges: list[tuple[str, str]] = []
+    comparisons = 0
     for src in quote_candidates:
-        matched_roots = {
-            phase_a_root[dst.snapshot_id]
-            for dst in primaries
-            if dst.snapshot_id != src.snapshot_id
-            and frozenset((src.snapshot_id, dst.snapshot_id)) not in independent_pairs
-            and _is_verbatim_quote(src, dst)
-        }
-        # Unique Phase A origin match only; ambiguous boilerplate stays unknown.
+        matched_roots: set[str] = set()
+        for root, root_primaries in primaries_by_root.items():
+            for dst in root_primaries:
+                if frozenset((src.snapshot_id, dst.snapshot_id)) in independent_pairs:
+                    continue
+                comparisons += 1
+                if comparisons > MAX_QUOTE_COMPARISONS:
+                    raise InvestigationRelationError(
+                        "verbatim quote comparisons exceed "
+                        f"MAX_QUOTE_COMPARISONS={MAX_QUOTE_COMPARISONS}"
+                    )
+                if _is_verbatim_quote(src, dst):
+                    matched_roots.add(root)
+                    break  # short-circuit mirrors within one Phase A root
+            if len(matched_roots) > 1:
+                break  # ambiguous across roots: remain unknown
         if len(matched_roots) == 1:
             pending_merges.append((src.snapshot_id, next(iter(matched_roots))))
     for left, right in sorted(pending_merges):
@@ -1606,6 +1621,7 @@ def analyze_report(
 __all__ = [
     "DEFAULT_PORTS",
     "GROUP_ROLES",
+    "MAX_QUOTE_COMPARISONS",
     "MAX_QUOTE_SCAN_PAIRS",
     "MIN_QUOTE_EXCERPT_CHARS",
     "RELATION_KINDS",

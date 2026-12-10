@@ -46,6 +46,7 @@ from trustforge.investigation_fixtures import (
 )
 from trustforge.investigation_relations import (
     GROUP_ROLES,
+    MAX_QUOTE_COMPARISONS,
     MAX_QUOTE_SCAN_PAIRS,
     RELATION_KINDS,
     RELATION_SCHEMA,
@@ -146,6 +147,15 @@ def _descriptor(
     }
     snap = _snapshot(sid, content=payload, **snap_kwargs)
     return SourceDescriptor(snapshot=snap, payload=payload or b"", **kwargs)
+
+
+def _rel(
+    rid: str, src: str, dst: str, relation: str = "corroborates", independence: str = "unknown"
+) -> SourceRelation:
+    return SourceRelation(
+        relation_id=rid, from_snapshot=src, to_snapshot=dst,
+        relation=relation, independence=independence,
+    )
 
 
 def _request() -> InvestigationRequest:
@@ -506,35 +516,20 @@ def test_classify_original_mirror_syndicated_quote_update_contradiction_unknown(
         "derives_from",
     )
 
-    corrob = SourceRelation(
-        relation_id="rel-ind-corrob",
-        from_snapshot="snap-independent",
-        to_snapshot="snap-live",
-        relation="corroborates",
-        independence="independent",
-    )
+    corrob = _rel("rel-ind-corrob", "snap-independent", "snap-live", independence="independent")
     cls_ind = classify_relation(independent, live, relations=(corrob,))
     assert (cls_ind.kind, cls_ind.independence, cls_ind.i1_relation) == (
-        "original",
-        "independent",
-        "corroborates",
+        "original", "independent", "corroborates",
     )
 
-    contra = SourceRelation(
-        relation_id="rel-contra",
-        from_snapshot="snap-critic",
-        to_snapshot="snap-live",
-        relation="contradicts",
-    )
+    contra = _rel("rel-contra", "snap-critic", "snap-live", "contradicts")
     cls_contra = classify_relation(critic, live, relations=(contra,))
     assert (cls_contra.kind, cls_contra.i1_relation) == ("contradiction", "contradicts")
     assert classify_relation(live, critic, relations=(contra,)).kind == "contradiction"
 
     cls_unknown = classify_relation(stranger, live)
     assert (cls_unknown.kind, cls_unknown.independence, cls_unknown.i1_relation) == (
-        "unknown",
-        "unknown",
-        "",
+        "unknown", "unknown", "",
     )
     assert cls_unknown.to_source_relation() is None
 
@@ -560,13 +555,7 @@ def test_derives_from_with_sloppy_independent_label_still_same_entity() -> None:
         kind="secondary",
         excerpt=QUOTE_TEXT,
     )
-    sloppy = SourceRelation(
-        relation_id="rel-sloppy",
-        from_snapshot="snap-q",
-        to_snapshot="snap-live",
-        relation="derives_from",
-        independence="independent",
-    )
+    sloppy = _rel("rel-sloppy", "snap-q", "snap-live", "derives_from", "independent")
     cls = classify_relation(quote, live, relations=(sloppy,))
     assert (cls.kind, cls.independence) == ("quote", "same_entity")
     analysis = analyze_sources([live, quote], (sloppy,))
@@ -587,13 +576,7 @@ def test_explicit_independent_corroboration_overrides_soft_quote_heuristic() -> 
     assert classify_relation(reporter, live).kind == "quote"
     assert analyze_sources([live, reporter]).independent_group_count == 1
 
-    edge = SourceRelation(
-        relation_id="rel-reporter-ind",
-        from_snapshot="snap-reporter",
-        to_snapshot="snap-live",
-        relation="corroborates",
-        independence="independent",
-    )
+    edge = _rel("rel-reporter-ind", "snap-reporter", "snap-live", independence="independent")
     assert classify_relation(reporter, live, relations=(edge,)).kind == "original"
     analysis = analyze_sources([live, reporter], (edge,))
     assert analysis.independent_group_count == 2
@@ -638,13 +621,7 @@ def test_archive_copy_of_independent_outlet_joins_outlet_group_not_origin() -> N
         category="archive_snapshot",
         canonical_url="https://snap-outlet.fixture.invalid/story",
     )
-    corrob = SourceRelation(
-        relation_id="rel-outlet-live",
-        from_snapshot="snap-outlet",
-        to_snapshot="snap-live",
-        relation="corroborates",
-        independence="independent",
-    )
+    corrob = _rel("rel-outlet-live", "snap-outlet", "snap-live", independence="independent")
     analysis = analyze_sources([live, outlet, archive], (corrob,))
     assert analysis.article_count == 3
     assert analysis.independent_group_count == 2
@@ -671,13 +648,7 @@ def test_unrelated_live_originals_without_relation_stay_unknown() -> None:
 def test_corroborates_with_unknown_independence_is_not_counted() -> None:
     a = _descriptor("snap-a")
     b = _descriptor("snap-b")
-    rel = SourceRelation(
-        relation_id="rel-maybe",
-        from_snapshot="snap-b",
-        to_snapshot="snap-a",
-        relation="corroborates",
-        independence="unknown",
-    )
+    rel = _rel("rel-maybe", "snap-b", "snap-a")
     analysis = analyze_sources([a, b], (rel,))
     assert analysis.article_count == 2
     assert analysis.independent_group_count == 1
@@ -688,13 +659,7 @@ def test_mixed_confirmed_and_unknown_groups_counts_only_confirmed() -> None:
     a = _descriptor("snap-a", kind="primary", category="live_original")
     b = _descriptor("snap-b")
     c = _descriptor("snap-c")
-    rel = SourceRelation(
-        relation_id="rel-b-a",
-        from_snapshot="snap-b",
-        to_snapshot="snap-a",
-        relation="corroborates",
-        independence="independent",
-    )
+    rel = _rel("rel-b-a", "snap-b", "snap-a", independence="independent")
     analysis = analyze_sources([a, b, c], (rel,))
     assert analysis.article_count == 3
     assert analysis.independent_group_count == 2
@@ -717,11 +682,8 @@ def test_empty_input_produces_zero_counts() -> None:
 
 def test_independent_corroboration_inside_same_origin_group_rejected() -> None:
     bundle = replace(_relation_bundle(), relations=())
-    bad = SourceRelation(
-        relation_id="rel-bad-mirror",
-        from_snapshot="snap-rel-live-original",
-        to_snapshot="snap-rel-official-mirror",
-        relation="corroborates",
+    bad = _rel(
+        "rel-bad-mirror", "snap-rel-live-original", "snap-rel-official-mirror",
         independence="independent",
     )
     with pytest.raises(InvestigationRelationError, match="same-origin snapshots"):
@@ -741,28 +703,10 @@ def test_contradiction_blocks_group_from_corroborating_set() -> None:
     b = _descriptor("snap-b")
     c = _descriptor("snap-c")
     rels = (
-        SourceRelation(
-            relation_id="rel-c-a-ind",
-            from_snapshot="snap-c",
-            to_snapshot="snap-a",
-            relation="corroborates",
-            independence="independent",
-        ),
-        SourceRelation(
-            relation_id="rel-b-a-contra",
-            from_snapshot="snap-b",
-            to_snapshot="snap-a",
-            relation="contradicts",
-        ),
-        # Even a bogus independent edge from a contradicting group cannot
-        # sneak that group into the corroborating set.
-        SourceRelation(
-            relation_id="rel-b-c-ind",
-            from_snapshot="snap-b",
-            to_snapshot="snap-c",
-            relation="corroborates",
-            independence="independent",
-        ),
+        _rel("rel-c-a-ind", "snap-c", "snap-a", independence="independent"),
+        _rel("rel-b-a-contra", "snap-b", "snap-a", "contradicts"),
+        # A bogus independent edge from a contradicting group cannot sneak in.
+        _rel("rel-b-c-ind", "snap-b", "snap-c", independence="independent"),
     )
     analysis = analyze_sources([a, b, c], rels)
     assert analysis.independent_group_count == 2
@@ -785,18 +729,13 @@ def test_analysis_relations_bridge_to_i1_report_for_e2_and_contradiction() -> No
     snap_map = {s.snapshot_id: s for s in snaps}
 
     good_e2 = Evidence(
-        evidence_id="ev-good-e2",
-        claim_id="c-good",
-        level="E2",
+        evidence_id="ev-good-e2", claim_id="c-good", level="E2",
         snapshot_ids=("snap-rel-live-original", "snap-rel-independent-outlet"),
         independence="independent",
     )
     good_claim = Claim(
-        claim_id="c-good",
-        investigation_id="inv-i4",
-        text="v2.5 activates on 2026-11-15T00:00:00Z",
-        status="corroborated",
-        evidence_ids=("ev-good-e2",),
+        claim_id="c-good", investigation_id="inv-i4", text="v2.5 activates on 2026-11-15",
+        status="corroborated", evidence_ids=("ev-good-e2",),
     )
     report = InvestigationReport(
         report_id="r-good",
@@ -830,23 +769,16 @@ def test_analysis_relations_bridge_to_i1_report_for_e2_and_contradiction() -> No
         f.snapshot for f in _relation_bundle().fixtures if f.snapshot is not None
     )
     e3 = Evidence(
-        evidence_id="ev-e3",
-        claim_id="c-settled",
-        level="E3",
+        evidence_id="ev-e3", claim_id="c-settled", level="E3",
         snapshot_ids=("snap-rel-live-original",),
     )
     e1_critique = Evidence(
-        evidence_id="ev-critique",
-        claim_id="c-settled",
-        level="E1",
+        evidence_id="ev-critique", claim_id="c-settled", level="E1",
         snapshot_ids=("snap-rel-contradiction",),
     )
     settled = Claim(
-        claim_id="c-settled",
-        investigation_id="inv-i4",
-        text="date settled",
-        status="verified",
-        evidence_ids=("ev-e3",),
+        claim_id="c-settled", investigation_id="inv-i4", text="date settled",
+        status="verified", evidence_ids=("ev-e3",),
     )
     with pytest.raises(InvestigationContractError, match="contradictory evidence"):
         InvestigationReport(
@@ -879,21 +811,15 @@ def test_analyze_report_scopes_to_claim_evidence() -> None:
         SourceDescriptor.from_fixture(f) for f in bundle.fixtures if f.snapshot is not None
     ]
     live_ev = Evidence(
-        evidence_id="ev-live",
-        claim_id="c-scope",
-        level="E3",
+        evidence_id="ev-live", claim_id="c-scope", level="E3",
         snapshot_ids=("snap-rel-live-original",),
     )
     outlet_ev = Evidence(
-        evidence_id="ev-outlet",
-        claim_id="c-scope",
-        level="E1",
+        evidence_id="ev-outlet", claim_id="c-scope", level="E1",
         snapshot_ids=("snap-rel-independent-outlet",),
     )
     mirror_ev = Evidence(
-        evidence_id="ev-mirror",
-        claim_id="c-other",
-        level="E3",
+        evidence_id="ev-mirror", claim_id="c-other", level="E3",
         snapshot_ids=("snap-rel-official-mirror",),
     )
     report = bundle.to_report(
@@ -902,18 +828,12 @@ def test_analyze_report_scopes_to_claim_evidence() -> None:
         request=_request(),
         claims=(
             Claim(
-                claim_id="c-scope",
-                investigation_id="inv-i4",
-                text="scoped claim",
-                status="corroborated",
-                evidence_ids=("ev-live", "ev-outlet"),
+                claim_id="c-scope", investigation_id="inv-i4", text="scoped claim",
+                status="corroborated", evidence_ids=("ev-live", "ev-outlet"),
             ),
             Claim(
-                claim_id="c-other",
-                investigation_id="inv-i4",
-                text="other claim",
-                status="verified",
-                evidence_ids=("ev-mirror",),
+                claim_id="c-other", investigation_id="inv-i4", text="other claim",
+                status="verified", evidence_ids=("ev-mirror",),
             ),
         ),
         evidences=(live_ev, outlet_ev, mirror_ev),
@@ -990,13 +910,7 @@ def test_classification_and_group_invariants_enforced() -> None:
         RelationClassification("snap-a", "snap-b", "quote", "independent", "derives_from")
     with pytest.raises(InvestigationRelationError, match="corroborates"):
         RelationClassification("snap-a", "snap-b", "original", "independent", "same_source_group")
-    rel = SourceRelation(
-        relation_id="rel-ab",
-        from_snapshot="snap-a",
-        to_snapshot="snap-b",
-        relation="corroborates",
-        independence="independent",
-    )
+    rel = _rel("rel-ab", "snap-a", "snap-b", independence="independent")
     projected = RelationClassification(
         "snap-a", "snap-b", "original", "independent", "corroborates", "test"
     ).to_source_relation("rel-ab")
@@ -1009,29 +923,9 @@ def test_analysis_rejects_bad_inputs_and_fabricated_summaries() -> None:
     with pytest.raises(InvestigationRelationError, match="duplicate snapshot_id"):
         analyze_sources([a, a])
     with pytest.raises(InvestigationRelationError, match="self-loop"):
-        analyze_sources(
-            [a],
-            (
-                SourceRelation(
-                    relation_id="rel-self",
-                    from_snapshot="snap-a",
-                    to_snapshot="snap-a",
-                    relation="corroborates",
-                ),
-            ),
-        )
+        analyze_sources([a], (_rel("rel-self", "snap-a", "snap-a"),))
     with pytest.raises(InvestigationRelationError, match="unknown snapshot"):
-        analyze_sources(
-            [a],
-            (
-                SourceRelation(
-                    relation_id="rel-dangling",
-                    from_snapshot="snap-a",
-                    to_snapshot="snap-missing",
-                    relation="corroborates",
-                ),
-            ),
-        )
+        analyze_sources([a], (_rel("rel-dangling", "snap-a", "snap-missing"),))
     with pytest.raises(InvestigationRelationError, match="unknown target"):
         analyze_sources([a.with_declaration(kind="update", target="snap-missing")])
     with pytest.raises(InvestigationRelationError, match="unknown anchor_snapshot_id"):
@@ -1075,12 +969,7 @@ def test_auto_relation_id_collision_rejected() -> None:
     digest = hashlib.sha256(b"snap-b\0snap-a").hexdigest()[:24]
     a = _descriptor("snap-a", uri="https://example.invalid/story")
     b = _descriptor("snap-b", uri="https://example.invalid/story?utm_source=x")
-    collision = SourceRelation(
-        relation_id=f"auto-origin-{digest}",
-        from_snapshot="snap-b",
-        to_snapshot="snap-c",
-        relation="corroborates",
-    )
+    collision = _rel(f"auto-origin-{digest}", "snap-b", "snap-c")
     c = _descriptor("snap-c")
     with pytest.raises(InvestigationRelationError, match="relation_id collision"):
         analyze_sources([a, b, c], (collision,))
@@ -1272,13 +1161,7 @@ def test_quote_quota_scopes_to_cited_claim_snapshots() -> None:
     )
     all_desc = (live, outlet, quoted, *other_primaries, *other_singletons)
     assert len(all_desc) == 450
-    rel = SourceRelation(
-        relation_id="rel-outlet-live",
-        from_snapshot="snap-outlet",
-        to_snapshot="snap-live",
-        relation="corroborates",
-        independence="independent",
-    )
+    rel = _rel("rel-outlet-live", "snap-outlet", "snap-live", independence="independent")
     snapshots = tuple(d.snapshot for d in all_desc)
     report = InvestigationReport(
         report_id="r-large",
@@ -1311,6 +1194,98 @@ def test_quote_quota_scopes_to_cited_claim_snapshots() -> None:
         analyze_report(report, descriptors=all_desc)
     with pytest.raises(InvestigationRelationError, match="MAX_QUOTE_SCAN_PAIRS"):
         analyze_report(report, claim_id="c-big", descriptors=all_desc)
+
+
+def test_scoped_quote_scan_includes_uncited_text_carrier_in_active_root() -> None:
+    # N2: uncited original O (with payload) shares a Phase A root with cited
+    # RSS B (no payload/excerpt).  Cited verbatim repost R must still merge
+    # into O/B's root under claim scope, matching unscoped analysis.
+    body = (FIXTURE_DIR / "relation_sources" / "live_original.html").read_bytes()
+    origin = _descriptor(
+        "snap-origin", payload=body, kind="primary", category="live_original",
+        source_id="src-team", uri="https://team.fixture.invalid/notice", excerpt=QUOTE_TEXT,
+    )
+    rss = SourceDescriptor.from_snapshot(
+        _snapshot("snap-rss", kind="tertiary", content=b"<rss>metadata only</rss>")
+    ).with_declaration(kind="syndicated_copy", target="snap-origin")
+    repost = _descriptor("snap-repost", kind="secondary", excerpt=QUOTE_TEXT)
+    ev_r = Evidence(
+        evidence_id="ev-r", claim_id="c-rr", level="E1",
+        snapshot_ids=("snap-rss", "snap-repost"),
+    )
+    report = InvestigationReport(
+        report_id="r-n2", investigation_id="inv-i4", request=_request(),
+        claims=(Claim(
+            claim_id="c-rr", investigation_id="inv-i4", text="t",
+            status="unverified", evidence_ids=("ev-r",),
+        ),),
+        evidences=(ev_r,), snapshots=(origin.snapshot, rss.snapshot, repost.snapshot),
+        generated_at="2026-10-03T01:00:00Z",
+    )
+    scoped = analyze_report(report, claim_id="c-rr", descriptors=(origin, rss, repost))
+    assert scoped.article_count == 2
+    assert scoped.independent_group_count == 1
+    assert scoped.same_origin_copy_count == 1
+    assert scoped.groups[0].snapshot_ids == ("snap-repost", "snap-rss")
+    unscoped = analyze_report(report, descriptors=(origin, rss, repost))
+    assert unscoped.independent_group_count == 1
+    assert unscoped.group_for_snapshot("snap-repost").snapshot_ids == (
+        "snap-origin", "snap-repost", "snap-rss",
+    )
+
+    # Scoped relations feed I1 E2 gate: citing B and R cannot corroborate.
+    fake_e2 = replace(ev_r, level="E2", independence="independent")
+    fake_claim = Claim(
+        claim_id="c-rr", investigation_id="inv-i4", text="t",
+        status="corroborated", evidence_ids=("ev-r",),
+    )
+    with pytest.raises(InvestigationContractError, match="same source group"):
+        InvestigationReport(
+            report_id="r-n2-e2", investigation_id="inv-i4", request=_request(),
+            claims=(fake_claim,), evidences=(fake_e2,),
+            snapshots=(origin.snapshot, rss.snapshot, repost.snapshot),
+            relations=scoped.effective_relations(), generated_at="2026-10-03T01:00:00Z",
+        )
+
+    # Variant R -> B corroborates(independent): fail closed once R joins O/B.
+    fake_ind = _rel("rel-fake-rb", "snap-repost", "snap-rss", independence="independent")
+    with pytest.raises(InvestigationRelationError, match="same-origin snapshots"):
+        analyze_report(replace(report, relations=(fake_ind,)), claim_id="c-rr", descriptors=(origin, rss, repost))
+    with pytest.raises(InvestigationRelationError, match="same-origin snapshots"):
+        analyze_sources((origin, rss, repost), (fake_ind,))
+
+
+def test_quote_comparison_hard_cap_and_mirror_short_circuit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P2: mirrors in one root short-circuit on first hit; actual comparison
+    # budget fails closed when exceeded even if distinct-root quota is tiny.
+    assert MAX_QUOTE_COMPARISONS == 1_000_000
+    body = b"<html>shared verbatim sentence for comparison cap testing</html>"
+    excerpt = "shared verbatim sentence for comparison cap testing"
+    origin = _descriptor("snap-origin", payload=body, kind="primary", excerpt=excerpt)
+    mirrors = tuple(
+        _descriptor(
+            f"snap-m-{i:03d}", payload=body, kind="primary", category="official_mirror",
+            canonical_url="https://snap-origin.fixture.invalid/story", excerpt=excerpt,
+        )
+        for i in range(20)
+    )
+    hitters = tuple(
+        _descriptor(f"snap-h-{i:03d}", kind="secondary", excerpt=excerpt) for i in range(10)
+    )
+    monkeypatch.setattr("trustforge.investigation_relations.MAX_QUOTE_COMPARISONS", 10)
+    assert analyze_sources((origin, *mirrors, *hitters)).origin_group_count == 1
+
+    missers = tuple(
+        _descriptor(
+            f"snap-x-{i:03d}", kind="secondary",
+            excerpt="completely unrelated excerpt text here",
+        )
+        for i in range(10)
+    )
+    with pytest.raises(InvestigationRelationError, match="MAX_QUOTE_COMPARISONS=10"):
+        analyze_sources((origin, *mirrors, *missers))
 
 
 def test_primary_snapshots_never_soft_merge_as_quotes() -> None:
@@ -1445,24 +1420,13 @@ def test_update_bidirectional_classification_and_semantic_anchor() -> None:
 def test_classify_relation_fail_closed_and_symmetric_edges() -> None:
     a = _descriptor("snap-a", payload=b"<p>alpha body text</p>", kind="primary")
     b = _descriptor("snap-b", payload=b"<p>beta body text</p>", kind="secondary")
-    corrob = SourceRelation(
-        relation_id="rel-ab-ind",
-        from_snapshot="snap-b",
-        to_snapshot="snap-a",
-        relation="corroborates",
-        independence="independent",
-    )
+    corrob = _rel("rel-ab-ind", "snap-b", "snap-a", independence="independent")
     quote_decl = b.with_declaration(kind="quote", target="snap-a")
     with pytest.raises(InvestigationRelationError, match="conflicting explicit"):
         classify_relation(quote_decl, a, relations=(corrob,))
 
     ind_decl = b.with_declaration(kind="original", target="snap-a", independence="independent")
-    same_edge = SourceRelation(
-        relation_id="rel-ba-same",
-        from_snapshot="snap-a",
-        to_snapshot="snap-b",
-        relation="same_source_group",
-    )
+    same_edge = _rel("rel-ba-same", "snap-a", "snap-b", "same_source_group")
     with pytest.raises(InvestigationRelationError, match="conflicting explicit"):
         classify_relation(ind_decl, a, relations=(same_edge,))
 
@@ -1492,18 +1456,9 @@ def test_analyze_report_full_origin_equivalence_with_induced_independent_bfs() -
     descriptors = [
         SourceDescriptor.from_fixture(f) for f in bundle.fixtures if f.snapshot is not None
     ]
-    rel_q_a = SourceRelation(
-        relation_id="rel-q-a",
-        from_snapshot="snap-rel-quote",
-        to_snapshot="snap-rel-live-original",
-        relation="derives_from",
-    )
-    rel_b_q = SourceRelation(
-        relation_id="rel-b-q",
-        from_snapshot="snap-rel-independent-outlet",
-        to_snapshot="snap-rel-quote",
-        relation="corroborates",
-        independence="independent",
+    rel_q_a = _rel("rel-q-a", "snap-rel-quote", "snap-rel-live-original", "derives_from")
+    rel_b_q = _rel(
+        "rel-b-q", "snap-rel-independent-outlet", "snap-rel-quote", independence="independent"
     )
     ev_a = Evidence(evidence_id="ev-a", claim_id="c1", level="E3", snapshot_ids=("snap-rel-live-original",))
     ev_b = Evidence(evidence_id="ev-b", claim_id="c1", level="E1", snapshot_ids=("snap-rel-independent-outlet",))
@@ -1537,12 +1492,7 @@ def test_analyze_report_full_origin_equivalence_with_induced_independent_bfs() -
 
     # An uncited mirror M of A contradicting B propagates to A's origin group
     # through full-report equivalence (matching I1's forbidden_group_pairs).
-    rel_m_b = SourceRelation(
-        relation_id="rel-m-b",
-        from_snapshot="snap-rel-official-mirror",
-        to_snapshot="snap-rel-independent-outlet",
-        relation="contradicts",
-    )
+    rel_m_b = _rel("rel-m-b", "snap-rel-official-mirror", "snap-rel-independent-outlet", "contradicts")
     report_m = replace(bundle, relations=(rel_q_a, rel_b_q, rel_m_b)).to_report(
         report_id="r-equiv-m",
         investigation_id="inv-i4",
@@ -1590,26 +1540,9 @@ def test_mutually_contradicting_corroborators_are_symmetric_dispute() -> None:
         b = _descriptor(b_id)
         c = _descriptor(c_id)
         rels = (
-            SourceRelation(
-                relation_id="rel-b-a",
-                from_snapshot=b_id,
-                to_snapshot="snap-anchor",
-                relation="corroborates",
-                independence="independent",
-            ),
-            SourceRelation(
-                relation_id="rel-c-a",
-                from_snapshot=c_id,
-                to_snapshot="snap-anchor",
-                relation="corroborates",
-                independence="independent",
-            ),
-            SourceRelation(
-                relation_id="rel-b-c",
-                from_snapshot=b_id,
-                to_snapshot=c_id,
-                relation="contradicts",
-            ),
+            _rel("rel-b-a", b_id, "snap-anchor", independence="independent"),
+            _rel("rel-c-a", c_id, "snap-anchor", independence="independent"),
+            _rel("rel-b-c", b_id, c_id, "contradicts"),
         )
         analysis = analyze_sources([anchor, b, c], rels)
         assert analysis.independent_group_count == 1
@@ -1627,20 +1560,14 @@ def test_mutually_contradicting_corroborators_are_symmetric_dispute() -> None:
         request=_request(),
         claims=(
             Claim(
-                claim_id="c-ab",
-                investigation_id="inv-i4",
-                text="A and B agree",
-                status="corroborated",
-                evidence_ids=("ev-ab",),
+                claim_id="c-ab", investigation_id="inv-i4", text="A and B agree",
+                status="corroborated", evidence_ids=("ev-ab",),
             ),
         ),
         evidences=(
             Evidence(
-                evidence_id="ev-ab",
-                claim_id="c-ab",
-                level="E2",
-                snapshot_ids=("snap-anchor", b_id),
-                independence="independent",
+                evidence_id="ev-ab", claim_id="c-ab", level="E2",
+                snapshot_ids=("snap-anchor", b_id), independence="independent",
             ),
         ),
         snapshots=snaps,
