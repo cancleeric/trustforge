@@ -522,9 +522,15 @@ _COMPARISON_MULTIPLIER = 2
 
 
 def _narrative_worst_case_max_calls(*, comparison: bool = False) -> int:
-    """單次 `run()` 最多 1 次 narrative 敘事呼叫；comparison 模式
-    （`run_comparison`：A、B 各一次 `run`）乘上 `_COMPARISON_MULTIPLIER`。"""
-    return _COMPARISON_MULTIPLIER if comparison else 1
+    """單次 `run()` 的 narrative 模型呼叫上界（#1446 PENDING-9）。
+
+    `run_agent_pipeline` 的 Step 3（帶溯源行文）與 Step 4（限制複審）共用同一個
+    narrative model，且 `pipeline.run()` 只在開頭預留一次額度（Step 4 無獨立
+    預留），因此單次 `run()` 上界為 2 次；comparison 模式乘上
+    `_COMPARISON_MULTIPLIER`（兩幣各 2 次＝4 次）。
+    """
+    per_run = 2  # Step 3 narrative + Step 4 limitation review
+    return (_COMPARISON_MULTIPLIER if comparison else 1) * per_run
 
 
 def _stance_worst_case_max_calls(*, comparison: bool = False) -> int:
@@ -542,12 +548,21 @@ def _stance_worst_case_max_calls(*, comparison: bool = False) -> int:
 
 
 def _narrative_worst_case_model_id() -> str | None:
+    # 與 `narrative_model_priced()` 的模型來源完全一致（#1446 PENDING-9）。
+    if _agentcore_selected():
+        return agentcore_model_id() or None
     mid = os.getenv("BEDROCK_MODEL_ID")
     return mid if mid else None
 
 
 def _stance_worst_case_model_id() -> str | None:
     # online-stance 實際用的 model 與 `stance_model_priced()` 完全一致。
+    if _agentcore_selected():
+        return (
+            os.getenv("TRUSTFORGE_AGENTCORE_STANCE_MODEL_ID", "").strip()
+            or agentcore_model_id()
+            or None
+        )
     return os.getenv("BEDROCK_HAIKU_MODEL_ID") or _DEFAULT_STANCE_MODEL_ID
 
 

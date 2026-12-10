@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
 import uuid
 from dataclasses import dataclass, field
@@ -751,8 +752,10 @@ class _AgentCoreTransport:
     """Offline-testable transport for AWS Bedrock AgentCore ``invoke_agent_runtime``.
 
     Tests inject ``invoker`` or a mock boto3 ``client`` so no real AWS call is made.
-    Without an injected invoker, ``TRUSTFORGE_AGENTCORE_RUNTIME_ARN`` is mandatory
-    (fail-closed at construction time).
+    Online construction (``require_arn=True``, default) requires
+    ``TRUSTFORGE_AGENTCORE_RUNTIME_ARN`` immediately; offline construction defers
+    the ARN check to an actual online ``invoke()`` so offline/cap-hit runs never
+    crash on a missing ARN (#1446 PENDING-6).
     """
 
     def __init__(
@@ -762,19 +765,24 @@ class _AgentCoreTransport:
         agent_name: str = "trustforge-agent",
         invoker: Callable[..., dict[str, Any]] | None = None,
         client: Any | None = None,
+        require_arn: bool = True,
     ) -> None:
         arn = runtime_arn if runtime_arn is not None else os.environ.get(
             "TRUSTFORGE_AGENTCORE_RUNTIME_ARN", ""
         )
         self.runtime_arn = arn.strip()
-        if not self.runtime_arn and invoker is None:
+        self.agent_name = agent_name
+        self._invoker = invoker
+        self._client = client
+        if require_arn:
+            self._require_runtime_arn()
+
+    def _require_runtime_arn(self) -> None:
+        if not self.runtime_arn and self._invoker is None:
             raise RuntimeError(
                 "TRUSTFORGE_AGENTCORE requires TRUSTFORGE_AGENTCORE_RUNTIME_ARN "
                 "(unsupported configuration without a runtime ARN); use BEDROCK_MODEL_ID"
             )
-        self.agent_name = agent_name
-        self._invoker = invoker
-        self._client = client
 
     def _boto3_client(self) -> Any:
         if self._client is None:
@@ -804,6 +812,11 @@ class _AgentCoreTransport:
                 session_id=session_id,
                 runtime_payload=runtime_payload,
             )
+
+        try:
+            self._require_runtime_arn()
+        except RuntimeError as exc:
+            return {"run_id": "", "status": "failed", "output": {"error": str(exc)}}
 
         runtime_session_id = session_id or str(uuid.uuid4())
         if not 33 <= len(runtime_session_id) <= 256:
@@ -856,37 +869,113 @@ def _agentcore_output_text(output: dict[str, Any]) -> str:
     return json.dumps(output, ensure_ascii=False)
 
 
-def _agentcore_usage_and_cost(
-    output: dict[str, Any], *, fallback_model: str | None
-) -> tuple[ModelUsage, str]:
-    """Extract usage and compute cost via runtime ``cost_usd`` or ``estimate_cost``.
+def _finite_nonnegative_float(value: Any) -> float | None:
+    """Parse a finite ``>= 0`` float; reject bool/NaN/Inf/negative/garbage."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
 
-    A paid response (``input_tokens + output_tokens > 0``) with neither a positive
-    runtime ``cost_usd`` nor a priced model in ``ledger.PRICING`` raises
-    ``ModelProviderError`` — never silently records a paid call as $0.
+
+def _nonnegative_int(value: Any) -> int | None:
+    parsed = _finite_nonnegative_float(value)
+    if parsed is None or not parsed.is_integer():
+        return None
+    return int(parsed)
+
+
+def _conservative_agentcore_call_cost_usd(priced_model: str | None) -> float:
+    """Single-call conservative upper bound using only platform-layer ledger.
+
+    Mirrors ``budget_guard.request_max_cost_usd()`` semantics (explicit valid
+    ``TRUSTFORGE_BEDROCK_REQUEST_MAX_USD`` override wins; otherwise
+    ``max(model worst-case single-call estimate, $0.05 floor)``) without
+    importing the agent-layer ``budget_guard`` module into ``platform``.
     """
     from .ledger import estimate_cost
 
-    raw_usage = output.get("usage") or {}
-    input_tokens = int(raw_usage.get("input_tokens", raw_usage.get("inputTokens", 0)) or 0)
-    output_tokens = int(raw_usage.get("output_tokens", raw_usage.get("outputTokens", 0)) or 0)
-    model = str(output.get("model") or fallback_model or "")
-    cost_usd = float(raw_usage.get("cost_usd", 0.0) or 0.0)
-    if cost_usd <= 0 and (input_tokens + output_tokens) > 0:
-        cost_usd = estimate_cost(model or None, input_tokens, output_tokens)
-        if cost_usd <= 0:
-            raise ModelProviderError(
-                "AgentCore returned token usage without a priced model or cost_usd",
-                category="unknown",
+    raw = os.environ.get("TRUSTFORGE_BEDROCK_REQUEST_MAX_USD")
+    if raw is not None and raw.strip():
+        override = _finite_nonnegative_float(raw)
+        if override is not None:
+            return override
+    wc_in = _nonnegative_int(os.environ.get("TRUSTFORGE_WC_NARRATIVE_INPUT_TOKENS")) or 8000
+    max_out = _nonnegative_int(os.environ.get("BEDROCK_MAX_TOKENS")) or 1024
+    model_est = estimate_cost(priced_model, wc_in, max_out) if priced_model else 0.0
+    return round(max(model_est, 0.05), 6)
+
+
+def _agentcore_usage_and_cost(
+    output: dict[str, Any],
+    *,
+    priced_model: str | None,
+    label_model: str | None = None,
+) -> tuple[ModelUsage, str]:
+    """Validate usage and compute fail-closed cost for a succeeded online call.
+
+    - Pricing always uses the admission-approved ``priced_model`` (never an
+      unregistered remote ``output.model``); if ``output.model`` is also in
+      ``PRICING``, the higher estimated cost wins.
+    - Token counts must be non-negative integers and ``cost_usd`` a finite
+      ``>= 0`` number; invalid fields are ignored and fall back to estimation.
+    - When both runtime ``cost_usd > 0`` and an estimate exist, take ``max``
+      (never sum) so remote under-reporting cannot zero out spend.
+    - A succeeded online call with missing/invalid/zero usage and no positive
+      ``cost_usd`` is unmetered spend: record the conservative request upper
+      bound, never $0 (#1446 PENDING-7).
+    """
+    from .ledger import PRICING, estimate_cost
+
+    raw_usage = output.get("usage") if isinstance(output.get("usage"), dict) else None
+    input_tokens = (
+        _nonnegative_int(raw_usage.get("input_tokens", raw_usage.get("inputTokens")))
+        if raw_usage is not None else None
+    )
+    output_tokens = (
+        _nonnegative_int(raw_usage.get("output_tokens", raw_usage.get("outputTokens")))
+        if raw_usage is not None else None
+    )
+    runtime_cost = (
+        _finite_nonnegative_float(raw_usage.get("cost_usd"))
+        if raw_usage is not None else None
+    )
+    remote_model = output.get("model") if isinstance(output.get("model"), str) else ""
+    label = label_model or remote_model or priced_model or "agentcore/runtime"
+
+    has_valid_tokens = (
+        input_tokens is not None and output_tokens is not None
+        and (input_tokens + output_tokens) > 0
+    )
+    has_runtime_cost = runtime_cost is not None and runtime_cost > 0
+    estimated_cost = 0.0
+    if has_valid_tokens:
+        if priced_model:
+            estimated_cost = estimate_cost(priced_model, input_tokens, output_tokens)
+        if remote_model and remote_model != priced_model and remote_model in PRICING:
+            estimated_cost = max(
+                estimated_cost, estimate_cost(remote_model, input_tokens, output_tokens)
             )
+
+    if not has_valid_tokens and not has_runtime_cost:
+        # Succeeded online invocation with missing/corrupt usage: treat as spent
+        # but unmeasured and charge the conservative per-request upper bound.
+        cost_usd = max(_conservative_agentcore_call_cost_usd(priced_model), estimated_cost)
+    else:
+        cost_usd = max(runtime_cost or 0.0, estimated_cost)
+        if cost_usd <= 0:
+            cost_usd = max(_conservative_agentcore_call_cost_usd(priced_model), estimated_cost)
+
     return (
         ModelUsage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            total_tokens=input_tokens + output_tokens,
+            input_tokens=input_tokens or 0,
+            output_tokens=output_tokens or 0,
+            total_tokens=(input_tokens or 0) + (output_tokens or 0),
             cost_usd=round(cost_usd, 6),
         ),
-        model,
+        label,
     )
 
 
@@ -894,6 +983,12 @@ def _configured_agentcore_model(model_id: str | None) -> str | None:
     if model_id is not None:
         return model_id.strip() or None
     return os.environ.get("TRUSTFORGE_AGENTCORE_MODEL_ID", "").strip() or None
+
+
+def _configured_agentcore_stance_model(model_id: str | None, narrative_model: str | None) -> str | None:
+    if model_id is not None:
+        return model_id.strip() or None
+    return os.environ.get("TRUSTFORGE_AGENTCORE_STANCE_MODEL_ID", "").strip() or narrative_model
 
 
 class AgentCoreLLMAdapter:
@@ -911,17 +1006,20 @@ class AgentCoreLLMAdapter:
         offline: bool = False,
         stance_offline: bool | None = None,
         model_id: str | None = None,
+        stance_model_id: str | None = None,
     ) -> None:
         self._transport = transport or _AgentCoreTransport(
             runtime_arn=runtime_arn,
             agent_name=agent_name,
             invoker=invoker,
             client=client,
+            require_arn=not offline,
         )
         self._session_id = session_id
         self.offline = offline
         self.stance_offline = offline if stance_offline is None else stance_offline
         self.model_id = _configured_agentcore_model(model_id)
+        self.stance_model_id = _configured_agentcore_stance_model(stance_model_id, self.model_id)
         self.last_usage: ModelUsage | None = None
         self.last_model: str | None = None
         self.cost_events: list[dict] = []
@@ -941,7 +1039,7 @@ class AgentCoreLLMAdapter:
         if result.get("status") != "succeeded":
             raise RuntimeError(str((result.get("output") or {}).get("error", "AgentCore failed")))
         output = result.get("output") or {}
-        usage, model = _agentcore_usage_and_cost(output, fallback_model=self.model_id)
+        usage, model = _agentcore_usage_and_cost(output, priced_model=self.model_id)
         self.last_usage = usage
         self.last_model = model or None
         return _agentcore_output_text(output)
@@ -952,6 +1050,7 @@ class AgentCoreLLMAdapter:
         Mirrors ``BedrockClient.classify_stance``: offline/stance_offline or any
         failure fails safe to ``"neutral"`` without raising, while successful
         paid calls accumulate token/cost events for orchestrator harvesting.
+        Pricing uses ``TRUSTFORGE_AGENTCORE_STANCE_MODEL_ID`` when configured.
         """
         if self.stance_offline:
             return "neutral"
@@ -971,7 +1070,9 @@ class AgentCoreLLMAdapter:
             if result.get("status") != "succeeded":
                 return "neutral"
             output = result.get("output") or {}
-            usage, model = _agentcore_usage_and_cost(output, fallback_model=self.model_id)
+            usage, model = _agentcore_usage_and_cost(
+                output, priced_model=self.stance_model_id
+            )
             self.last_usage = usage
             self.last_model = model or None
             self.cost_events.append({
@@ -1012,6 +1113,7 @@ class AgentCoreModelProvider(BaseModelProvider):
             agent_name=agent_name,
             invoker=invoker,
             client=client,
+            require_arn=not offline,
         )
         self._session_id = session_id
         self.offline = offline
@@ -1063,12 +1165,14 @@ class AgentCoreModelProvider(BaseModelProvider):
         if not isinstance(structured, (dict, list)):
             structured = parse_json_text(text) if request.response_format == "json" else None
         usage, response_model = _agentcore_usage_and_cost(
-            output, fallback_model=request.model or self._configured_model_id
+            output,
+            priced_model=self._configured_model_id,
+            label_model=request.model,
         )
         usage = self._track_usage(usage)
         return ModelResponse(
             text=text,
-            model=request.model or response_model or "agentcore/runtime",
+            model=response_model,
             provider=self.provider_id,
             usage=usage,
             structured=structured,
@@ -1079,7 +1183,6 @@ class AgentCoreRuntime(BaseAgentRuntime):
     """AgentCore-backed ``AgentRuntime`` (session / run / tool / trace)."""
 
     runtime_id = "agentcore"
-    offline = False
 
     def __init__(
         self,
@@ -1089,12 +1192,15 @@ class AgentCoreRuntime(BaseAgentRuntime):
         invoker: Callable[..., dict[str, Any]] | None = None,
         client: Any | None = None,
         transport: _AgentCoreTransport | None = None,
+        offline: bool = False,
     ) -> None:
+        self.offline = offline
         self._transport = transport or _AgentCoreTransport(
             runtime_arn=runtime_arn,
             agent_name=agent_name,
             invoker=invoker,
             client=client,
+            require_arn=not offline,
         )
         self._runs: dict[str, RuntimeRun] = {}
         self.traces: list[tuple[str, RuntimeTraceEvent]] = []

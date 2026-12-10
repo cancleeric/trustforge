@@ -352,10 +352,18 @@ def run(coin: str, query: str, qtype: QuestionType,
     # that this run incurred zero model cost.  Exceptions before the observer
     # must retain capacity across cold starts.
     _durable_ledger_commit = False
+    _online_admitted = not llm_offline or not stance_offline
 
     def _observe_ledger_persistence(persisted: bool, cost_usd: float) -> None:
         nonlocal _durable_ledger_commit
-        _durable_ledger_commit = cost_usd <= 0 or persisted
+        if cost_usd > 0:
+            _durable_ledger_commit = persisted
+        else:
+            # A $0 ledger write only proves zero spend for genuinely offline
+            # runs. An online-admitted run that somehow recorded $0 (e.g. an
+            # online call failed or returned unmetered usage) has uncertain
+            # spend and must retain shared DynamoDB capacity (#1446 PENDING-7).
+            _durable_ledger_commit = not _online_admitted
 
     try:
         # Resolve LLM / ModelProvider / AgentRuntime inside try...finally so a

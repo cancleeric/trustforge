@@ -63,6 +63,8 @@ def _clean_provider_env(monkeypatch):
         "BEDROCK_HAIKU_MODEL_ID",
         "TRUSTFORGE_ONLINE_STANCE",
         "TRUSTFORGE_BEDROCK_DAILY_USD_CAP",
+        "TRUSTFORGE_BEDROCK_REQUEST_MAX_USD",
+        "TRUSTFORGE_BUDGET_GUARD_BACKEND",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -697,7 +699,11 @@ def test_agentcore_honors_runtime_cost_usd_and_prices_stance_cost_events(monkeyp
     }]
 
 
-def test_agentcore_paid_usage_without_price_or_cost_usd_raises_model_provider_error():
+def test_agentcore_paid_usage_without_price_or_cost_usd_records_conservative_bound():
+    """PENDING-7 / R2-3: succeeded online call with unpriced/missing usage records
+    the conservative request upper bound (> $0), never raises into a $0 swallow."""
+    from trustforge.ports import _conservative_agentcore_call_cost_usd
+
     def fake_invoker(**_kwargs):
         return {
             "run_id": "x", "status": "succeeded",
@@ -705,9 +711,10 @@ def test_agentcore_paid_usage_without_price_or_cost_usd_raises_model_provider_er
         }
 
     provider = AgentCoreModelProvider(invoker=fake_invoker, model_id="unpriced-model")
-    with pytest.raises(ModelProviderError, match="without a priced model"):
-        provider.complete(ModelRequest(system="s", prompt="p"))
-    assert provider.usage(cumulative=True).cost_usd == 0.0
+    resp = provider.complete(ModelRequest(system="s", prompt="p"))
+    assert resp.usage.cost_usd == pytest.approx(_conservative_agentcore_call_cost_usd("unpriced-model"))
+    assert resp.usage.cost_usd >= 0.05
+    assert provider.usage(cumulative=True).cost_usd > 0
 
 
 def test_resolver_failure_releases_budget_reservation_across_repeated_runs(monkeypatch):
@@ -964,3 +971,315 @@ def test_agentcore_online_stance_wiring_harvests_real_cost_and_keeps_narrative_f
     narrative = ps.model.complete(ModelRequest(system="s", prompt="p"))
     assert narrative.usage.cost_usd == 0.0
     assert narrative.usage.total_tokens == 0
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 7. CISO / adversarial round 2: offline ARN deferral, pricing integrity, worst-case
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_agentcore_missing_arn_offline_and_cap_hit_still_return_offline_report(monkeypatch):
+    """PENDING-6: TRUSTFORGE_AGENTCORE=1 without ARN must not crash offline or cap-hit runs."""
+    from trustforge.budget_guard import _RESERVATION
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.delenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", raising=False)
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
+    monkeypatch.setattr(pl, "collect", lambda *a, **kw: _docs())
+
+    # 1) Bare offline=True run succeeds with $0.
+    report_off, _ev, log_off = pl.run(
+        "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,
+        offline=True, run_scope_id="phase2-ac-no-arn-offline",
+    )
+    assert report_off.coin == "BTC"
+    assert all(c["cost_usd"] == 0.0 for c in _cost_events(log_off))
+
+    # 2) Cap-hit forced offline in bedrock mode also succeeds without ARN.
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: True)
+    report_cap, _ev2, log_cap = pl.run(
+        "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,
+        data_mode="live", llm_mode="bedrock", run_scope_id="phase2-ac-no-arn-cap",
+    )
+    assert report_cap.coin == "BTC"
+    assert any("今日 Bedrock 預算已達上限" in s for s in report_cap.limits)
+    assert _RESERVATION._reserved == pytest.approx(0.0)
+
+    # 3) resolve_providers(offline=True) succeeds, but a real online invoke still fails closed.
+    ps = resolve_providers(offline=True)
+    with pytest.raises(RuntimeError, match="TRUSTFORGE_AGENTCORE_RUNTIME_ARN"):
+        AgentCoreModelProvider(
+            transport=ps.llm.transport, offline=False
+        ).complete(ModelRequest(system="s", prompt="p"))
+
+
+def test_agentcore_pricing_ignores_unregistered_remote_model_and_takes_higher_priced_rate(monkeypatch):
+    """PENDING-7 / R2-1: remote output.model never zeroes pricing; registered higher rate wins."""
+    sonnet_priced = "us.anthropic.claude-sonnet-4-6"  # (3.0, 15.0) per 1M
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", sonnet_priced)
+
+    # Remote returns unprefixed/unregistered model id → must still price via configured model.
+    def unregistered_remote(**_kwargs):
+        return {
+            "run_id": "r1", "status": "succeeded",
+            "output": {
+                "completion": "ok",
+                "model": "anthropic.claude-sonnet-4-6",  # NOT in PRICING
+                "usage": {"input_tokens": 1000, "output_tokens": 100},
+            },
+        }
+
+    provider = AgentCoreModelProvider(invoker=unregistered_remote)
+    resp = provider.complete(ModelRequest(system="s", prompt="p"))
+    assert resp.usage.cost_usd == pytest.approx(0.0045)  # 1000*3/1M + 100*15/1M
+
+    # Remote returns a *different registered* pricier model → take the higher estimate.
+    def pricier_remote(**_kwargs):
+        return {
+            "run_id": "r2", "status": "succeeded",
+            "output": {
+                "completion": "ok",
+                "model": "apac.anthropic.claude-sonnet-4-6",
+                "usage": {"input_tokens": 1000, "output_tokens": 100, "cost_usd": 0.001},
+            },
+        }
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)  # haiku (1.0, 5.0)
+    provider2 = AgentCoreModelProvider(invoker=pricier_remote)
+    resp2 = provider2.complete(ModelRequest(system="s", prompt="p"))
+    assert resp2.usage.cost_usd == pytest.approx(0.0045)
+
+
+@pytest.mark.parametrize("bad_cost", [float("nan"), float("inf"), -0.5, "not-a-number", True])
+@pytest.mark.parametrize("bad_tokens", [float("nan"), -10, "garbage"])
+def test_agentcore_usage_numeric_validation_rejects_nan_inf_negative_and_garbage(bad_cost, bad_tokens):
+    """PENDING-7 / R2-2: NaN/Inf/negative/non-numeric usage never poisons the ledger."""
+    def fake_invoker(**_kwargs):
+        return {
+            "run_id": "r", "status": "succeeded",
+            "output": {
+                "completion": "ok",
+                "usage": {
+                    "input_tokens": bad_tokens,
+                    "output_tokens": 20,
+                    "cost_usd": bad_cost,
+                },
+            },
+        }
+
+    provider = AgentCoreModelProvider(invoker=fake_invoker, model_id=_PRICED_MODEL)
+    resp = provider.complete(ModelRequest(system="s", prompt="p"))
+    assert resp.usage.input_tokens == 0
+    assert resp.usage.cost_usd > 0
+    assert resp.usage.cost_usd == pytest.approx(resp.usage.cost_usd)
+    assert resp.usage.cost_usd != float("inf")
+
+
+def test_agentcore_runtime_cost_and_estimate_take_max_not_sum():
+    """PENDING-7 / R2-2: max(runtime_cost, estimated_cost), never sum nor under-report."""
+    def make_invoker(cost):
+        def _invoke(**_kwargs):
+            return {
+                "run_id": "r", "status": "succeeded",
+                "output": {
+                    "completion": "ok",
+                    "usage": {"input_tokens": 200, "output_tokens": 50, "cost_usd": cost},
+                },
+            }
+        return _invoke
+
+    estimated = 200 * 1.0 / 1e6 + 50 * 5.0 / 1e6  # 0.00045
+    higher = AgentCoreModelProvider(invoker=make_invoker(0.01), model_id=_PRICED_MODEL)
+    assert higher.complete(ModelRequest(system="s", prompt="p")).usage.cost_usd == pytest.approx(0.01)
+
+    lower = AgentCoreModelProvider(invoker=make_invoker(0.0001), model_id=_PRICED_MODEL)
+    assert lower.complete(ModelRequest(system="s", prompt="p")).usage.cost_usd == pytest.approx(estimated)
+
+
+def test_agentcore_missing_usage_records_upper_bound_and_online_zero_ledger_retains_reservation(monkeypatch):
+    """PENDING-7 / R2-3: succeeded online call without usage records upper bound;
+    online-admitted $0 observer callback retains shared DynamoDB reservation."""
+    from trustforge.budget_guard import _RESERVATION
+    from trustforge.ports import _conservative_agentcore_call_cost_usd
+
+    # 1) Succeeded AgentCore response with NO usage at all → conservative upper bound.
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
+    monkeypatch.setattr(pl, "collect", lambda *a, **kw: _docs())
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+
+    real_resolve = pl.resolve_providers
+    monkeypatch.setattr(
+        pl, "resolve_providers",
+        lambda **kw: real_resolve(
+            **kw,
+            agentcore_invoker=lambda **k: {
+                "run_id": "r", "status": "succeeded", "output": {"completion": "no usage"},
+            },
+        ),
+    )
+    _report, _ev, log = pl.run(
+        "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,
+        data_mode="sample", llm_mode="bedrock", run_scope_id="phase2-ac-no-usage",
+    )
+    costs = [c for c in _cost_events(log) if c["cost_usd"] > 0]
+    assert costs and all(
+        c["cost_usd"] == pytest.approx(_conservative_agentcore_call_cost_usd(_PRICED_MODEL))
+        for c in costs
+    )
+    assert _RESERVATION._reserved == pytest.approx(0.0)
+
+    # 2) DynamoDB shared reservation: online-admitted run with $0 observer → retained.
+    monkeypatch.setenv("TRUSTFORGE_BUDGET_GUARD_BACKEND", "dynamodb")
+    retained: list[float] = []
+    released: list[float] = []
+    monkeypatch.setattr(pl, "try_reserve_request_budget", lambda: 0.05)
+    monkeypatch.setattr(pl, "mark_reservation_accounting_uncertain", retained.append)
+    monkeypatch.setattr(pl, "release_request_budget", released.append)
+
+    def zero_cost_pipeline(*args, ledger_persistence_observer=None, **kwargs):
+        ledger_persistence_observer(True, 0.0)
+        return type("R", (), {"limits": []})(), []
+
+    monkeypatch.setattr(pl, "run_agent_pipeline", zero_cost_pipeline)
+    pl.run(
+        "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,
+        data_mode="sample", llm_mode="bedrock", run_scope_id="phase2-online-zero-retain",
+    )
+    assert retained == [0.05]
+    assert released == []
+
+
+def test_agentcore_stance_model_id_env_end_to_end_billing(monkeypatch):
+    """PENDING-8: only TRUSTFORGE_AGENTCORE_STANCE_MODEL_ID set → online-stance bills at that rate."""
+    from trustforge.agent.orchestrator import _harvest_stance_cost_events
+    from trustforge.pipeline import _client_from_llm_provider
+    from trustforge.trust.scoring import build_stance_fn
+
+    sonnet = "apac.anthropic.claude-sonnet-4-6"  # (3.0, 15.0)
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    monkeypatch.delenv("TRUSTFORGE_AGENTCORE_MODEL_ID", raising=False)
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_STANCE_MODEL_ID", sonnet)
+    monkeypatch.setenv("TRUSTFORGE_ONLINE_STANCE", "1")
+
+    # Real pricing gate admits stance with only STANCE_MODEL_ID configured.
+    from trustforge.budget_guard import online_stance_requested, stance_model_priced
+    assert online_stance_requested() is True
+    assert stance_model_priced() is True
+
+    ps = resolve_providers(
+        offline=True,
+        stance_offline=False,
+        agentcore_invoker=lambda **k: {
+            "run_id": "s", "status": "succeeded",
+            "output": {
+                "label": "contradiction",
+                "usage": {"input_tokens": 100, "output_tokens": 20},
+            },
+        },
+    )
+    client = _client_from_llm_provider(ps.llm, offline=True, stance_offline=False)
+    stance_fn = build_stance_fn(stance_client=client)
+    assert stance_fn("ZQXW 強勁看漲突破", "ZQXW 沉重看跌崩盤") == "contradiction"
+
+    log = ExecutionLog()
+    _harvest_stance_cost_events(client, log)
+    costs = [c for c in _cost_events(log) if c["model"] == sonnet]
+    assert len(costs) == 1
+    assert costs[0]["cost_usd"] == pytest.approx(100 * 3.0 / 1e6 + 20 * 15.0 / 1e6)
+
+
+def test_agentcore_sonnet_concurrent_reservation_rejects_over_cap(monkeypatch):
+    """PENDING-9: AgentCore Sonnet worst-case reservation includes 2 narrative calls;
+    concurrent requests beyond daily cap are rejected."""
+    import threading
+
+    from trustforge import budget_guard
+    from trustforge.budget_guard import _RESERVATION
+
+    sonnet = "apac.anthropic.claude-sonnet-4-6"
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", sonnet)
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_STANCE_MODEL_ID", _PRICED_MODEL)
+    monkeypatch.delenv("TRUSTFORGE_WC_STANCE_MAX_CALLS", raising=False)
+
+    assert budget_guard._narrative_worst_case_model_id() == sonnet
+    assert budget_guard._stance_worst_case_model_id() == _PRICED_MODEL
+    assert budget_guard._narrative_worst_case_max_calls(comparison=False) == 2
+    assert budget_guard._narrative_worst_case_max_calls(comparison=True) == 4
+
+    from trustforge.ledger import estimate_cost
+    expected = (
+        2 * estimate_cost(sonnet, budget_guard._NARRATIVE_WORST_CASE_INPUT_TOKENS, 1024)
+        + budget_guard._stance_worst_case_max_calls(comparison=False)
+        * estimate_cost(_PRICED_MODEL, budget_guard._STANCE_WORST_CASE_INPUT_TOKENS, 128)
+    )
+    per_req = budget_guard.request_max_cost_usd()
+    assert per_req == pytest.approx(expected)
+
+    # Cap allows exactly 2 concurrent in-flight requests.
+    monkeypatch.setenv("TRUSTFORGE_BEDROCK_DAILY_USD_CAP", str(per_req * 2.5))
+    monkeypatch.setattr(pl, "collect", lambda *a, **kw: _docs())
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+
+    n_threads = 6
+    barrier = threading.Barrier(n_threads)
+    release_gate = threading.Barrier(n_threads)
+    admitted: list[bool] = []
+    lock = threading.Lock()
+
+    def fake_pipeline(*args, ledger_persistence_observer=None, **kwargs):
+        offline = kwargs["client"].offline
+        release_gate.wait(timeout=10)
+        if ledger_persistence_observer is not None:
+            ledger_persistence_observer(True, 0.0)
+        with lock:
+            admitted.append(not offline)
+        return type("R", (), {"limits": []})(), []
+
+    real_resolve = pl.resolve_providers
+    monkeypatch.setattr(pl, "run_agent_pipeline", fake_pipeline)
+    monkeypatch.setattr(
+        pl, "resolve_providers",
+        lambda **kw: real_resolve(**kw, agentcore_invoker=lambda **k: {}),
+    )
+
+    def worker():
+        barrier.wait()
+        pl.run(
+            "BTC", "分析 BTC", QuestionType.MULTI_SOURCE,
+            data_mode="sample", llm_mode="bedrock", run_scope_id="phase2-ac-conc",
+        )
+
+    threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+
+    assert admitted.count(True) == 2
+    assert admitted.count(False) == 4
+    assert _RESERVATION._reserved == pytest.approx(0.0)
+
+
+def test_web_live_gate_aligns_with_agentcore_model_and_arn(monkeypatch):
+    """CISO observation: Web _bedrock_allowed_resolved supports pure AgentCore env."""
+    from trustforge import web
+
+    monkeypatch.delenv("BEDROCK_MODEL_ID", raising=False)
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.delenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", raising=False)
+    monkeypatch.delenv("TRUSTFORGE_AGENTCORE_MODEL_ID", raising=False)
+
+    assert web._bedrock_allowed_resolved() == (False, "env")
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    assert web._bedrock_allowed_resolved() == (False, "env")
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
+    assert web._bedrock_allowed_resolved() == (True, "env")
+
+    cfg = type("Cfg", (), {"bedrock_enabled": False})()
+    assert web._bedrock_allowed_resolved(cfg=cfg) == (False, "config")
