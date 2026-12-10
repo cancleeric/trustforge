@@ -21,12 +21,17 @@ Category               Retrieval            Availability     Snapshot     Standa
 Design rules:
 - Every captured fixture binds its I1 ``SourceSnapshot`` to local payload bytes
   via ``sha256:<64 hex>`` and verifies that ``snapshot.excerpt`` occurs verbatim
-  in the payload.  Official mirrors and faithful archive captures of a primary
-  document carry the same ``content_sha256`` as the live original.
+  in the payload.  Official mirrors and primary archive captures must reference
+  a ``live_original`` in the bundle via ``canonical_url`` and match its exact
+  ``content_sha256`` (modified/toolbar-injected archives must be ``secondary``).
+- Same-origin groups never rely on caller-supplied ``relations``: canonical URL
+  resolution (transitive) and shared ``content_sha256`` deterministically bind
+  mirrors, archives, index entries, and quotations to their ``live_original``.
+  Independent ``corroborates`` edges inside one origin group are rejected, and
+  :meth:`FixtureBundle.to_report` auto-supplements missing ``derives_from``
+  (``same_entity``) relations so I1 union-find always rejects same-origin E2.
 - A single fixture never declares ``E2`` (needs >=2 independent source groups)
-  or ``E4`` (needs an independently reproduced artifact digest).  Mirrors,
-  archives, and quotations share the original's origin group (same_entity /
-  derives_from) and therefore never corroborate the original as independent.
+  or ``E4`` (needs an independently reproduced artifact digest).
 - Purity: all dataclasses, validators, evidence/report builders, and canonical
   serialization are pure functions with no clock, randomness, or IO.  File
   reading is confined exclusively to :func:`load_fixture_bundle`; no network
@@ -36,6 +41,7 @@ Design rules:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 from dataclasses import dataclass, field, replace
@@ -97,9 +103,11 @@ _MAX_PAYLOAD_BYTES = 1_048_576  # 1 MiB per captured payload
 _MAX_BUNDLE_BYTES = 4_194_304  # 4 MiB manifest
 _MAX_COLLECTION_ITEMS = 10_000
 
-_SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
-_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_ISO_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+_SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z", re.ASCII)
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z", re.ASCII)
+_ISO_UTC = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z", re.ASCII
+)
 _URL = re.compile(
     r"https?://"
     r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)"
@@ -184,11 +192,22 @@ def _check_iso(name: str, value: Any) -> str:
     return value
 
 
+def _check_utf8(name: str, value: str, *, max_bytes: int) -> None:
+    """Bound UTF-8 size and reject lone surrogates as fixture errors."""
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise InvestigationFixtureError(
+            f"{name} contains unpaired Unicode surrogates"
+        ) from exc
+    if len(encoded) > max_bytes:
+        raise InvestigationFixtureError(f"{name} exceeds {max_bytes} bytes")
+
+
 def _check_text(name: str, value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise InvestigationFixtureError(f"{name} must be a non-empty string")
-    if len(value.encode("utf-8")) > 4096:
-        raise InvestigationFixtureError(f"{name} exceeds 4096 bytes")
+    _check_utf8(name, value, max_bytes=4096)
     return value
 
 
@@ -228,15 +247,23 @@ def validate_source_url(url: Any, *, field_name: str = "url") -> str:
     credentials, whitespace/control characters, malformed hosts, and out-of-range
     ports.  URLs are compared verbatim so fixture canonical bytes stay stable.
     """
-    if not isinstance(url, str) or not url or len(url.encode("utf-8")) > _MAX_URL_BYTES:
+    if not isinstance(url, str) or not url:
         raise InvestigationFixtureError(f"{field_name} must be a 1-{_MAX_URL_BYTES} byte URL")
+    _check_utf8(field_name, url, max_bytes=_MAX_URL_BYTES)
     if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
         raise InvestigationFixtureError(f"{field_name} contains whitespace or control characters")
     match = _URL.match(url)
     if match is None:
         raise InvestigationFixtureError(f"{field_name} must be an absolute http(s) URL: {url!r}")
     host = match.group("host")
-    if not host.startswith("["):
+    if host.startswith("["):
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError as exc:
+            raise InvestigationFixtureError(
+                f"{field_name} has an invalid IPv6 host: {url!r}"
+            ) from exc
+    else:
         labels = host.split(".")
         if len(host) > 253 or any(
             not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
@@ -257,8 +284,9 @@ def sha256_digest(payload: bytes) -> str:
 
 
 def _check_content_path(value: Any) -> str:
-    if not isinstance(value, str) or not value or len(value.encode("utf-8")) > _MAX_PATH_BYTES:
+    if not isinstance(value, str) or not value:
         raise InvestigationFixtureError("content_file must be a non-empty relative POSIX path")
+    _check_utf8("content_file", value, max_bytes=_MAX_PATH_BYTES)
     if "\\" in value or any(ord(ch) < 0x20 for ch in value):
         raise InvestigationFixtureError(f"unsafe content_file path: {value!r}")
     parts = value.split("/")
@@ -267,6 +295,19 @@ def _check_content_path(value: Any) -> str:
             f"content_file must stay inside the bundle directory: {value!r}"
         )
     return value
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise InvestigationFixtureError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_non_finite(value: str) -> Any:
+    raise InvestigationFixtureError(f"non-finite JSON number is not allowed: {value}")
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +503,7 @@ class SourceFixture:
                 f"payload sha256 mismatch for {self.fixture_id}: "
                 f"expected {self.content_sha256}, got {actual}"
             )
+        _check_utf8("snapshot.excerpt", self.snapshot.excerpt, max_bytes=4096)
         if self.snapshot.excerpt.encode("utf-8") not in payload:
             raise InvestigationFixtureError(
                 f"snapshot excerpt for {self.fixture_id} does not occur verbatim in payload"
@@ -483,21 +525,29 @@ class SourceFixture:
         E1/E3 require the payload to have been hash-verified first so callers
         cannot mint sourced evidence from unverified metadata.
         """
-        if self.snapshot is None:
-            return Evidence(evidence_id=evidence_id, claim_id=claim_id, level="E0", note=note)
-        if not self.has_verified_payload:
+        if self.snapshot is not None and not self.has_verified_payload:
             raise InvestigationFixtureError(
                 f"fixture {self.fixture_id} payload must be loaded and verified "
                 "before building evidence"
             )
-        evidence = Evidence(
-            evidence_id=evidence_id,
-            claim_id=claim_id,
-            level=self.evidence_level,
-            snapshot_ids=(self.snapshot.snapshot_id,),
-            note=note,
-        )
-        evidence.validate_against_snapshots({self.snapshot.snapshot_id: self.snapshot})
+        try:
+            evidence = Evidence(
+                evidence_id=evidence_id,
+                claim_id=claim_id,
+                level=self.evidence_level,
+                snapshot_ids=(
+                    (self.snapshot.snapshot_id,) if self.snapshot is not None else ()
+                ),
+                note=note,
+            )
+            if self.snapshot is not None:
+                evidence.validate_against_snapshots(
+                    {self.snapshot.snapshot_id: self.snapshot}
+                )
+        except (InvestigationContractError, UnicodeEncodeError) as exc:
+            raise InvestigationFixtureError(
+                f"fixture {self.fixture_id} cannot build valid evidence: {exc}"
+            ) from exc
         return evidence
 
     def to_dict(self) -> dict[str, Any]:
@@ -526,6 +576,11 @@ class SourceFixture:
         if snapshot_data is not None and not isinstance(snapshot_data, Mapping):
             raise InvestigationFixtureError("snapshot must be a JSON object or null")
         try:
+            snapshot = (
+                SourceSnapshot.from_dict(snapshot_data)
+                if snapshot_data is not None
+                else None
+            )
             return cls(
                 fixture_id=data["fixture_id"],
                 category=data["category"],
@@ -541,14 +596,16 @@ class SourceFixture:
                 content_sha256=data.get("content_sha256", ""),
                 archived_at=data.get("archived_at", ""),
                 failure_reason=data.get("failure_reason", ""),
-                snapshot=(
-                    SourceSnapshot.from_dict(snapshot_data)
-                    if snapshot_data is not None
-                    else None
-                ),
+                snapshot=snapshot,
             )
+        except InvestigationFixtureError:
+            raise
         except KeyError as exc:
             raise InvestigationFixtureError(f"SourceFixture missing field {exc}") from exc
+        except (InvestigationContractError, UnicodeEncodeError) as exc:
+            raise InvestigationFixtureError(
+                f"SourceFixture has an invalid nested snapshot or field: {exc}"
+            ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -615,6 +672,190 @@ class FixtureBundle:
                         f"relation {relation.relation_id} references unknown snapshot {endpoint!r}"
                     )
 
+        self._validate_origin_constraints()
+
+    def _derived_origin_links(self) -> tuple[tuple[str, str], ...]:
+        """Deterministic ``(derived_snapshot_id, live_snapshot_id)`` pairs.
+
+        Non-live fixtures are same-origin with a ``live_original`` when their
+        ``canonical_url`` resolves (directly or transitively) to that live
+        original's ``requested_url``, or when they share its ``content_sha256``.
+        Multiple captures of one live URL also share one origin component;
+        distinct live URLs never merge merely by hash.  Component roots are
+        chosen by smallest ``fixture_id`` so results never depend on input order.
+        """
+        captured = [f for f in self.fixtures if f.snapshot is not None]
+        parent = {f.fixture_id: f.fixture_id for f in captured}
+
+        def _find(fid: str) -> str:
+            root = fid
+            while parent[root] != root:
+                root = parent[root]
+            while parent[fid] != root:
+                parent[fid], fid = root, parent[fid]
+            return root
+
+        def _union(left: str, right: str) -> None:
+            ra, rb = _find(left), _find(right)
+            if ra == rb:
+                return
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+        by_url: dict[str, list[str]] = {}
+        by_hash: dict[str, list[str]] = {}
+        for fixture in captured:
+            by_url.setdefault(fixture.requested_url, []).append(fixture.fixture_id)
+            by_hash.setdefault(fixture.content_sha256, []).append(fixture.fixture_id)
+
+        for fixture in captured:
+            if fixture.category == "live_original":
+                for other_id in by_url.get(fixture.requested_url, ()):
+                    _union(fixture.fixture_id, other_id)
+                continue
+            targets = [
+                *by_url.get(fixture.canonical_url, ()),
+                *by_hash.get(fixture.content_sha256, ()),
+            ]
+            for target_id in targets:
+                _union(fixture.fixture_id, target_id)
+
+        lives_by_root: dict[str, list[SourceFixture]] = {}
+        for fixture in captured:
+            if fixture.category == "live_original":
+                lives_by_root.setdefault(_find(fixture.fixture_id), []).append(fixture)
+
+        links: list[tuple[str, str]] = []
+        for fixture in captured:
+            if fixture.category == "live_original" or fixture.snapshot is None:
+                continue
+            candidates = lives_by_root.get(_find(fixture.fixture_id))
+            if candidates:
+                root_live = min(candidates, key=lambda item: item.fixture_id)
+                links.append((fixture.snapshot.snapshot_id, root_live.snapshot.snapshot_id))
+        return tuple(sorted(links))
+
+    def _validate_origin_constraints(self) -> None:
+        """Enforce mirror/primary-archive attribution and same-origin honesty."""
+        captured = [f for f in self.fixtures if f.snapshot is not None]
+        live_fixtures = [f for f in captured if f.category == "live_original"]
+        live_by_url: dict[str, list[SourceFixture]] = {}
+        for live in live_fixtures:
+            live_by_url.setdefault(live.requested_url, []).append(live)
+
+        for fixture in captured:
+            is_primary_archive = (
+                fixture.category == "archive_snapshot"
+                and fixture.snapshot is not None
+                and fixture.snapshot.kind == "primary"
+            )
+            if fixture.category != "official_mirror" and not is_primary_archive:
+                continue
+            candidates = live_by_url.get(fixture.canonical_url, [])
+            if not candidates:
+                raise InvestigationFixtureError(
+                    f"{fixture.category} {fixture.fixture_id} canonical_url must match "
+                    "a live_original.requested_url in the same bundle"
+                )
+            if not any(
+                live.content_sha256 == fixture.content_sha256 for live in candidates
+            ):
+                raise InvestigationFixtureError(
+                    f"{fixture.category} {fixture.fixture_id} content_sha256 must equal "
+                    "the referenced live_original; modified archives must use "
+                    "kind='secondary' (E1), not primary/E3"
+                )
+
+        # Union-find over deterministic links + explicit same-origin signals,
+        # mirroring I1's group semantics (same_group/derives_from/same_entity/source_id).
+        by_fixture_id = {f.fixture_id: f for f in captured}
+        snap_to_fixture = {
+            f.snapshot.snapshot_id: f.fixture_id
+            for f in captured
+            if f.snapshot is not None
+        }
+        parent = {fid: fid for fid in by_fixture_id}
+
+        def _find(fid: str) -> str:
+            while parent[fid] != fid:
+                parent[fid] = parent[parent[fid]]
+                fid = parent[fid]
+            return fid
+
+        def _union(left: str, right: str) -> None:
+            parent[_find(left)] = _find(right)
+
+        for derived_sid, live_sid in self._derived_origin_links():
+            _union(snap_to_fixture[derived_sid], snap_to_fixture[live_sid])
+        by_source: dict[str, list[str]] = {}
+        for fixture in captured:
+            if fixture.snapshot is not None:
+                by_source.setdefault(fixture.snapshot.source_id, []).append(fixture.fixture_id)
+        for members in by_source.values():
+            for other in members[1:]:
+                _union(members[0], other)
+        for relation in self.relations:
+            if (
+                relation.relation in {"same_source_group", "derives_from"}
+                or relation.independence == "same_entity"
+            ):
+                _union(
+                    snap_to_fixture[relation.from_snapshot],
+                    snap_to_fixture[relation.to_snapshot],
+                )
+        for relation in self.relations:
+            if relation.relation == "corroborates" and relation.independence == "independent":
+                left = snap_to_fixture[relation.from_snapshot]
+                right = snap_to_fixture[relation.to_snapshot]
+                if _find(left) == _find(right):
+                    raise InvestigationFixtureError(
+                        f"relation {relation.relation_id} declares independent corroboration "
+                        f"between same-origin snapshots {relation.from_snapshot} and "
+                        f"{relation.to_snapshot}"
+                    )
+
+    def effective_relations(self) -> tuple[SourceRelation, ...]:
+        """Declared relations plus auto-derived same-origin ``derives_from`` links.
+
+        Callers assembling I1 reports manually must use this instead of raw
+        ``self.relations`` so omitted relations cannot bypass origin grouping.
+        """
+        covered_pairs = {
+            frozenset((r.from_snapshot, r.to_snapshot))
+            for r in self.relations
+            if r.relation in {"same_source_group", "derives_from"}
+            or r.independence == "same_entity"
+        }
+        used_ids = {r.relation_id for r in self.relations}
+        supplemented = list(self.relations)
+        for derived_sid, live_sid in self._derived_origin_links():
+            pair = frozenset((derived_sid, live_sid))
+            if pair in covered_pairs:
+                continue
+            digest = hashlib.sha256(
+                f"{derived_sid}\0{live_sid}".encode("utf-8")
+            ).hexdigest()
+            relation_id = f"auto-origin-{digest}"
+            if relation_id in used_ids:
+                raise InvestigationFixtureError(
+                    f"auto-derived relation_id collision for {derived_sid} -> {live_sid}"
+                )
+            used_ids.add(relation_id)
+            covered_pairs.add(pair)
+            supplemented.append(
+                SourceRelation(
+                    relation_id=relation_id,
+                    from_snapshot=derived_sid,
+                    to_snapshot=live_sid,
+                    relation="derives_from",
+                    independence="same_entity",
+                    note="auto-derived same-origin constraint (canonical_url or content_sha256)",
+                )
+            )
+        return tuple(sorted(supplemented, key=lambda r: r.relation_id))
+
     @property
     def covered_categories(self) -> frozenset[str]:
         return frozenset(f.category for f in self.fixtures)
@@ -650,7 +891,11 @@ class FixtureBundle:
         return tuple(f for f in self.fixtures if f.category == category)
 
     def available_fixtures(self) -> tuple[SourceFixture, ...]:
-        """Fixtures whose captured payloads have been loaded and hash-verified."""
+        """Hash-verified captured fixtures in deterministic recovery order.
+
+        Includes ``metadata_only`` index snapshots (RSS/search) alongside
+        full-content captures; excludes ``unresolved_source`` entries.
+        """
         return tuple(f for f in self.recovery_candidates() if f.has_verified_payload)
 
     def recovery_candidates(self) -> tuple[SourceFixture, ...]:
@@ -706,19 +951,28 @@ class FixtureBundle:
             artifact_digests, (list, tuple)
         ):
             raise InvestigationFixtureError("artifact_digests must be a sequence of strings")
-        return InvestigationReport(
-            report_id=report_id,
-            investigation_id=investigation_id,
-            request=request,
-            claims=tuple(claims),
-            evidences=tuple(evidences),
-            snapshots=tuple(
-                f.snapshot for f in self.fixtures if f.snapshot is not None
-            ),
-            relations=self.relations,
-            artifact_digests=tuple(artifact_digests),
-            generated_at=generated_at,
-        )
+        try:
+            return InvestigationReport(
+                report_id=report_id,
+                investigation_id=investigation_id,
+                request=request,
+                claims=tuple(claims),
+                evidences=tuple(evidences),
+                snapshots=tuple(
+                    f.snapshot
+                    for f in self.recovery_candidates()
+                    if f.snapshot is not None
+                ),
+                relations=self.effective_relations(),
+                artifact_digests=tuple(artifact_digests),
+                generated_at=generated_at,
+            )
+        except InvestigationFixtureError:
+            raise
+        except (InvestigationContractError, UnicodeEncodeError) as exc:
+            raise InvestigationFixtureError(
+                f"bundle {self.bundle_id} cannot assemble a valid report: {exc}"
+            ) from exc
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -726,12 +980,21 @@ class FixtureBundle:
             "bundle_id": self.bundle_id,
             "description": self.description,
             "created_at": self.created_at,
-            "fixtures": [f.to_dict() for f in self.fixtures],
-            "relations": [r.to_dict() for r in self.relations],
+            "fixtures": [
+                f.to_dict() for f in sorted(self.fixtures, key=lambda f: f.fixture_id)
+            ],
+            "relations": [
+                r.to_dict() for r in sorted(self.relations, key=lambda r: r.relation_id)
+            ],
         }
 
     def to_canonical_bytes(self) -> bytes:
-        return canonical_json_bytes(self.to_dict())
+        try:
+            return canonical_json_bytes(self.to_dict())
+        except (InvestigationContractError, UnicodeEncodeError) as exc:
+            raise InvestigationFixtureError(
+                f"bundle {self.bundle_id} is not canonically serializable: {exc}"
+            ) from exc
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "FixtureBundle":
@@ -753,16 +1016,34 @@ class FixtureBundle:
                 fixtures=tuple(SourceFixture.from_dict(f) for f in raw_fixtures),
                 relations=tuple(SourceRelation.from_dict(r) for r in raw_relations),
             )
+        except InvestigationFixtureError:
+            raise
         except KeyError as exc:
             raise InvestigationFixtureError(f"FixtureBundle missing field {exc}") from exc
+        except (InvestigationContractError, UnicodeEncodeError) as exc:
+            raise InvestigationFixtureError(
+                f"FixtureBundle has an invalid nested relation or field: {exc}"
+            ) from exc
 
     @classmethod
     def from_canonical_bytes(cls, payload: bytes) -> "FixtureBundle":
         if not isinstance(payload, bytes) or len(payload) > _MAX_BUNDLE_BYTES:
             raise InvestigationFixtureError("fixture bundle payload exceeds size limit")
         try:
-            data = json.loads(payload.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise InvestigationFixtureError(
+                f"fixture bundle is not valid UTF-8: {exc}"
+            ) from exc
+        try:
+            data = json.loads(
+                text,
+                object_pairs_hook=_reject_duplicate_keys,
+                parse_constant=_reject_non_finite,
+            )
+        except InvestigationFixtureError:
+            raise
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise InvestigationFixtureError(f"fixture bundle is not valid JSON: {exc}") from exc
         if not isinstance(data, dict):
             raise InvestigationFixtureError("fixture bundle payload must be a JSON object")
@@ -793,6 +1074,8 @@ def load_fixture_bundle(
             raise InvestigationFixtureError(
                 f"fixture bundle is not a regular file: {bundle_path}"
             )
+        if bundle_path.stat().st_size > _MAX_BUNDLE_BYTES:
+            raise InvestigationFixtureError("fixture bundle exceeds size limit")
         raw = bundle_path.read_bytes()
     except OSError as exc:
         raise InvestigationFixtureError(f"cannot read fixture bundle {bundle_path}: {exc}") from exc

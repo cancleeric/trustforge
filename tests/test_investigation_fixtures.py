@@ -15,6 +15,7 @@ Acceptance criteria covered:
 from __future__ import annotations
 
 import builtins
+import hashlib
 import json
 import pathlib
 import shutil
@@ -27,6 +28,7 @@ from typing import Any
 
 import pytest
 
+from trustforge import investigation_fixtures as fixtures_mod
 from trustforge.investigation_contract import (
     Claim,
     Evidence,
@@ -260,11 +262,17 @@ def test_repeated_loads_are_byte_identical() -> None:
 
 def test_canonical_bytes_stable_across_hash_seeds_and_input_order() -> None:
     bundle = _golden()
-    # Canonical JSON sorts keys; collection order is caller-controlled, so
-    # rebuilding a reversed manifest in ladder order restores the golden bytes.
-    reversed_bundle = replace(bundle, fixtures=tuple(reversed(bundle.fixtures)))
-    reordered = replace(reversed_bundle, fixtures=reversed_bundle.recovery_candidates())
-    assert reordered.to_canonical_bytes() == bundle.to_canonical_bytes()
+    # to_dict() sorts fixtures by fixture_id and relations by relation_id, so
+    # canonical bytes are independent of input collection order.
+    reversed_bundle = replace(
+        bundle,
+        fixtures=tuple(reversed(bundle.fixtures)),
+        relations=tuple(reversed(bundle.relations)),
+    )
+    assert reversed_bundle.to_canonical_bytes() == bundle.to_canonical_bytes()
+    assert FixtureBundle.from_canonical_bytes(reversed_bundle.to_canonical_bytes()) == (
+        FixtureBundle.from_canonical_bytes(bundle.to_canonical_bytes())
+    )
 
     repo_root = pathlib.Path(__file__).parent.parent
     code = (
@@ -333,6 +341,11 @@ def test_recovery_candidates_follow_fixed_ladder_order() -> None:
         "https://exa mple.invalid/x",
         "https://example.invalid/path\n",
         "https:///missing-host",
+        "https://[::::]/x",
+        "https://[12345::1]/x",
+        "https://[1.2.3.4]/x",
+        "https://[deadbeef]/x",
+        "https://example.invalid/\ud800",
         "h" * 2100,
     ],
 )
@@ -349,6 +362,8 @@ def test_invalid_urls_rejected(url: str) -> None:
         "https://example.invalid",
         "http://example.invalid:8080/path?a=1&b=2#section",
         "https://[2001:db8::1]:8443/ipv6",
+        "https://[::1]/loopback",
+        "https://[::ffff:192.0.2.1]/mapped",
     ],
 )
 def test_valid_urls_accepted(url: str) -> None:
@@ -408,6 +423,9 @@ def test_excerpt_absent_from_hashed_payload_rejected() -> None:
         "2026-02-30T00:00:00Z",
         "2026-13-01T00:00:00Z",
         "2026-9-6T00:00:00Z",
+        "2026-09-2\u0666T00:00:00Z",
+        "\u0662\u0660\u0662\u0666-09-26T00:00:00Z",
+        "2026-09-26T00:00:0\u06f0Z",
     ],
 )
 def test_invalid_retrieved_at_rejected(timestamp: str) -> None:
@@ -729,7 +747,7 @@ def test_full_report_supports_e0_through_e4() -> None:
         level="E2",
         snapshot_ids=("snap-secondary-quote", "snap-secondary-corroboration"),
         independence="independent",
-        note="independent outlet and validator telemetry agree",
+        note="independent outlet report and validator telemetry both attest 2026-10-15T00:00:00Z",
     )
     e1 = bundle.get("fix-index-rss").to_evidence(evidence_id="ev-e1", claim_id="c-e1")
     e0 = bundle.get("fix-unresolved-deleted").to_evidence(evidence_id="ev-e0", claim_id="c-e0")
@@ -747,7 +765,8 @@ def test_full_report_supports_e0_through_e4() -> None:
             status="verified", evidence_ids=("ev-e3",),
         ),
         Claim(
-            claim_id="c-e2", investigation_id="inv-i2", text="validator readiness",
+            claim_id="c-e2", investigation_id="inv-i2",
+            text="Aurora Protocol v2.4 upgrade activates on 2026-10-15T00:00:00Z",
             status="corroborated", evidence_ids=("ev-e2",),
         ),
         Claim(
@@ -775,11 +794,26 @@ def test_full_report_supports_e0_through_e4() -> None:
     restored = InvestigationReport.from_canonical_bytes(report.to_canonical_bytes())
     assert restored == report
     assert report.unresolved_claim_ids() == ()
+    expected_snap_order = [
+        f.snapshot.snapshot_id
+        for f in bundle.recovery_candidates()
+        if f.snapshot is not None
+    ]
+    assert [s.snapshot_id for s in report.snapshots] == expected_snap_order
+    assert "Independent telemetry confirms" in bundle.get(
+        "fix-secondary-corroboration"
+    ).snapshot.excerpt
 
 
 @pytest.mark.parametrize(
     "derived_fixture_id",
-    ["fix-official-mirror", "fix-archive-snapshot", "fix-secondary-quote"],
+    [
+        "fix-official-mirror",
+        "fix-archive-snapshot",
+        "fix-index-rss",
+        "fix-index-search",
+        "fix-secondary-quote",
+    ],
 )
 def test_derived_and_mirror_snapshots_cannot_e2_corroborate_live_original(
     derived_fixture_id: str,
@@ -1103,3 +1137,408 @@ def test_loader_wraps_os_errors(
     monkeypatch.setattr(pathlib.Path, "read_bytes", _fail_payload)
     with pytest.raises(InvestigationFixtureError, match="cannot read payload"):
         load_fixture_bundle(bundle_path)
+
+
+# ---------------------------------------------------------------------------
+# Review round 2 regressions (#1459): deterministic origin groups, mirror /
+# primary-archive attribution, ASCII time, IPv6, surrogates, strict JSON,
+# nested error wrapping, order-independent canonical bytes, E2 semantics
+# ---------------------------------------------------------------------------
+
+
+def _attempt_e2(
+    bundle: FixtureBundle, left_sid: str, right_sid: str, *, report_id: str = "r-e2"
+) -> InvestigationReport:
+    ev = Evidence(
+        evidence_id="ev-e2-attempt",
+        claim_id="c-e2-attempt",
+        level="E2",
+        snapshot_ids=(left_sid, right_sid),
+        independence="independent",
+        note="attempted independent corroboration",
+    )
+    claim = Claim(
+        claim_id="c-e2-attempt",
+        investigation_id="inv-i2",
+        text="Aurora Protocol v2.4 upgrade activates on 2026-10-15T00:00:00Z",
+        status="corroborated",
+        evidence_ids=("ev-e2-attempt",),
+    )
+    return bundle.to_report(
+        report_id=report_id,
+        investigation_id="inv-i2",
+        request=_request(),
+        claims=(claim,),
+        evidences=(ev,),
+        generated_at="2026-09-26T01:00:00Z",
+    )
+
+
+def _replace_fixture(
+    bundle: FixtureBundle, fixture_id: str, new_fixture: SourceFixture
+) -> FixtureBundle:
+    return replace(
+        bundle,
+        fixtures=tuple(
+            new_fixture if f.fixture_id == fixture_id else f for f in bundle.fixtures
+        ),
+    )
+
+
+def test_golden_index_search_cannot_e2_corroborate_live_original() -> None:
+    bundle = _golden()
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(bundle, "snap-live-original", "snap-index-search")
+
+
+@pytest.mark.parametrize(
+    "fixture_id",
+    ["fix-official-mirror", "fix-archive-snapshot", "fix-index-rss", "fix-index-search"],
+)
+def test_empty_relations_auto_supplement_same_origin_and_block_e2(
+    fixture_id: str,
+) -> None:
+    bundle = _golden()
+    stripped = replace(bundle, relations=())
+    derived_sid = stripped.get(fixture_id).snapshot.snapshot_id
+
+    auto_relations = [
+        r
+        for r in stripped.effective_relations()
+        if r.from_snapshot == derived_sid and r.to_snapshot == "snap-live-original"
+    ]
+    assert len(auto_relations) == 1
+    assert auto_relations[0].relation in {"same_source_group", "derives_from"}
+    assert auto_relations[0].independence == "same_entity"
+    assert auto_relations[0].relation_id.startswith("auto-origin-")
+
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(stripped, "snap-live-original", derived_sid)
+
+    # Reversed input order yields the exact same auto-derived relation id.
+    reversed_stripped = replace(stripped, fixtures=tuple(reversed(stripped.fixtures)))
+    assert reversed_stripped.effective_relations() == stripped.effective_relations()
+
+    # A legitimate E3 report on the stripped bundle carries the auto-derived edge.
+    e3 = stripped.get("fix-live-original").to_evidence(evidence_id="ev-ok", claim_id="c-ok")
+    report = stripped.to_report(
+        report_id="r-auto",
+        investigation_id="inv-i2",
+        request=_request(),
+        claims=(
+            Claim(
+                claim_id="c-ok",
+                investigation_id="inv-i2",
+                text="activation time",
+                status="verified",
+                evidence_ids=("ev-ok",),
+            ),
+        ),
+        evidences=(e3,),
+        generated_at="2026-09-26T01:00:00Z",
+    )
+    assert auto_relations[0].relation_id in {r.relation_id for r in report.relations}
+
+
+def _auto_origin_map(bundle: FixtureBundle) -> dict[str, str]:
+    return {
+        r.from_snapshot: r.to_snapshot
+        for r in bundle.effective_relations()
+        if r.relation_id.startswith("auto-origin-")
+    }
+
+
+def test_transitive_canonical_resolution_and_shared_hash_link_to_live_original() -> None:
+    bundle = _golden()
+    # Chain: quotation -> mirror requested_url -> live original.
+    chained = replace(
+        bundle.get("fix-secondary-quote"),
+        canonical_url=bundle.get("fix-official-mirror").requested_url,
+    )
+    stripped = replace(bundle, relations=())
+    assert "snap-secondary-quote" not in _auto_origin_map(stripped)
+    chained_bundle = _replace_fixture(stripped, "fix-secondary-quote", chained)
+    assert _auto_origin_map(chained_bundle)["snap-secondary-quote"] == "snap-live-original"
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(chained_bundle, "snap-live-original", "snap-secondary-quote")
+
+    # Verbatim syndicated copy with a different URL but identical content hash.
+    syndicated = replace(
+        bundle.get("fix-secondary-quote"),
+        canonical_url="https://press.fixture.invalid/articles/aurora-upgrade-analysis",
+        content_sha256=bundle.get("fix-live-original").content_sha256,
+        snapshot=replace(
+            bundle.get("fix-secondary-quote").snapshot,
+            content_hash=bundle.get("fix-live-original").content_sha256,
+        ),
+        payload=bundle.get("fix-live-original").payload,
+    )
+    syn_bundle = _replace_fixture(stripped, "fix-secondary-quote", syndicated)
+    assert _auto_origin_map(syn_bundle)["snap-secondary-quote"] == "snap-live-original"
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(syn_bundle, "snap-live-original", "snap-secondary-quote")
+
+
+def test_mirror_and_primary_archive_require_matching_live_original_hash() -> None:
+    bundle = _golden()
+
+    # 1) Mirror with 1 extra byte outside the excerpt, with recomputed hash.
+    mirror = bundle.get("fix-official-mirror")
+    tampered_payload = mirror.payload + b"\n<!-- mirror banner -->\n"
+    tampered_mirror = replace(
+        mirror,
+        content_sha256=sha256_digest(tampered_payload),
+        snapshot=replace(mirror.snapshot, content_hash=sha256_digest(tampered_payload)),
+        payload=tampered_payload,
+    )
+    with pytest.raises(InvestigationFixtureError, match="content_sha256 must equal"):
+        _replace_fixture(bundle, "fix-official-mirror", tampered_mirror)
+
+    # 2) Toolbar-injected primary archive must not claim primary/E3.
+    archive = bundle.get("fix-archive-snapshot")
+    toolbar_payload = archive.payload.replace(b"<body>", b"<body><div>archive toolbar</div>")
+    toolbar_digest = sha256_digest(toolbar_payload)
+    primary_toolbar = replace(
+        archive,
+        content_sha256=toolbar_digest,
+        snapshot=replace(archive.snapshot, content_hash=toolbar_digest),
+        payload=toolbar_payload,
+    )
+    with pytest.raises(InvestigationFixtureError, match="modified archives must use"):
+        _replace_fixture(bundle, "fix-archive-snapshot", primary_toolbar)
+
+    # Downgrading the modified archive to secondary/E1 is accepted, produces E1
+    # (never E3 verified), and still cannot E2-corroborate the canonical original.
+    secondary_toolbar = replace(
+        primary_toolbar,
+        evidence_level="E1",
+        snapshot=replace(primary_toolbar.snapshot, kind="secondary"),
+    )
+    downgraded_bundle = _replace_fixture(bundle, "fix-archive-snapshot", secondary_toolbar)
+    ev = downgraded_bundle.get("fix-archive-snapshot").to_evidence(
+        evidence_id="ev-arch", claim_id="c-arch"
+    )
+    assert ev.level == "E1"
+    with pytest.raises(InvestigationFixtureError, match="supports standalone E1"):
+        replace(secondary_toolbar, evidence_level="E3")
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(downgraded_bundle, "snap-live-original", "snap-archive-snapshot")
+
+    # 3) Fabricated canonical_url pointing to a non-existent original.
+    fabricated = replace(mirror, canonical_url="https://nonexistent.fixture.invalid/origin")
+    with pytest.raises(InvestigationFixtureError, match="canonical_url must match"):
+        _replace_fixture(bundle, "fix-official-mirror", fabricated)
+    with pytest.raises(InvestigationFixtureError, match="canonical_url must match"):
+        FixtureBundle(
+            bundle_id="b-fabricated-archive",
+            description="d",
+            created_at="2026-09-26T01:00:00Z",
+            fixtures=(
+                bundle.get("fix-live-original"),
+                replace(archive, canonical_url="https://nonexistent.fixture.invalid/origin"),
+            ),
+        )
+
+    # 4) Standalone mirror bundle without any live_original is rejected.
+    with pytest.raises(InvestigationFixtureError, match="canonical_url must match"):
+        FixtureBundle(
+            bundle_id="b-mirror-only",
+            description="d",
+            created_at="2026-09-26T01:00:00Z",
+            fixtures=(mirror,),
+        )
+
+
+def test_same_origin_independent_corroborates_relation_rejected() -> None:
+    bundle = _golden()
+    bad_rel = SourceRelation(
+        relation_id="rel-fake-mirror-corrob",
+        from_snapshot="snap-live-original",
+        to_snapshot="snap-official-mirror",
+        relation="corroborates",
+        independence="independent",
+    )
+    with pytest.raises(InvestigationFixtureError, match="same-origin snapshots"):
+        replace(bundle, relations=bundle.relations + (bad_rel,))
+
+    # Same via explicit derives_from between two otherwise independent outlets.
+    derive_rel = SourceRelation(
+        relation_id="rel-quote-derives-collective",
+        from_snapshot="snap-secondary-quote",
+        to_snapshot="snap-secondary-corroboration",
+        relation="derives_from",
+        independence="unknown",
+    )
+    fake_corrob = SourceRelation(
+        relation_id="rel-fake-outlet-corrob",
+        from_snapshot="snap-secondary-quote",
+        to_snapshot="snap-secondary-corroboration",
+        relation="corroborates",
+        independence="independent",
+    )
+    with pytest.raises(InvestigationFixtureError, match="same-origin snapshots"):
+        replace(bundle, relations=bundle.relations + (derive_rel, fake_corrob))
+
+
+def test_auto_derived_relation_id_collision_rejected() -> None:
+    bundle = replace(_golden(), relations=())
+    digest = hashlib.sha256(b"snap-index-rss\0snap-live-original").hexdigest()
+    collision = SourceRelation(
+        relation_id=f"auto-origin-{digest}",
+        from_snapshot="snap-secondary-quote",
+        to_snapshot="snap-secondary-corroboration",
+        relation="corroborates",
+        independence="independent",
+    )
+    colliding = replace(bundle, relations=(collision,))
+    with pytest.raises(InvestigationFixtureError, match="relation_id collision"):
+        colliding.effective_relations()
+    with pytest.raises(InvestigationFixtureError, match="relation_id collision"):
+        colliding.to_report(
+            report_id="r-collision",
+            investigation_id="inv-i2",
+            request=_request(),
+            generated_at="2026-09-26T01:00:00Z",
+        )
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["description", "content_type", "requested_url", "content_file", "canonical_url"],
+)
+def test_lone_surrogates_rejected_as_fixture_errors(field: str) -> None:
+    bundle = _golden()
+    if field == "description":
+        with pytest.raises(InvestigationFixtureError, match="surrogates"):
+            replace(bundle, description="bad \ud800")
+        return
+    with pytest.raises(InvestigationFixtureError, match="surrogates"):
+        _make_fixture(**{field: "bad-\udfff"})
+
+
+def test_escaped_surrogates_in_json_and_snapshot_rejected() -> None:
+    raw = json.loads(GOLDEN_BUNDLE.read_text(encoding="utf-8"))
+    bad_desc = {**raw, "description": "lone \ud800 surrogate"}
+    with pytest.raises(InvestigationFixtureError, match="surrogates") as exc_info:
+        FixtureBundle.from_dict(bad_desc)
+    assert isinstance(exc_info.value.__cause__, UnicodeEncodeError)
+
+    bad_snap = _fixture_dict()
+    bad_snap["snapshot"] = {**bad_snap["snapshot"], "excerpt": "bad \ud800 excerpt"}
+    with pytest.raises(InvestigationFixtureError, match="invalid nested snapshot") as exc_info:
+        SourceFixture.from_dict(bad_snap)
+    assert isinstance(exc_info.value.__cause__, UnicodeEncodeError)
+
+    # Escaped surrogate inside raw JSON bytes must also fail cleanly.
+    raw_bytes = GOLDEN_BUNDLE.read_bytes().replace(
+        b'"description":"Deterministic', b'"description":"\\ud800 Deterministic', 1
+    )
+    with pytest.raises(InvestigationFixtureError, match="surrogates"):
+        FixtureBundle.from_canonical_bytes(raw_bytes)
+
+
+def test_json_duplicate_keys_non_finite_and_invalid_utf8_rejected() -> None:
+    text = GOLDEN_BUNDLE.read_text(encoding="utf-8").strip()
+    # Top-level duplicate key
+    dup_top = text.replace(
+        '"bundle_id":"bundle-investigation-i2-v1",',
+        '"bundle_id":"bundle-investigation-i2-v1","bundle_id":"bundle-investigation-i2-v1",',
+        1,
+    )
+    with pytest.raises(InvestigationFixtureError, match="duplicate JSON key: 'bundle_id'"):
+        FixtureBundle.from_canonical_bytes(dup_top.encode("utf-8"))
+
+    # Nested duplicate key inside a snapshot object
+    dup_nested = text.replace(
+        '"snapshot_id":"snap-live-original"',
+        '"snapshot_id":"snap-live-original","snapshot_id":"snap-live-original"',
+        1,
+    )
+    with pytest.raises(InvestigationFixtureError, match="duplicate JSON key: 'snapshot_id'"):
+        FixtureBundle.from_canonical_bytes(dup_nested.encode("utf-8"))
+
+    for constant in ("NaN", "Infinity", "-Infinity"):
+        bad_num = text.replace('"http_status":200', f'"http_status":{constant}', 1)
+        with pytest.raises(InvestigationFixtureError, match="non-finite JSON number"):
+            FixtureBundle.from_canonical_bytes(bad_num.encode("utf-8"))
+
+    with pytest.raises(InvestigationFixtureError, match="not valid UTF-8"):
+        FixtureBundle.from_canonical_bytes(b'{"description":"\xff\xfe"}')
+
+
+def test_nested_contract_errors_wrapped_with_cause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # SourceFixture.from_dict wraps SourceSnapshot contract errors.
+    bad_snap = _fixture_dict()
+    bad_snap["snapshot"] = {**bad_snap["snapshot"], "kind": "not-a-kind"}
+    with pytest.raises(InvestigationFixtureError, match="invalid nested snapshot") as exc_info:
+        SourceFixture.from_dict(bad_snap)
+    assert isinstance(exc_info.value.__cause__, InvestigationContractError)
+
+    # FixtureBundle.from_dict wraps SourceRelation contract errors.
+    raw = json.loads(GOLDEN_BUNDLE.read_text(encoding="utf-8"))
+    raw["relations"] = [{**raw["relations"][0], "relation": "not-a-relation"}]
+    with pytest.raises(InvestigationFixtureError, match="invalid nested relation") as exc_info:
+        FixtureBundle.from_dict(raw)
+    assert isinstance(exc_info.value.__cause__, InvestigationContractError)
+
+    # to_evidence wraps Evidence construction errors.
+    live = _golden().get("fix-live-original")
+    with pytest.raises(InvestigationFixtureError, match="cannot build valid evidence") as exc_info:
+        live.to_evidence(evidence_id="-bad-id", claim_id="c-1")
+    assert isinstance(exc_info.value.__cause__, InvestigationContractError)
+
+    unresolved = _golden().get("fix-unresolved-deleted")
+    with pytest.raises(InvestigationFixtureError, match="cannot build valid evidence"):
+        unresolved.to_evidence(evidence_id="-bad-id", claim_id="c-1")
+
+    # to_report wraps InvestigationReport gate errors.
+    bundle = _golden()
+    with pytest.raises(
+        InvestigationFixtureError, match="cannot assemble a valid report"
+    ) as exc_info:
+        bundle.to_report(
+            report_id="-bad-report",
+            investigation_id="inv-i2",
+            request=_request(),
+            generated_at="2026-09-26T01:00:00Z",
+        )
+    assert isinstance(exc_info.value.__cause__, InvestigationContractError)
+
+    # to_canonical_bytes wraps canonical encoder failures.
+    def _boom(value: Any) -> bytes:
+        raise InvestigationContractError("encoder boom")
+
+    monkeypatch.setattr(fixtures_mod, "canonical_json_bytes", _boom)
+    with pytest.raises(InvestigationFixtureError, match="not canonically serializable") as exc_info:
+        bundle.to_canonical_bytes()
+    assert isinstance(exc_info.value.__cause__, InvestigationContractError)
+
+
+def test_loader_checks_manifest_size_before_and_after_read(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oversized = tmp_path / "huge.json"
+    with oversized.open("wb") as fh:
+        fh.truncate(4_194_305)
+
+    original_read_bytes = pathlib.Path.read_bytes
+
+    def _forbid_manifest_read(self: pathlib.Path) -> bytes:
+        if self == oversized:
+            raise AssertionError("oversized manifest must be rejected before read_bytes")
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", _forbid_manifest_read)
+    with pytest.raises(InvestigationFixtureError, match="bundle exceeds size limit"):
+        load_fixture_bundle(oversized)
+
+    # Post-read recheck covers a file that grows (or lies about size) after stat.
+    small = tmp_path / "small.json"
+    small.write_bytes(b"{}")
+    monkeypatch.setattr(
+        pathlib.Path, "read_bytes", lambda self: b" " * (4_194_305)
+    )
+    with pytest.raises(InvestigationFixtureError, match="bundle exceeds size limit"):
+        load_fixture_bundle(small)
