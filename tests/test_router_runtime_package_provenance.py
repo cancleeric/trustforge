@@ -68,6 +68,8 @@ def test_actual_router_runtime_is_provenance_complete_and_importable(tmp_path):
             "-I",
             "-c",
             (
+                "import agent_platform_kit;"
+                "import trustforge.ports;"
                 "import trustforge.release_router;"
                 "import trustforge.release_router_runtime;"
                 "import cryptography;print('imports-ok')"

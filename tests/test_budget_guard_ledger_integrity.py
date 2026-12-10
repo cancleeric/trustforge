@@ -233,7 +233,8 @@ def test_pipeline_run_repeated_persist_failures_eventually_forces_offline(monkey
     monkeypatch.setattr(pl, "collect", _fake_collect)
 
     call_count = {"n": 0}
-    orig_cls = pl.BedrockClient
+    from trustforge.bedrock import BedrockClient as _OrigBedrockClient
+    orig_cls = _OrigBedrockClient
 
     def spy_cls(*args, **kwargs):
         call_count["n"] += 1
@@ -251,7 +252,7 @@ def test_pipeline_run_repeated_persist_failures_eventually_forces_offline(monkey
             client.complete = _fake_complete  # type: ignore[method-assign]
         return client
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     offline_flags = []
     for _ in range(8):

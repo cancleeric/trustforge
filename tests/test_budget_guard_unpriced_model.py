@@ -189,7 +189,7 @@ def test_pipeline_run_unpriced_narrative_model_never_admits_bedrock(monkeypatch)
         captured.append(kwargs)
         return _StubBedrockClient(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     from trustforge.budget_guard import _RESERVATION
 
@@ -222,7 +222,7 @@ def test_pipeline_run_known_priced_model_admits_normally(monkeypatch):
         captured.append(kwargs)
         return _StubBedrockClient(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     from trustforge.budget_guard import _RESERVATION
 
@@ -258,7 +258,7 @@ def test_pipeline_run_unpriced_stance_model_only_blocks_stance_not_narrative(
         captured.append(kwargs)
         return _StubBedrockClient(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     from trustforge.budget_guard import _RESERVATION
 
@@ -293,7 +293,7 @@ def test_pipeline_run_unpriced_stance_model_blocks_online_stance_only_mode(
         captured.append(kwargs)
         return _StubBedrockClient(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     from trustforge.budget_guard import _RESERVATION
 
@@ -326,7 +326,7 @@ def test_pipeline_run_priced_stance_model_online_stance_still_works(monkeypatch)
         captured.append(kwargs)
         return _StubBedrockClient(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "BedrockClient", spy_cls)
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", spy_cls)
 
     from trustforge.budget_guard import _RESERVATION
 

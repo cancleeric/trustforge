@@ -366,9 +366,8 @@ def test_single_coin_semantic_provider_input_has_legacy_parity(monkeypatch):
         observed.append(evidence)
         return [DirectionVote("price", "bullish", 0.9, "fixture")]
 
-    monkeypatch.setattr("trustforge.agent.orchestrator.BedrockClient", OnlineClient)
     monkeypatch.setattr("trustforge.semantic_direction.analyze_direction", legacy_provider)
-    assert legacy_direction(scored, all_scored=scored) == "偏多"
+    assert legacy_direction(scored, all_scored=scored, client=OnlineClient()) == "偏多"
 
     result = resolve_direction(
         claims,
@@ -400,9 +399,8 @@ def test_mixed_coin_characterization_rejects_legacy_pollution(monkeypatch):
         legacy_inputs.append(evidence)
         return [DirectionVote("news", "neutral", 0.5, "fixture")]
 
-    monkeypatch.setattr("trustforge.agent.orchestrator.BedrockClient", OnlineClient)
     monkeypatch.setattr("trustforge.semantic_direction.analyze_direction", legacy_provider)
-    legacy_direction(scored, all_scored=scored)
+    legacy_direction(scored, all_scored=scored, client=OnlineClient())
     resolve_direction(
         claims,
         coin="BTC",
@@ -440,10 +438,7 @@ def test_provider_completion_count_and_prompt_shape_match_legacy(monkeypatch):
 
     legacy_client = RecordingClient()
     new_client = RecordingClient()
-    monkeypatch.setattr(
-        "trustforge.agent.orchestrator.BedrockClient", lambda: legacy_client
-    )
-    legacy_direction(scored, all_scored=scored)
+    legacy_direction(scored, all_scored=scored, client=legacy_client)
     resolve_direction(
         claims,
         coin="BTC",
