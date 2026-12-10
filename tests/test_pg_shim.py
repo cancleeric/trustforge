@@ -110,6 +110,14 @@ def test_connection_pragma_returns_noop_cursor():
     assert cur.fetchone() is None and cur.fetchall() == [] and cur.rowcount == 0
 
 
+def test_connection_executescript_is_intentionally_unsupported():
+    # postgres schema 由受控 migration 預建；runtime 不得執行 sqlite 多句 DDL script。
+    raw = _FakeRawConn(rows=[], description=None)
+    conn = PgConnection(raw)
+    with pytest.raises(NotImplementedError, match="executescript is sqlite-only"):
+        conn.executescript("CREATE TABLE t (id INTEGER)")
+
+
 def test_connection_commit_delegates():
     # commit() 只在明確 BEGIN 後才下 COMMIT（autocommit 模式，逐句已自動提交）
     raw = _FakeRawConn(rows=[], description=None)

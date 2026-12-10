@@ -38,7 +38,7 @@ def _headers(origin: str | None) -> dict[str, str]:
 def test_unapproved_origins_get_no_cors_headers(cors_env) -> None:
     for origin in (
         "https://trustforge.hurricanesoft.com.tw",  # 正式網域（同源使用，不需 CORS）
-        "http://13.211.110.218",                     # 舊 AWS 入口
+        "http://192.0.2.10",                         # 未核准 IP 入口（RFC 5737 文件範例，去識別化）
         "https://evil.example.com",                  # 任意來源
         "https://trustforge-web-production-f4cuesozga-de.a.run.app.evil.com",
     ):
