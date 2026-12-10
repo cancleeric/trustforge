@@ -35,6 +35,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,6 +77,7 @@ EXPORT_FORMATS: tuple[str, ...] = ("markdown", "json", "both")
 MAX_CLI_CLAIMS = 100
 MAX_CLI_URLS = 100
 MAX_REQUEST_BYTES = 1_048_576
+MAX_BUNDLE_BYTES = 4_194_304
 MAX_TEXT_BYTES = 4096
 MAX_DECODE_ROUNDS = 4
 MAX_PARAM_SCAN_BUDGET = 512
@@ -88,6 +90,7 @@ _WHITESPACE = re.compile(r"\s+")
 _SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):(.*)$", re.DOTALL)
 _AUTHORITY_SPLIT_RE = re.compile(r"[/?#]")
 _PARAM_SPLIT_RE = re.compile(r"[&;?]")
+_USERINFO_RE = re.compile(r"(?i)\b(https?:(?://+|/+|\\+))[^/@\s]+@")
 
 # Query/fragment keys that commonly carry credentials, session tokens, or signed
 # capabilities.  Both exact lowercase names and separator-stripped compact forms
@@ -202,7 +205,7 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1\2[REDACTED]",
     ),
-    (re.compile(r"(https?://)[^/@\s]+@"), r"\1[REDACTED]@"),
+    (_USERINFO_RE, r"\1[REDACTED]@"),
     (
         re.compile(
             r"\b(?:ghp|gho|ghs|ghr)_[A-Za-z0-9]{8,}\b|"
@@ -283,8 +286,14 @@ def _decode_iterative(raw: str) -> tuple[str, bool]:
     return current, _percent_decode_once(current) == current
 
 
+def _normalize_param_text(raw: str) -> str:
+    """Strip zero-width/format (Cf) characters and apply NFKC compatibility folding."""
+    stripped = "".join(ch for ch in raw if unicodedata.category(ch) != "Cf")
+    return unicodedata.normalize("NFKC", stripped)
+
+
 def _is_secret_param_name(decoded_name: str) -> bool:
-    lowered = decoded_name.lower()
+    lowered = _normalize_param_text(decoded_name).lower()
     if lowered in _SECRET_PARAM_NAMES:
         return True
     compact = re.sub(r"[\s_\-]+", "", lowered)
@@ -309,6 +318,7 @@ def _scan_param_segment(
         key, ok = _decode_iterative(raw_key)
         if not ok:
             return False
+        key = _normalize_param_text(key)
         if _is_secret_param_name(key):
             found.add(key.lower())
         # Fail closed on delimiter injection inside a decoded key (including a
@@ -321,6 +331,7 @@ def _scan_param_segment(
             val, ok = _decode_iterative(raw_val)
             if not ok:
                 return False
+            val = _normalize_param_text(val)
             if any(ch in val for ch in ("?", "&", ";", "#", "=")):
                 if not _scan_param_segment(val, depth=depth + 1, found=found, budget=budget):
                     return False
@@ -343,6 +354,20 @@ def _secret_param_names(url: str) -> tuple[str, ...]:
 def _split_authority(value: str) -> tuple[str, str]:
     authority = _AUTHORITY_SPLIT_RE.split(value, maxsplit=1)[0]
     return authority, value[len(authority) :]
+
+
+def _normalize_url(url: str) -> str:
+    """Strip fragment and lowercase scheme/host (path and query stay verbatim)."""
+    without_fragment = url.partition("#")[0]
+    match = _SCHEME_RE.match(without_fragment)
+    if match is None:
+        return without_fragment
+    scheme = match.group(1).lower()
+    rest = without_fragment[len(match.group(1)) + 1 :]
+    if rest.startswith("//"):
+        authority, tail = _split_authority(rest[2:])
+        return f"{scheme}://{authority.lower()}{tail}"
+    return f"{scheme}:{rest}"
 
 
 def validate_url(url: Any, *, field_name: str = "--url", position: int | None = None) -> str:
@@ -384,10 +409,7 @@ def validate_url(url: Any, *, field_name: str = "--url", position: int | None = 
 
     # Fragments are client-side routers/anchors, not source identity; strip them
     # after secret inspection and normalize scheme/host case for fixture matching.
-    without_fragment = candidate.partition("#")[0]
-    scheme = scheme_match.group(1).lower()
-    auth_part, path_query = _split_authority(without_fragment[len(scheme_match.group(1)) + 3 :])
-    normalized = f"{scheme}://{auth_part.lower()}{path_query}"
+    normalized = _normalize_url(candidate)
     try:
         validate_source_url(normalized, field_name=label)
         canonicalize_url(normalized)
@@ -447,13 +469,18 @@ def _coerce_path(raw: Any, name: str) -> Path | None:
     return Path(raw)
 
 
+def _resolve_parent(path: Path) -> Path:
+    """Resolve parent-directory aliases (e.g. macOS /var, /tmp), keeping leaf name."""
+    return path.parent.resolve() / path.name
+
+
 def _same_file_path(left: Path, right: Path) -> bool:
     try:
         if left.exists() and right.exists() and os.path.samefile(left, right):
             return True
     except OSError:
         pass
-    return os.path.realpath(left) == os.path.realpath(right)
+    return _resolve_parent(left) == _resolve_parent(right)
 
 
 @dataclass(frozen=True, slots=True)
@@ -642,7 +669,7 @@ def parse_request_file(path: Path) -> InvestigationRequest:
     if path.is_symlink():
         raise InvestigationInputError(f"request path must not be a symlink: {path}")
     try:
-        raw, _ = read_regular_file(path, maximum_bytes=MAX_REQUEST_BYTES)
+        raw, _ = read_regular_file(_resolve_parent(path), maximum_bytes=MAX_REQUEST_BYTES)
         data = json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_reject_duplicate_keys,
@@ -675,6 +702,37 @@ def parse_request_file(path: Path) -> InvestigationRequest:
         ) from exc
 
 
+def _precheck_manifest_urls(raw: bytes) -> None:
+    """Reject credential-bearing fixture URLs before SourceFixture echoes ``url!r``."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return  # malformed manifests are reported by load_fixture_bundle below
+    if not isinstance(data, dict) or not isinstance(data.get("fixtures"), list):
+        return
+    for index, item in enumerate(data["fixtures"]):
+        if not isinstance(item, dict):
+            continue
+        fid = item.get("fixture_id") if isinstance(item.get("fixture_id"), str) else f"#{index + 1}"
+        for field_name in ("requested_url", "canonical_url"):
+            url = item.get(field_name)
+            if not isinstance(url, str) or not url:
+                continue
+            if _USERINFO_RE.search(url):
+                raise InvestigationFixtureError(
+                    f"fixture {fid} {field_name} must not contain embedded credentials"
+                )
+            try:
+                secret_names = _secret_param_names(url)
+            except InvestigationInputError as exc:
+                raise InvestigationFixtureError(f"fixture {fid} {field_name}: {exc}") from exc
+            if secret_names:
+                raise InvestigationFixtureError(
+                    f"fixture {fid} {field_name} must not contain credential/secret parameters: "
+                    + ", ".join(secret_names)
+                )
+
+
 def load_bundle(path: Path | None) -> FixtureBundle | None:
     """Load a verified offline I2 fixture bundle; never touches the network."""
     if path is None:
@@ -685,7 +743,18 @@ def load_bundle(path: Path | None) -> FixtureBundle | None:
         raise InvestigationInputError(f"fixture bundle not found: {path}")
     if not path.is_file():
         raise InvestigationInputError(f"fixture bundle is not a regular file: {path}")
-    bundle = load_fixture_bundle(path)
+    resolved = _resolve_parent(path)
+    try:
+        raw, _ = read_regular_file(resolved, maximum_bytes=MAX_BUNDLE_BYTES)
+    except FileNotFoundError as exc:
+        raise InvestigationInputError(f"fixture bundle not found: {path}") from exc
+    except OSError as exc:
+        raise InvestigationInputError(f"cannot read fixture bundle: {redact_diagnostic(exc)}") from exc
+    _precheck_manifest_urls(raw)
+    try:
+        bundle = load_fixture_bundle(resolved)
+    except InvestigationFixtureError as exc:
+        raise InvestigationFixtureError(redact_diagnostic(exc)) from exc
     for fixture in bundle.fixtures:
         for field_name, url in (
             ("requested_url", fixture.requested_url),
@@ -702,21 +771,53 @@ def load_bundle(path: Path | None) -> FixtureBundle | None:
     return bundle
 
 
+def _normalized_url_components(
+    fixtures: Sequence[SourceFixture],
+) -> dict[str, frozenset[str]]:
+    """Connected components over normalized ``requested_url`` / ``canonical_url``."""
+    parent: dict[str, str] = {}
+
+    def _find(node: str) -> str:
+        parent.setdefault(node, node)
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def _union(left: str, right: str) -> None:
+        ra, rb = _find(left), _find(right)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    for fx in fixtures:
+        req = _normalize_url(fx.requested_url)
+        _find(req)
+        if fx.canonical_url:
+            _union(req, _normalize_url(fx.canonical_url))
+    members: dict[str, set[str]] = {}
+    for url in parent:
+        members.setdefault(_find(url), set()).add(url)
+    frozen = {root: frozenset(urls) for root, urls in members.items()}
+    return {
+        fx.fixture_id: frozen[_find(_normalize_url(fx.requested_url))] for fx in fixtures
+    }
+
+
 def _scoped_sub_bundle(
     bundle: FixtureBundle, target_urls: tuple[str, ...], *, scope_id: str
 ) -> FixtureBundle:
     """Return a bundle restricted to ``target_urls`` components (empty if unbound).
 
-    ``fixture_url_components`` unions ``requested_url`` and ``canonical_url``, so
+    URL components union normalized ``requested_url`` and ``canonical_url``, so
     every mirror/archive retains its ``live_original`` / ``unresolved_source``
-    anchor inside the same component.
+    anchor inside the same component regardless of host case or fragments.
     """
     if not target_urls:
         fixtures: tuple[SourceFixture, ...] = ()
         relations: tuple[SourceRelation, ...] = ()
     else:
-        components = fixture_url_components(bundle.fixtures)
-        targets = set(target_urls)
+        components = _normalized_url_components(bundle.fixtures)
+        targets = {_normalize_url(u) for u in target_urls}
         fixtures = tuple(f for f in bundle.fixtures if components[f.fixture_id] & targets)
         sids = {f.snapshot.snapshot_id for f in fixtures if f.snapshot is not None}
         relations = tuple(
@@ -739,7 +840,7 @@ def _same_origin_closure(
     """Keep cited snapshots plus their full same-origin components and star edges."""
     if not cited_sids:
         return (), ()
-    components = fixture_url_components(fixtures)
+    components = _normalized_url_components(fixtures)
     parent: dict[str, str] = {}
 
     def _find(node: str) -> str:
@@ -857,6 +958,14 @@ def _report_id(
     return _digest_id("rep", request.request_id, seed)
 
 
+def _verbatim_covers_scope(sub_bundle: FixtureBundle, claim_urls: tuple[str, ...]) -> bool:
+    if not sub_bundle.fixtures:
+        return True
+    verbatim = fixture_url_components(sub_bundle.fixtures)
+    targets = set(claim_urls)
+    return all(verbatim[fx.fixture_id] & targets for fx in sub_bundle.fixtures)
+
+
 def build_report(
     spec: InvestigationSpec, *, bundle: FixtureBundle | None = None
 ) -> InvestigationReportDocument:
@@ -888,11 +997,15 @@ def build_report(
             enrichment_fixtures[fx.fixture_id] = fx
         for rel in sub_bundle.effective_relations():
             scoped_relations[rel.relation_id] = rel
+        # sub_bundle is already scoped symmetrically.  Only re-apply I3's verbatim
+        # URL filter when it selects the exact same fixtures (i.e. no fixture
+        # required host-case/fragment normalization to match).
+        pass_targets = bool(claim_urls) and _verbatim_covers_scope(sub_bundle, claim_urls)
         single = recover_request(
             request,
             (claim,),
             bundle=sub_bundle,
-            target_urls_by_claim={claim.claim_id: claim_urls} if claim_urls else {},
+            target_urls_by_claim={claim.claim_id: claim_urls} if pass_targets else {},
             generated_at=as_of,
         )
         results.append(single.results[0])
@@ -916,11 +1029,8 @@ def build_report(
 
 
 def _atomic_write(path: Path, payload: bytes) -> None:
-    """Write via ``safe_fs.write_atomic`` (handling macOS's /var -> /private/var alias)."""
-    if sys.platform == "darwin" and path.is_absolute() and path.parts[1:2] == ("var",):
-        if Path("/var").is_symlink() and Path("/private/var").is_dir():
-            path = Path("/private/var", *path.parts[2:])
-    write_atomic(path, payload, immutable=False)
+    """Write via ``safe_fs.write_atomic`` after resolving parent-directory aliases."""
+    write_atomic(_resolve_parent(path), payload, immutable=False)
 
 
 def export_report(
@@ -929,8 +1039,13 @@ def export_report(
     export_format: str = "both",
     out_dir: Path = Path(DEFAULT_OUT_DIR),
     output_path: Path | None = None,
+    protected_paths: Sequence[Path] = (),
 ) -> tuple[Path, ...]:
-    """Atomically write I5 Markdown and/or canonical JSON verbatim."""
+    """Atomically write I5 Markdown and/or canonical JSON verbatim.
+
+    All targets are pre-flighted (symlink / non-regular / input self-overwrite)
+    before any file is written so a bad second target cannot leave a mixed pair.
+    """
     if not isinstance(document, InvestigationReportDocument):
         raise InvestigationInputError("document must be an InvestigationReportDocument")
     if export_format not in EXPORT_FORMATS:
@@ -954,6 +1069,15 @@ def export_report(
         if export_format in {"json", "both"}:
             targets.append((out / JSON_FILENAME, document.to_canonical_bytes()))
 
+    for path, _ in targets:
+        resolved = _resolve_parent(path)
+        if path.is_symlink() or (resolved.exists() and not resolved.is_file()):
+            raise OSError(f"refusing to write report to non-regular path: {path}")
+        for protected in protected_paths:
+            if _same_file_path(resolved, protected):
+                raise InvestigationInputError(
+                    f"output path must not overwrite input file: {protected}"
+                )
     for path, payload in targets:
         _atomic_write(path, payload)
     return tuple(path for path, _ in targets)
@@ -975,6 +1099,9 @@ def run_investigation(spec: InvestigationSpec) -> InvestigationRunResult:
         export_format=spec.export_format,
         out_dir=spec.out_dir,
         output_path=spec.output_path,
+        protected_paths=tuple(
+            p for p in (spec.request_path, spec.fixtures_path) if p is not None
+        ),
     )
     code = (
         EXIT_UNRESOLVED
@@ -1041,14 +1168,13 @@ def spec_from_args(args: argparse.Namespace) -> InvestigationSpec:
         raise InvestigationInputError("--subject must be a non-empty, non-whitespace string")
 
     events = getattr(args, "claim_url_events", None)
-    if events is None:
-        events = [("--claim", c) for c in (args.claim or ())]
-        events += [("--url", u) for u in (args.url or ())]
-    cases = _cases_from_events(events)
+    cases = _cases_from_events(events) if events is not None else None
     return InvestigationSpec(
         cases=cases or (),
-        claims=() if cases is not None else (),
-        target_urls=() if cases is not None else tuple(args.url or ()),
+        # Without ordered events, pass claims/target_urls straight through so
+        # InvestigationSpec rejects ambiguous multi-claim URL broadcasting.
+        claims=tuple(args.claim or ()) if events is None else (),
+        target_urls=tuple(args.url or ()) if (events is None or cases is None) else (),
         subject=args.subject or "",
         request=request,
         request_path=request_path,

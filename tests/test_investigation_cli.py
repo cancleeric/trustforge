@@ -1055,3 +1055,145 @@ def test_export_uses_write_atomic_and_request_uses_read_regular_file(
         "--format", "json", "--output", str(tmp_path / "r.json"),
     ]) == 0
     assert read_calls == [1_048_576]
+
+
+# ---------------------------------------------------------------------------
+# Final review hardening: raw bundle URL secrets, /var alias, export preflight
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw_url",
+    [
+        "HTTPS://user:FixtureSecretPw888@example.com/hook",
+        "https:/user:FixtureSecretPw888@example.com/hook",
+        "https:\\user:FixtureSecretPw888@example.com/hook",
+        "https:///user:FixtureSecretPw888@example.com/hook",
+    ],
+)
+def test_fixture_raw_json_userinfo_variants_never_leak_password(
+    tmp_path: pathlib.Path, raw_url: str
+) -> None:
+    bundle = load_fixture_bundle(I2_BUNDLE)
+    root = tmp_path / "raw-secret-bundle"
+    _write_bundle(root, bundle)
+    manifest = root / "bundle.json"
+    data = bundle.to_dict()
+    target = next(f for f in data["fixtures"] if f["fixture_id"] == "fix-unresolved-timeout")
+    target["requested_url"] = raw_url
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+
+    res = _run_cli("investigate", "--claim", "x", "--fixtures", str(manifest))
+    assert res.returncode == EXIT_EXECUTION_ERROR
+    assert "FixtureSecretPw888" not in res.stderr and "FixtureSecretPw888" not in res.stdout
+    assert "redact_diagnostic" not in res.stderr
+    redacted = redact_diagnostic(f"validate_source_url failed for {raw_url!r}")
+    assert "FixtureSecretPw888" not in redacted and "[REDACTED]@" in redacted
+
+
+@pytest.mark.skipif(
+    not (sys.platform == "darwin" and pathlib.Path("/var").is_symlink()),
+    reason="requires macOS /var -> /private/var platform alias",
+)
+def test_macos_unresolved_var_alias_reads_request_and_bundle(tmp_path: pathlib.Path) -> None:
+    resolved_root = tmp_path.resolve()
+    assert resolved_root.parts[1:2] == ("private",) or resolved_root.parts[1:2] == ("var",)
+    var_root = (
+        pathlib.Path("/var", *resolved_root.parts[3:])
+        if resolved_root.parts[1:2] == ("private",)
+        else resolved_root
+    )
+    req_path = _write_request(tmp_path)
+    unresolved_req = var_root / req_path.name
+    assert str(unresolved_req).startswith("/var/") and unresolved_req.is_file()
+
+    out_file = tmp_path / "via-var.json"
+    assert cli.main([
+        "investigate", "--claim", "x", "--request", str(unresolved_req),
+        "--as-of", AS_OF, "--format", "json", "--output", str(out_file),
+    ]) == 0
+    InvestigationReportDocument.from_canonical_bytes(out_file.read_bytes())
+
+    var_bundle = var_root / "bundle-alias"
+    _write_bundle(var_bundle, load_fixture_bundle(I2_BUNDLE))
+    assert cli.main([
+        "investigate", "--claim", "Aurora v2.4", "--url", LIVE_URL,
+        "--fixtures", str(var_bundle / "bundle.json"), "--as-of", AS_OF,
+        "--format", "json", "--output", str(tmp_path / "bundle-via-var.json"),
+    ]) == 0
+
+    # Self-overwrite comparison also normalizes the /var alias.
+    assert cli.main([
+        "investigate", "--claim", "x", "--request", str(req_path),
+        "--format", "json", "--output", str(unresolved_req),
+    ]) == EXIT_INPUT_ERROR
+
+
+def test_export_report_preflights_all_targets_before_writing_any(tmp_path: pathlib.Path) -> None:
+    doc = build_report(InvestigationSpec(claims=("x",), as_of=AS_OF))
+    out = tmp_path / "preflight"
+    out.mkdir()
+    md_path = out / MARKDOWN_FILENAME
+    md_path.write_text("OLD MARKDOWN", encoding="utf-8")
+    victim = tmp_path / "victim.json"
+    victim.write_text("VICTIM", encoding="utf-8")
+    (out / JSON_FILENAME).symlink_to(victim)
+
+    with pytest.raises(OSError, match="non-regular path"):
+        export_report(doc, export_format="both", out_dir=out)
+    assert md_path.read_text(encoding="utf-8") == "OLD MARKDOWN"
+    assert victim.read_text(encoding="utf-8") == "VICTIM"
+
+
+def test_url_scope_matching_normalizes_fixture_host_case_and_fragment(tmp_path: pathlib.Path) -> None:
+    base = load_fixture_bundle(I2_BUNDLE)
+    live = base.get("fix-live-original")
+    assert live.snapshot is not None
+    mixed_url = "https://AURORA.FIXTURE.INVALID/announcements/2026-09-25-upgrade#readme"
+    mixed_live = replace(
+        live,
+        requested_url=mixed_url,
+        canonical_url=mixed_url,
+        snapshot=replace(live.snapshot, uri=mixed_url),
+    )
+    bundle = replace(base, bundle_id="bundle-mixed-case", fixtures=(mixed_live,), relations=())
+    manifest = _write_bundle(tmp_path / "mixed-case", bundle)
+
+    res = _run_cli(
+        "investigate", "--claim", "Aurora v2.4 upgrade", "--url", LIVE_URL,
+        "--fixtures", str(manifest), "--as-of", AS_OF, "--out", str(tmp_path / "mixed-out"),
+    )
+    assert res.returncode == 0, res.stderr
+    doc, _, _ = _load_export(tmp_path / "mixed-out")
+    assert doc.claims[0].status == "verified" and doc.claims[0].evidence_level == "E3"
+    assert doc.claims[0].recovery is not None and doc.claims[0].recovery.is_original_source is True
+
+
+def test_spec_from_args_without_events_rejects_multi_claim_url_broadcast(
+    tmp_path: pathlib.Path, capsys
+) -> None:
+    ns = cli.argparse.Namespace(
+        cmd="investigate", claim=["Claim A", "Claim B"], url=[LIVE_URL],
+        request=None, subject=None, fixtures=None, as_of=AS_OF,
+        format="both", out=str(tmp_path / "no-events"), output=None,
+        fail_on_unresolved=False, quiet=True,
+    )
+    assert run_cli(ns) == EXIT_INPUT_ERROR
+    assert "explicit per-claim URL bindings" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("url", "secret"),
+    [
+        ("https://example.com/?ｔｏｋｅｎ=fullwidth-secret-123", "fullwidth-secret-123"),
+        ("https://example.com/?to\u200bken=zerowidth-secret-123", "zerowidth-secret-123"),
+        ("https://example.com/?api\ufeff_key=bom-secret-123", "bom-secret-123"),
+        ("https://example.com/?token＝fullwidth-eq-123", "fullwidth-eq-123"),
+    ],
+)
+def test_fullwidth_and_zero_width_secret_param_variants_rejected(
+    url: str, secret: str, capsys
+) -> None:
+    assert cli.main(["investigate", "--claim", "x", "--url", url]) == EXIT_INPUT_ERROR
+    err = capsys.readouterr().err
+    assert secret not in err and "credential/secret parameters" in err
