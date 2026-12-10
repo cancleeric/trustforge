@@ -870,12 +870,14 @@ def _agentcore_output_text(output: dict[str, Any]) -> str:
 
 
 def _finite_nonnegative_float(value: Any) -> float | None:
-    """Parse a finite ``>= 0`` float; reject bool/NaN/Inf/negative/garbage."""
+    """Parse a finite ``>= 0`` float; reject bool/NaN/Inf/overflow/negative/garbage."""
     if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int) and abs(value) > 2**53:
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) and parsed >= 0 else None
 
@@ -965,15 +967,20 @@ def _agentcore_usage_and_cost(
         cost_usd = max(_conservative_agentcore_call_cost_usd(priced_model), estimated_cost)
     else:
         cost_usd = max(runtime_cost or 0.0, estimated_cost)
-        if cost_usd <= 0:
-            cost_usd = max(_conservative_agentcore_call_cost_usd(priced_model), estimated_cost)
+
+    # Round to ledger precision BEFORE testing for zero: a positive sub-micro
+    # value (e.g. 1e-7) would otherwise round to 0.0 after skipping the
+    # conservative upper bound and silently record $0 (#1446 CISO P2).
+    cost_usd = round(cost_usd, 6)
+    if cost_usd <= 0:
+        cost_usd = round(max(_conservative_agentcore_call_cost_usd(priced_model), estimated_cost), 6)
 
     return (
         ModelUsage(
             input_tokens=input_tokens or 0,
             output_tokens=output_tokens or 0,
             total_tokens=(input_tokens or 0) + (output_tokens or 0),
-            cost_usd=round(cost_usd, 6),
+            cost_usd=cost_usd,
         ),
         label,
     )
@@ -1221,6 +1228,16 @@ class AgentCoreRuntime(BaseAgentRuntime):
         input: dict[str, Any],
         tools: list[RuntimeToolCall] | None = None,
     ) -> RuntimeRun:
+        if self.offline:
+            # Offline runtime must never issue an external AgentCore request
+            # (#1446 PENDING-10); fail closed with an explicit offline status.
+            run = RuntimeRun(
+                run_id=f"offline-{session.session_id}",
+                status="failed",
+                output={"error": "AgentCore runtime is offline", "offline": True},
+            )
+            self._runs[run.run_id] = run
+            return run
         payload = {
             "input": dict(input),
             "tools": [
@@ -1436,10 +1453,14 @@ def resolve_providers(
         # Explicit llm/model must not be silently paired with an env-selected
         # online AgentCoreRuntime (e.g. explicit NullLLMAdapter + AGENTCORE=1).
         if isinstance(resolved_llm, AgentCoreLLMAdapter):
-            resolved_runtime = AgentCoreRuntime(transport=resolved_llm.transport)
+            resolved_runtime = AgentCoreRuntime(
+                transport=resolved_llm.transport, offline=resolved_llm.offline
+            )
             runtime_resolved = "agentcore"
         elif isinstance(resolved_model, AgentCoreModelProvider):
-            resolved_runtime = AgentCoreRuntime(transport=resolved_model._transport)
+            resolved_runtime = AgentCoreRuntime(
+                transport=resolved_model._transport, offline=resolved_model.offline
+            )
             runtime_resolved = "agentcore"
         else:
             resolved_runtime = NullAgentRuntime()
@@ -1451,7 +1472,9 @@ def resolve_providers(
             else "explicit provider does not select AgentCore runtime",
         ))
     elif isinstance(resolved_llm, AgentCoreLLMAdapter):
-        resolved_runtime = AgentCoreRuntime(transport=resolved_llm.transport)
+        resolved_runtime = AgentCoreRuntime(
+            transport=resolved_llm.transport, offline=offline or resolved_llm.offline
+        )
         resolutions.append(ProviderResolution(
             key="runtime",
             configured="offline" if offline else "agentcore",

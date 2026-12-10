@@ -1283,3 +1283,252 @@ def test_web_live_gate_aligns_with_agentcore_model_and_arn(monkeypatch):
 
     cfg = type("Cfg", (), {"bedrock_enabled": False})()
     assert web._bedrock_allowed_resolved(cfg=cfg) == (False, "config")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 8. Adversarial round 3: OverflowError, offline runtime, comparison synthesis gate
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_agentcore_huge_int_usage_does_not_raise_overflow_error(monkeypatch):
+    """PENDING-11: json.loads parses 10**400 as arbitrary-precision int; float()
+    raises OverflowError unless caught. Must fall back to conservative bound."""
+    from unittest import mock
+
+    from trustforge.ports import (
+        _conservative_agentcore_call_cost_usd,
+        _finite_nonnegative_float,
+        _nonnegative_int,
+    )
+
+    assert _finite_nonnegative_float(10**400) is None
+    assert _nonnegative_int(10**400) is None
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    boto_client = mock.Mock()
+    # Raw JSON integer literal with 401 digits → parsed by json.loads into 10**400.
+    boto_client.invoke_agent_runtime.return_value = {
+        "runtimeSessionId": "12345678-1234-1234-1234-123456789012",
+        "statusCode": 200,
+        "response": io.BytesIO(
+            b'{"completion": "ok", "usage": {"inputTokens": '
+            + b"1" + b"0" * 400
+            + b', "outputTokens": 10, "cost_usd": '
+            + b"9" * 400
+            + b"}}"
+        ),
+    }
+    provider = AgentCoreModelProvider(client=boto_client, model_id=_PRICED_MODEL)
+    resp = provider.complete(ModelRequest(system="s", prompt="p"))
+    assert resp.usage.input_tokens == 0
+    assert resp.usage.output_tokens == 10
+    assert resp.usage.cost_usd >= _conservative_agentcore_call_cost_usd(_PRICED_MODEL)
+
+
+def test_agentcore_runtime_offline_flag_wired_and_start_run_makes_zero_calls(monkeypatch):
+    """PENDING-10: resolve_providers(offline=True) wires runtime.offline=True and
+    start_run never calls the remote invoker."""
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.delenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", raising=False)
+    calls: list[dict] = []
+
+    def spy_invoker(**kwargs):
+        calls.append(kwargs)
+        return {"run_id": "should-not-happen", "status": "succeeded", "output": {}}
+
+    ps = resolve_providers(offline=True, agentcore_invoker=spy_invoker)
+    assert isinstance(ps.runtime, AgentCoreRuntime)
+    assert ps.runtime.offline is True
+
+    session = ps.runtime.start_session({"purpose": "offline-check"})
+    run = ps.runtime.start_run(
+        session, input={"prompt": "analyze"}, tools=[RuntimeToolCall(name="lookup")]
+    )
+    assert calls == [], "offline AgentCoreRuntime.start_run must not call transport"
+    assert run.status == "failed"
+    assert run.output == {"error": "AgentCore runtime is offline", "offline": True}
+
+    # Explicit offline AgentCore llm also propagates offline=True to runtime.
+    explicit = resolve_providers(
+        llm=AgentCoreLLMAdapter(offline=True, invoker=spy_invoker)
+    )
+    assert explicit.runtime.offline is True
+    explicit.runtime.start_run(session, input={"prompt": "x"})
+    assert calls == []
+
+
+def test_agentcore_sub_micro_cost_rounds_before_zero_check():
+    """CISO P2: 0 < cost_usd < 5e-7 must hit conservative bound, not round to $0."""
+    def tiny_cost_invoker(**_kwargs):
+        return {
+            "run_id": "tiny", "status": "succeeded",
+            "output": {
+                "completion": "ok",
+                "usage": {"input_tokens": 1, "output_tokens": 0, "cost_usd": 1e-7},
+            },
+        }
+
+    provider = AgentCoreModelProvider(invoker=tiny_cost_invoker, model_id="unpriced-model")
+    resp = provider.complete(ModelRequest(system="s", prompt="p"))
+    assert resp.usage.cost_usd >= 0.05
+
+
+def _comparison_subrun_report(coin: str, *, degraded: bool = False):
+    from trustforge.schema import Report
+
+    return Report(
+        coin=coin,
+        question_type="comparison",
+        question="比較",
+        market_judgment="中性",
+        facts=[],
+        inferences=[],
+        key_basis=[],
+        confidence=0.5,
+        limits=["本次未使用線上深度分析（今日 Bedrock 預算已達上限）"] if degraded else [],
+        could_flip=[],
+        contrarian=[],
+        generated_at="2026-12-10T00:00:00Z",
+    )
+
+
+def _comparison_evidence(coin: str) -> list[Evidence]:
+    from trustforge.schema import Evidence as _Ev
+
+    return [
+        _Ev(
+            source=f"{coin}-src", fetched_at="2026-12-10T00:00:00Z",
+            content_reference=f"{coin} 收盤價格", related_claim=f"{coin} 主張",
+            kind="price", trust=0.8,
+        )
+    ]
+
+
+def test_run_comparison_tail_synthesis_blocked_when_cap_hit_or_unpriced(monkeypatch):
+    """PENDING-12: daily cap hit or unpriced AgentCore must NOT call tail synthesis."""
+    from trustforge.budget_guard import _RESERVATION
+
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
+
+    calls: list[dict] = []
+
+    def spy_invoker(**kwargs):
+        calls.append(kwargs)
+        return {"run_id": "x", "status": "succeeded", "output": {}}
+
+    real_resolve = pl.resolve_providers
+    monkeypatch.setattr(
+        pl, "resolve_providers",
+        lambda **kw: real_resolve(**kw, agentcore_invoker=spy_invoker),
+    )
+
+    # 1) daily_cap_exceeded() is True → both sub-runs degrade AND tail synthesis skipped.
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: True)
+    result = pl.run_comparison(
+        "BTC", "ETH", "比較", data_mode="sample", llm_mode="bedrock",
+        run_scope_id="phase2-cmp-cap-hit",
+    )
+    assert calls == [], "tail synthesis must not invoke provider when daily cap is exceeded"
+    assert any("本次比較未使用線上模型綜合" in s for s in result.comparison.limits)
+    assert any(e["tool"] == "comparison.synthesis.skipped" for e in result.log.events)
+    assert _RESERVATION._reserved == pytest.approx(0.0)
+
+    # 2) Sub-runs pass, but daily cap is exhausted right after sub-runs → tail skipped.
+    # (pl.run is mocked here, so daily_cap_exceeded is only called by the tail gate.)
+    calls.clear()
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: True)
+    monkeypatch.setattr(
+        pl, "run",
+        lambda coin, query, qtype, offline=False, data_dir=None, _log=None, **kw: (
+            _comparison_subrun_report(coin), _comparison_evidence(coin), _log or ExecutionLog()
+        ),
+    )
+    result2 = pl.run_comparison(
+        "BTC", "ETH", "比較", data_mode="sample", llm_mode="bedrock",
+        run_scope_id="phase2-cmp-cap-after-subruns",
+    )
+    assert calls == [], "tail synthesis must re-check daily cap after sub-runs complete"
+    assert any("本次比較未使用線上模型綜合" in s for s in result2.comparison.limits)
+    assert _RESERVATION._reserved == pytest.approx(0.0)
+
+    # 3) Sub-runs degraded (e.g. unpriced AgentCore) → tail skipped even if cap not hit.
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+    monkeypatch.setattr(
+        pl, "run",
+        lambda coin, query, qtype, offline=False, data_dir=None, _log=None, **kw: (
+            _comparison_subrun_report(coin, degraded=True), _comparison_evidence(coin),
+            _log or ExecutionLog(),
+        ),
+    )
+    result3 = pl.run_comparison(
+        "BTC", "ETH", "比較", data_mode="sample", llm_mode="bedrock",
+        run_scope_id="phase2-cmp-subrun-degraded",
+    )
+    assert calls == []
+    assert any("本次比較未使用線上模型綜合" in s for s in result3.comparison.limits)
+
+
+def test_run_comparison_online_synthesis_reserves_and_ledgers_cost(monkeypatch):
+    """PENDING-12: admitted tail synthesis reserves budget, records llm.cost and append_run."""
+    from trustforge.budget_guard import _RESERVATION, daily_cost_usd
+    from trustforge.ledger import get_ledger
+
+    valid_synthesis = json.dumps({
+        "conclusion": "線上綜合：BTC 動能優於 ETH",
+        "overall_confidence": 0.7,
+        "dimensions": [
+            {"dimension": dim, "finding": "雙邊結構化比較", "confidence": 0.6,
+             "decision": "normal", "a_evidence_refs": [0], "b_evidence_refs": [0]}
+            for dim in ("價格動能", "鏈上活動", "市場情緒", "生態發展")
+        ],
+    }, ensure_ascii=False)
+
+    class _SynthesisClient:
+        def __init__(self, *, offline: bool = False, stance_offline=None):
+            self.offline = offline
+            self.stance_offline = offline if stance_offline is None else stance_offline
+            self.config = BedrockConfig(model_id=_PRICED_MODEL)
+            self.cost_events: list[dict] = []
+
+        def complete(self, system: str, prompt: str) -> LLMResult:
+            assert self.offline is False
+            return LLMResult(
+                text=valid_synthesis, input_tokens=500, output_tokens=100,
+                model_id=_PRICED_MODEL,
+            )
+
+    monkeypatch.setenv("BEDROCK_MODEL_ID", _PRICED_MODEL)
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+    monkeypatch.setattr(
+        pl, "run",
+        lambda coin, query, qtype, offline=False, data_dir=None, _log=None, **kw: (
+            _comparison_subrun_report(coin), _comparison_evidence(coin),
+            _log or ExecutionLog(),
+        ),
+    )
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", _SynthesisClient)
+
+    before_cost = daily_cost_usd()
+    result = pl.run_comparison(
+        "BTC", "ETH", "比較", data_mode="sample", llm_mode="bedrock",
+        run_scope_id="phase2-cmp-online-synthesis",
+    )
+
+    assert result.comparison.conclusion == "線上綜合：BTC 動能優於 ETH"
+    synth_costs = [
+        c for c in _cost_events(result.log)
+        if c["tokens_in"] == 500 and c["tokens_out"] == 100
+    ]
+    # Haiku pricing: 500/1M * $1 + 100/1M * $5 = $0.001
+    assert len(synth_costs) == 1
+    assert synth_costs[0]["cost_usd"] == pytest.approx(0.001)
+    assert daily_cost_usd() == pytest.approx(before_cost + 0.001)
+    records = get_ledger().read_all()
+    assert any(
+        r.get("question_type") == "comparison_synthesis"
+        and r.get("total_cost_usd") == pytest.approx(0.001)
+        for r in records
+    )
+    assert _RESERVATION._reserved == pytest.approx(0.0)

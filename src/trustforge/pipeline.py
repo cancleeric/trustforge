@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
 from .agent.orchestrator import run_agent_pipeline
@@ -16,6 +17,7 @@ from .budget_guard import (
     daily_cap_exceeded,
     narrative_model_priced,
     online_stance_requested,
+    record_unledgered_spend,
     release_request_budget,
     mark_reservation_accounting_uncertain,
     budget_reservation_backend,
@@ -25,9 +27,10 @@ from .budget_guard import (
 from .comparison_contract import ComparisonRunResult, build_comparison_report
 from .execlog import ExecutionLog
 from .ingestion.base import collect, execution_log_context
+from .ledger import append_run, estimate_cost
 from .policy import PolicyExecutor
 from .ports import LLMProvider, NullLLMAdapter, resolve_providers
-from .schema import COIN_POOL, Evidence, QuestionType, Report
+from .schema import COIN_POOL, Evidence, QuestionType, Report, iso_utc
 from .skills import run_skill_manifest
 
 
@@ -558,23 +561,110 @@ def run_comparison(
         evidence_b=evidence_b,
     )
 
-    # CA-05: If Bedrock is available, enhance with LLM synthesis
+    # CA-05: If Bedrock is available, enhance with LLM synthesis.
+    # PENDING-12 (#1446): the two sub-runs may already have degraded offline
+    # (daily cap / unpriced model / rate limit), or exhausted the daily cap
+    # themselves. Re-check admission, reserve budget, and ledger actual
+    # synthesis usage instead of blindly calling with offline=False.
     if resolved_llm_mode == "bedrock" and comparison is not None:
-        try:
-            from .comparison_synthesis import synthesize_comparison_with_bedrock
+        _sub_degraded = any(
+            "本次未使用線上深度分析" in limit
+            for limit in (*report_a.limits, *report_b.limits)
+        )
+        _skip_reason: str | None = None
+        if offline:
+            _skip_reason = "offline"
+        elif _sub_degraded or daily_cap_exceeded():
+            _skip_reason = "cap"
+        elif not narrative_model_priced():
+            _skip_reason = "unpriced_model"
+        elif force_stance_offline and online_stance_requested():
+            _skip_reason = "rate_limit"
 
-            synthesis_providers = resolve_providers(offline=offline, default_llm="bedrock")
-            synthesis_client = _client_from_llm_provider(
-                synthesis_providers.llm,
-                offline=offline,
-                stance_offline=offline,
+        _synthesis_reservation: float | None = None
+        if _skip_reason is None:
+            _synthesis_reservation = try_reserve_request_budget()
+            if _synthesis_reservation is None:
+                _skip_reason = "cap"
+
+        if _skip_reason is not None:
+            _skip_notes = {
+                "offline": "本次比較未使用線上模型綜合（離線模式），已保留結構化規則比較結果。",
+                "cap": "本次比較未使用線上模型綜合（今日線上模型預算已達上限或子分析已降級離線），已保留結構化規則比較結果。",
+                "unpriced_model": "本次比較未使用線上模型綜合（所設定的線上模型尚未登記計價），已保留結構化規則比較結果。",
+                "rate_limit": "本次比較未使用線上模型綜合（本 IP 線上分析請求過於頻繁），已保留結構化規則比較結果。",
+            }
+            comparison.limits.append(_skip_notes[_skip_reason])
+            log.record(
+                "comparison.synthesis.skipped",
+                params={"reason": _skip_reason},
+                summary=f"比較尾端線上模型合成未放行（{_skip_reason}），保留結構化比較",
             )
-            comparison = synthesize_comparison_with_bedrock(
-                synthesis_client, comparison, evidence_a, evidence_b
-            )
-        except Exception:
-            # Bedrock failure → keep deterministic fallback
-            pass
+        else:
+            _durable_synthesis_commit = False
+            _events_before_synthesis = len(log.events)
+            try:
+                from .comparison_synthesis import synthesize_comparison_with_bedrock
+
+                synthesis_providers = resolve_providers(offline=False, default_llm="bedrock")
+                synthesis_client = _client_from_llm_provider(
+                    synthesis_providers.llm,
+                    offline=False,
+                    stance_offline=True,
+                )
+                comparison = synthesize_comparison_with_bedrock(
+                    synthesis_client, comparison, evidence_a, evidence_b, log=log,
+                )
+                # Every successful complete() (including attempts whose JSON
+                # failed validation and triggered a retry) emits a
+                # comparison.bedrock.call event with real token usage.
+                _synthesis_calls = [
+                    e["params"]
+                    for e in log.events[_events_before_synthesis:]
+                    if e["tool"] == "comparison.bedrock.call"
+                ]
+                _synthesis_run_calls: list[dict[str, Any]] = []
+                _synthesis_total_cost = 0.0
+                for call in _synthesis_calls:
+                    model_id = call.get("model_id")
+                    tokens_in = int(call.get("input_tokens", 0) or 0)
+                    tokens_out = int(call.get("output_tokens", 0) or 0)
+                    cost = estimate_cost(model_id, tokens_in, tokens_out)
+                    log.record_llm_cost(model_id, tokens_in, tokens_out, cost)
+                    _synthesis_run_calls.append({
+                        "model": model_id,
+                        "tokens_in": tokens_in,
+                        "tokens_out": tokens_out,
+                        "cost_usd": cost,
+                    })
+                    _synthesis_total_cost = round(_synthesis_total_cost + cost, 6)
+                if _synthesis_run_calls:
+                    _persisted = append_run({
+                        "ts": iso_utc(time.time()),
+                        "question_type": "comparison_synthesis",
+                        "coin": f"{coin_a}-{coin_b}",
+                        "offline": False,
+                        "calls": _synthesis_run_calls,
+                        "total_cost_usd": _synthesis_total_cost,
+                    })
+                    if not _persisted and _synthesis_total_cost > 0:
+                        record_unledgered_spend(_synthesis_total_cost)
+                    _durable_synthesis_commit = _persisted
+            except Exception:
+                # Synthesis failure → keep deterministic fallback; reservation
+                # still settles in finally (retained if shared spend is uncertain).
+                comparison.limits.append(
+                    "本次比較線上模型合成失敗，已保留結構化規則比較結果。"
+                )
+            finally:
+                if (
+                    _synthesis_reservation is not None
+                    and not _durable_synthesis_commit
+                    and budget_reservation_backend() == "dynamodb"
+                ):
+                    mark_reservation_accounting_uncertain(_synthesis_reservation)
+                else:
+                    release_request_budget(_synthesis_reservation)
 
     return ComparisonRunResult(
         report_a=report_a,
