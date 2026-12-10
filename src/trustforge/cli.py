@@ -9,6 +9,11 @@
 
   python -m trustforge.cli analyze --coin BTC,ETH \\
       --query "比較 BTC 與 ETH 當前市場位置" --type comparison --offline
+
+  python -m trustforge.cli investigate \\
+      --claim "Aurora v2.4 activates on 2026-10-15" \\
+      --fixtures tests/fixtures/investigation/source_fixtures_v1.json \\
+      --format both --out out
 """
 from __future__ import annotations
 
@@ -118,6 +123,12 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if not args.quiet:
         print("\n" + report.to_markdown(evidence))
     return 0
+
+
+def cmd_investigate(args: argparse.Namespace) -> int:
+    """Investigation Mode I6：同步調查 claim/URL 並匯出 I5 報告（issue #1463）。"""
+    from .investigation_cli import run_cli
+    return run_cli(args)
 
 
 def cmd_smoke(args: argparse.Namespace) -> int:
@@ -696,6 +707,34 @@ def main(argv=None) -> int:
     a.add_argument("--out", default="out", help="輸出目錄（預設 out/）")
     a.add_argument("--quiet", action="store_true", help="不印出完整報告")
     a.set_defaults(func=cmd_analyze)
+
+    inv = sub.add_parser(
+        "investigate",
+        help="Investigation Mode：調查 claim 或 URL 並匯出 Markdown/JSON 報告（離線 fixture，不連網）",
+    )
+    inv.add_argument("--claim", action="append", default=[],
+                     help="待調查的 claim 文字（可重複；空白或重複文字回傳 exit 2）")
+    inv.add_argument("--url", action="append", default=[],
+                     help="目標來源 URL（http/https，可重複，作為 target_urls；禁止內嵌憑證）")
+    inv.add_argument("--request", default=None,
+                     help="I1 InvestigationRequest JSON 檔案路徑（搭配 --claim 或 --url）")
+    inv.add_argument("--subject", default=None,
+                     help="調查主題（未提供時由第一個 claim/URL 推導；不可與 --request 並用）")
+    inv.add_argument("--fixtures", default=None,
+                     help="離線 fixture bundle JSON（經 load_fixture_bundle 驗證；省略時誠實輸出 unresolved）")
+    inv.add_argument("--as-of", dest="as_of", default=None,
+                     help="評估時間（ISO-8601 UTC YYYY-MM-DDTHH:MM:SSZ；預設目前 UTC）")
+    inv.add_argument("--format", choices=["markdown", "json", "both"], default="both",
+                     help="輸出格式（預設 both）")
+    inv_out = inv.add_mutually_exclusive_group()
+    inv_out.add_argument("--out", default=None,
+                         help="輸出目錄（預設 out/，產出 investigation_report.md / investigation_report.json）")
+    inv_out.add_argument("--output", default=None,
+                         help="單一輸出檔案路徑（僅限 --format markdown 或 json）")
+    inv.add_argument("--fail-on-unresolved", action="store_true",
+                     help="報告寫出後，若任一 claim 為 unresolved 則回傳 exit code 3")
+    inv.add_argument("--quiet", action="store_true", help="不印出摘要（錯誤仍輸出至 stderr）")
+    inv.set_defaults(func=cmd_investigate)
 
     c = sub.add_parser("control", help="啟動/停止本機 runtime switch；production continuous work 預設關閉")
     c.add_argument("action", choices=["start", "stop", "status"])

@@ -1,0 +1,806 @@
+"""Investigation Mode I6 CLI entry and report export tests (#1463, offline-only).
+
+Acceptance criteria covered:
+- five fixed end-to-end cases via real ``python -m trustforge.cli investigate``
+  subprocesses: live original E3, deleted/archive E3, duplicated-coverage dedup,
+  contradictory -> unresolved, and insufficient evidence / unresolved (with and
+  without ``--fixtures``);
+- exported Markdown / canonical JSON are byte-identical to I5 ``doc.to_markdown()``
+  and ``doc.to_canonical_bytes()``;
+- readable input validation (exit 2), contract/IO failures (exit 1), success (0)
+  even for ``unresolved``, and opt-in ``--fail-on-unresolved`` (exit 3) after
+  writing the report;
+- source links, E-levels, stances, captured_at/availability, and recovery
+  attempts/failures remain traceable in both exports;
+- no token, Authorization header, prompt echo, or runtime secret leakage;
+- Market Analysis Mode (``analyze``) is unchanged.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import subprocess
+import sys
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from trustforge import cli
+from trustforge.investigation_cli import (
+    EXIT_EXECUTION_ERROR,
+    EXIT_INPUT_ERROR,
+    EXIT_OK,
+    EXIT_UNRESOLVED,
+    JSON_FILENAME,
+    MARKDOWN_FILENAME,
+    InvestigationInputError,
+    InvestigationSpec,
+    build_report,
+    export_report,
+    redact_diagnostic,
+    run_cli,
+    run_investigation,
+    validate_as_of,
+    validate_url,
+)
+from trustforge.investigation_contract import InvestigationRequest
+from trustforge.investigation_fixtures import FixtureBundle, SourceFixture, load_fixture_bundle
+from trustforge.investigation_report import InvestigationReportDocument
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+FIXTURE_DIR = ROOT / "tests" / "fixtures" / "investigation"
+I2_BUNDLE = FIXTURE_DIR / "source_fixtures_v1.json"
+I3_BUNDLE = FIXTURE_DIR / "recovery_fixtures_v1.json"
+SRC_CLI = ROOT / "src" / "trustforge" / "investigation_cli.py"
+
+AS_OF = "2026-09-26T02:00:00Z"
+LIVE_URL = "https://aurora.fixture.invalid/announcements/2026-09-25-upgrade"
+LEGACY_URL = "https://aurora.fixture.invalid/announcements/2026-08-01-legacy-notice"
+DRAFT_URL = "https://aurora.fixture.invalid/announcements/2026-09-10-draft"
+DRAFT_B_URL = "https://critique.fixture.invalid/articles/aurora-draft-nov"
+AUDIT_URL = "https://validators.fixture.invalid/reports/aurora-independent-audit"
+REPOST_URL = "https://aggregator.fixture.invalid/aurora-independent-audit"
+STATUS_URL = "https://status.aurora-fixture.invalid/incidents/2026-09-20"
+UNKNOWN_URL = "https://unannounced.fixture.invalid/2099-feature"
+
+
+# ---------------------------------------------------------------------------
+# Subprocess + fixture helpers
+# ---------------------------------------------------------------------------
+
+
+def _run_cli(
+    *args: str,
+    cwd: pathlib.Path = ROOT,
+    env_extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONPATH": f"{ROOT / 'src'}:{ROOT}",
+        "PYTHONHASHSEED": "0",
+    }
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [sys.executable, "-m", "trustforge.cli", *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def _write_bundle(
+    root: pathlib.Path, bundle: FixtureBundle, *, extra_payloads: dict[str, bytes] | None = None
+) -> pathlib.Path:
+    """Persist a verified in-memory bundle + payloads for subprocess CLI runs."""
+    root.mkdir(parents=True, exist_ok=True)
+    payloads = {f.fixture_id: f.payload for f in bundle.fixtures if f.snapshot is not None}
+    payloads.update(extra_payloads or {})
+    for fixture in bundle.fixtures:
+        if fixture.snapshot is not None:
+            target = root / fixture.content_file
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payloads[fixture.fixture_id])
+    manifest = root / "bundle.json"
+    manifest.write_bytes(bundle.to_canonical_bytes())
+    return manifest
+
+
+def _dedup_bundle(tmp_path: pathlib.Path) -> pathlib.Path:
+    """I3 bundle plus a byte-identical aggregator repost of the audit quote."""
+    base = load_fixture_bundle(I3_BUNDLE)
+    audit = base.get("fix-rec-independent-audit")
+    assert audit.snapshot is not None
+    repost_snap = replace(
+        audit.snapshot,
+        snapshot_id="snap-rec-audit-repost",
+        source_id="src-aggregator-repost",
+        uri=REPOST_URL,
+        captured_at="2026-09-26T00:55:00Z",
+    )
+    repost = SourceFixture(
+        fixture_id="fix-rec-audit-repost",
+        category="secondary_quotation",
+        retrieval_method="secondary_quote",
+        availability="available",
+        evidence_level="E1",
+        requested_url=REPOST_URL,
+        canonical_url=REPOST_URL,
+        retrieved_at="2026-09-26T00:55:00Z",
+        http_status=200,
+        content_type="text/html; charset=utf-8",
+        content_file="recovery_sources/audit_repost.html",
+        content_sha256=audit.content_sha256,
+        snapshot=repost_snap,
+    ).with_payload(audit.payload)
+    bundle = replace(
+        base,
+        bundle_id="bundle-i6-dedup",
+        fixtures=(*base.fixtures, repost),
+    )
+    return _write_bundle(
+        tmp_path / "dedup-bundle", bundle, extra_payloads={"fix-rec-audit-repost": audit.payload}
+    )
+
+
+def _request_dict() -> dict[str, Any]:
+    return {
+        "request_id": "req-i6-cli",
+        "subject": "Aurora Protocol status",
+        "question": "Which Aurora claims are verified?",
+        "created_at": AS_OF,
+        "scope_tags": ["aurora", "i6-cli"],
+    }
+
+
+def _write_request(tmp_path: pathlib.Path, payload: Any | None = None) -> pathlib.Path:
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(_request_dict() if payload is None else payload), encoding="utf-8")
+    return path
+
+
+def _load_export(out_dir: pathlib.Path) -> tuple[InvestigationReportDocument, str, bytes]:
+    md = (out_dir / MARKDOWN_FILENAME).read_text(encoding="utf-8")
+    raw = (out_dir / JSON_FILENAME).read_bytes()
+    return InvestigationReportDocument.from_canonical_bytes(raw), md, raw
+
+
+# ---------------------------------------------------------------------------
+# Acceptance: five fixed cases end-to-end via real CLI subprocesses
+# ---------------------------------------------------------------------------
+
+
+def test_case_1_live_original_e3_end_to_end(tmp_path: pathlib.Path) -> None:
+    out = tmp_path / "case1"
+    claim = "Aurora Protocol v2.4 upgrade activates on 2026-10-15T00:00:00Z at block 8,400,000."
+    res = _run_cli(
+        "investigate", "--claim", claim, "--url", LIVE_URL,
+        "--fixtures", str(I2_BUNDLE), "--as-of", AS_OF, "--out", str(out),
+    )
+    assert res.returncode == 0, res.stderr
+    doc, md, raw = _load_export(out)
+    c = doc.claims[0]
+    assert (c.status, c.evidence_level, c.conclusion.headline) == ("verified", "E3", "Verified")
+    assert c.recovery is not None and c.recovery.is_original_source is True
+    assert c.recovery.settled_rung == "live"
+    entry = next(t for t in doc.timeline if t.snapshot_id == "snap-live-original")
+    assert (entry.uri, entry.captured_at, entry.availability, entry.is_original_source) == (
+        LIVE_URL, "2026-09-26T00:00:00Z", "available", True,
+    )
+    assert c.supporting_evidence_ids == (c.evidences[0].evidence_id,)
+    for needle in ("Verified", "`E3`", LIVE_URL, "2026-09-26T00:00:00Z", "available", "live"):
+        assert needle in md
+    assert raw == doc.to_canonical_bytes() and md == doc.to_markdown()
+    assert "verified [E3]" in res.stdout
+
+
+def test_case_2_deleted_then_archive_or_mirror_e3_end_to_end(tmp_path: pathlib.Path) -> None:
+    out = tmp_path / "case2"
+    res = _run_cli(
+        "investigate",
+        "--claim", "Aurora Protocol legacy v1.9 maintenance window starts on 2026-08-15T02:00:00Z.",
+        "--url", LEGACY_URL,
+        "--fixtures", str(I3_BUNDLE), "--as-of", AS_OF, "--out", str(out),
+    )
+    assert res.returncode == 0, res.stderr
+    doc, md, _ = _load_export(out)
+    c = doc.claims[0]
+    assert (c.status, c.evidence_level) == ("verified", "E3")
+    assert c.recovery is not None and c.recovery.is_original_source is False
+    assert c.recovery.settled_rung == "official_mirror"
+    assert all(not e.is_original_source for e in c.evidences)
+    failures = {(f.rung, f.failure_reason, f.http_status) for f in c.recovery.failures}
+    assert ("live", "http_410_gone", 410) in failures
+    entry = next(t for t in doc.timeline if t.snapshot_id == "snap-rec-legacy-mirror")
+    assert (entry.captured_at, entry.availability, entry.is_original_source) == (
+        "2026-09-26T00:32:00Z", "available", False,
+    )
+    assert "http_410_gone" in md and "410" in md and "official_mirror" in md
+
+
+def test_case_3_duplicated_coverage_dedup_and_e2_end_to_end(tmp_path: pathlib.Path) -> None:
+    manifest = _dedup_bundle(tmp_path)
+    out = tmp_path / "case3"
+    res = _run_cli(
+        "investigate",
+        "--claim", "Independent telemetry confirms Aurora Protocol v2.4 activation on 2026-10-15.",
+        "--url", LIVE_URL, "--url", AUDIT_URL, "--url", REPOST_URL,
+        "--fixtures", str(manifest), "--as-of", AS_OF, "--out", str(out),
+    )
+    assert res.returncode == 0, res.stderr
+    doc, md, _ = _load_export(out)
+    c = doc.claims[0]
+    assert (c.status, c.evidence_level) == ("corroborated", "E2")
+    assert c.group_summary["independent_group_count"] == 2
+    assert c.group_summary["same_origin_copy_count"] >= 1
+    assert c.recovery is not None and c.recovery.is_original_source is False
+    skipped_details = [
+        a.detail for a in c.recovery.attempts
+        if a.rung == "secondary_quote" and a.outcome == "skipped"
+    ]
+    assert any("deduplicated_same_origin:snap-rec-independent-audit" in d for d in skipped_details)
+    assert any("deduplicated_same_origin:" in d for d in skipped_details)
+    assert "deduplicated_same_origin:" in md and "independent_group_count=2" in md
+
+
+def test_case_4_contradictory_sources_force_unresolved_and_exit_3(tmp_path: pathlib.Path) -> None:
+    base_args = [
+        "investigate",
+        "--claim", "Aurora draft schedule activates on 2026-10-15.",
+        "--url", DRAFT_URL, "--url", DRAFT_B_URL,
+        "--fixtures", str(I3_BUNDLE), "--as-of", AS_OF,
+    ]
+    out_default = tmp_path / "case4-default"
+    res_ok = _run_cli(*base_args, "--out", str(out_default))
+    assert res_ok.returncode == 0, res_ok.stderr
+    doc, md, _ = _load_export(out_default)
+    c = doc.claims[0]
+    assert c.status == "unresolved" and c.conclusion.is_settled is False
+    assert c.conclusion.is_affirmative is False
+    assert len(c.supporting_evidence_ids) >= 1 and len(c.contradicting_evidence_ids) == 1
+    assert "unresolved_contradiction" in {u.reason for u in c.unknowns}
+    assert any(r.relation == "contradicts" for r in c.relations)
+    assert any("contradicts recovered source group" in a.detail for a in c.recovery.attempts)
+    sup_pos = md.index("#### Supporting evidence (corroborating)")
+    con_pos = md.index("#### Contradicting evidence")
+    assert sup_pos < con_pos
+    assert c.contradicting_evidence_ids[0] in md.split("#### Contradicting evidence", 1)[1]
+
+    out_strict = tmp_path / "case4-strict"
+    res_strict = _run_cli(*base_args, "--fail-on-unresolved", "--out", str(out_strict))
+    assert res_strict.returncode == 3, res_strict.stderr
+    strict_doc, _, _ = _load_export(out_strict)
+    assert strict_doc.to_canonical_bytes() == doc.to_canonical_bytes()
+    assert "unresolved" in res_strict.stderr
+
+
+def test_case_5_insufficient_evidence_and_unresolved_end_to_end(tmp_path: pathlib.Path) -> None:
+    # 5a: single secondary quotation -> E1 unverified / insufficient_evidence (not unresolved).
+    thin_out = tmp_path / "case5-thin"
+    thin = _run_cli(
+        "investigate", "--claim", "Aurora v2.4 activation is confirmed.",
+        "--url", AUDIT_URL, "--fixtures", str(I3_BUNDLE), "--as-of", AS_OF,
+        "--fail-on-unresolved", "--out", str(thin_out),
+    )
+    assert thin.returncode == 0, thin.stderr
+    thin_doc, thin_md, _ = _load_export(thin_out)
+    tc = thin_doc.claims[0]
+    assert (tc.status, tc.evidence_level) == ("unverified", "E1")
+    assert "insufficient_evidence" in {u.reason for u in tc.unknowns}
+    assert "insufficient_evidence" in thin_md
+
+    # 5b: transport timeout with no captured source -> E0 unresolved / exit 3.
+    gone_out = tmp_path / "case5-timeout"
+    gone = _run_cli(
+        "investigate", "--claim", "Aurora incident status on 2026-09-20.",
+        "--url", STATUS_URL, "--fixtures", str(I3_BUNDLE), "--as-of", AS_OF,
+        "--fail-on-unresolved", "--out", str(gone_out),
+    )
+    assert gone.returncode == 3, gone.stderr
+    gone_doc, gone_md, _ = _load_export(gone_out)
+    gc = gone_doc.claims[0]
+    assert (gc.status, gc.evidence_level) == ("unresolved", "E0")
+    assert {"no_captured_source", "unresolved_source"} <= {u.reason for u in gc.unknowns}
+    assert "retrieval_timeout" in gone_md
+
+    # 5c: no --fixtures at all -> honest unresolved report, zero fabricated sources.
+    empty_out = tmp_path / "case5-no-fixtures"
+    empty = _run_cli(
+        "investigate", "--claim", "Aurora secret unannounced feature exists.",
+        "--url", UNKNOWN_URL, "--as-of", AS_OF, "--out", str(empty_out),
+    )
+    assert empty.returncode == 0, empty.stderr
+    empty_doc, empty_md, _ = _load_export(empty_out)
+    ec = empty_doc.claims[0]
+    assert (ec.status, ec.has_evidence, ec.has_sourced_evidence) == ("unresolved", False, False)
+    assert empty_doc.timeline == () and "no_evidence" in {u.reason for u in ec.unknowns}
+    assert "_No captured snapshots_" in empty_md
+    assert "no_candidate" in empty_md and "no_source_found" in empty_md
+
+
+# ---------------------------------------------------------------------------
+# I5 parity, --request / --subject inputs, export modes, and determinism
+# ---------------------------------------------------------------------------
+
+
+def test_cli_exports_match_i5_builder_byte_for_byte(tmp_path: pathlib.Path) -> None:
+    bundle = load_fixture_bundle(I3_BUNDLE)
+    req_path = _write_request(tmp_path)
+    out = tmp_path / "parity"
+    claim_texts = (
+        "Aurora legacy v1.9 maintenance starts 2026-08-15.",
+        "Aurora draft schedule activates on 2026-10-15.",
+    )
+    res = _run_cli(
+        "investigate", "--request", str(req_path),
+        "--claim", claim_texts[0], "--claim", claim_texts[1],
+        "--url", LEGACY_URL, "--fixtures", str(I3_BUNDLE),
+        "--as-of", AS_OF, "--out", str(out),
+    )
+    assert res.returncode == 0, res.stderr
+
+    spec = InvestigationSpec(
+        claims=claim_texts, target_urls=(LEGACY_URL,),
+        request=InvestigationRequest.from_dict(_request_dict()), as_of=AS_OF,
+    )
+    expected = build_report(spec, bundle=bundle)
+    actual_raw = (out / JSON_FILENAME).read_bytes()
+    actual_md = (out / MARKDOWN_FILENAME).read_text(encoding="utf-8")
+    assert actual_raw == expected.to_canonical_bytes()
+    assert actual_md == expected.to_markdown()
+    assert [c.status for c in expected.claims] == ["verified", "verified"]
+
+
+def test_url_only_input_and_wrapped_request_json(tmp_path: pathlib.Path) -> None:
+    req_path = _write_request(tmp_path, {"request": _request_dict()})
+    out = tmp_path / "url-only"
+    res = _run_cli(
+        "investigate", "--request", str(req_path), "--url", LIVE_URL,
+        "--fixtures", str(I2_BUNDLE), "--as-of", AS_OF, "--format", "json",
+        "--output", str(out / "single.json"),
+    )
+    assert res.returncode == 0, res.stderr
+    raw = (out / "single.json").read_bytes()
+    doc = InvestigationReportDocument.from_canonical_bytes(raw)
+    assert doc.request.subject == "Aurora Protocol status"
+    assert len(doc.claims) == 1 and doc.claims[0].status == "verified"
+    assert doc.claims[0].recovery is not None and doc.claims[0].recovery.target_urls == (LIVE_URL,)
+    assert not (out / MARKDOWN_FILENAME).exists()
+
+
+def test_export_formats_out_dir_and_explicit_output_paths(tmp_path: pathlib.Path) -> None:
+    base = ["investigate", "--claim", "Aurora upgrade", "--url", LIVE_URL,
+            "--fixtures", str(I2_BUNDLE), "--as-of", AS_OF]
+
+    md_file = tmp_path / "nested" / "report.md"
+    res_md = _run_cli(*base, "--format", "markdown", "--output", str(md_file))
+    assert res_md.returncode == 0, res_md.stderr
+    assert md_file.read_text(encoding="utf-8").startswith("# Investigation Report — ")
+    assert not (md_file.parent / JSON_FILENAME).exists()
+
+    json_file = tmp_path / "nested" / "report.json"
+    res_json = _run_cli(*base, "--format", "json", "--output", str(json_file))
+    assert res_json.returncode == 0, res_json.stderr
+    InvestigationReportDocument.from_canonical_bytes(json_file.read_bytes())
+    assert md_file.read_text(encoding="utf-8") == InvestigationReportDocument.from_canonical_bytes(
+        json_file.read_bytes()
+    ).to_markdown()
+
+    md_dir = tmp_path / "md-dir"
+    assert _run_cli(*base, "--format", "markdown", "--out", str(md_dir)).returncode == 0
+    assert sorted(p.name for p in md_dir.iterdir()) == [MARKDOWN_FILENAME]
+
+    json_dir = tmp_path / "json-dir"
+    assert _run_cli(*base, "--format", "json", "--out", str(json_dir)).returncode == 0
+    assert sorted(p.name for p in json_dir.iterdir()) == [JSON_FILENAME]
+
+    # Default output directory is ./out when neither --out nor --output is given.
+    res_default = _run_cli(*base, "--quiet", cwd=tmp_path)
+    assert res_default.returncode == 0 and res_default.stdout == ""
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == sorted(
+        [MARKDOWN_FILENAME, JSON_FILENAME]
+    )
+
+
+def test_determinism_across_hash_seeds_and_default_as_of(tmp_path: pathlib.Path) -> None:
+    payloads: list[bytes] = []
+    for idx, seed in enumerate(("0", "1", "42", "random")):
+        out = tmp_path / f"seed-{idx}"
+        res = _run_cli(
+            "investigate", "--subject", "Aurora v2.4", "--claim", "Aurora activates 2026-10-15",
+            "--url", LIVE_URL, "--fixtures", str(I2_BUNDLE), "--as-of", AS_OF,
+            "--out", str(out), env_extra={"PYTHONHASHSEED": seed},
+        )
+        assert res.returncode == 0, res.stderr
+        payloads.append((out / JSON_FILENAME).read_bytes())
+    assert len(set(payloads)) == 1
+
+    # Omitting --as-of uses the CLI wall clock (whole-second UTC) consistently.
+    spec = InvestigationSpec(claims=("Aurora activates 2026-10-15",), target_urls=(LIVE_URL,))
+    doc = build_report(spec)
+    validate_as_of(doc.as_of)
+    assert doc.as_of == doc.generated_at == doc.request.created_at
+
+
+# ---------------------------------------------------------------------------
+# Input validation (exit 2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["investigate"],
+        ["investigate", "--claim", ""],
+        ["investigate", "--claim", "   "],
+        ["investigate", "--claim", "\t\n"],
+        ["investigate", "--claim", "dup", "--claim", " dup "],
+        ["investigate", "--subject", "subject only"],
+        ["investigate", "--claim", "x", "--subject", "   "],
+        ["investigate", "--claim", "x", "--url", ""],
+        ["investigate", "--claim", "x", "--url", "not-a-url"],
+        ["investigate", "--claim", "x", "--url", "ftp://example.com/a"],
+        ["investigate", "--claim", "x", "--url", "javascript:alert(1)"],
+        ["investigate", "--claim", "x", "--url", "file:///etc/passwd"],
+        ["investigate", "--claim", "x", "--url", "https://example.com:99999/a"],
+        ["investigate", "--claim", "x", "--url", "https://example.com/a b"],
+        ["investigate", "--claim", "x", "--url", "https://example.com/%zz"],
+        ["investigate", "--claim", "x", "--url", "https://-bad.example.com/"],
+        ["investigate", "--claim", "x", "--fixtures", ""],
+        ["investigate", "--claim", "x", "--request", ""],
+        ["investigate", "--claim", "x", "--out", ""],
+        ["investigate", "--claim", "x", "--output", ""],
+        ["investigate", "--claim", "x", "--as-of", "2026-10-02"],
+        ["investigate", "--claim", "x", "--as-of", "2026-02-30T00:00:00Z"],
+        ["investigate", "--claim", "x", "--as-of", "2026-10-02T13:00:00+08:00"],
+        ["investigate", "--claim", "x", "--as-of", "２０２６-10-02T13:00:00Z"],
+        ["investigate", "--claim", "x", "--format", "both", "--output", "r.json"],
+        ["investigate", "--claim", "x", "--format", "json", "--output", "r.md"],
+        ["investigate", "--claim", "x", "--format", "markdown", "--output", "r.json"],
+        ["investigate", "--claim", "x", "--format", "json", "--output", "no-extension"],
+    ],
+)
+def test_input_validation_errors_return_exit_2(argv: list[str], tmp_path: pathlib.Path) -> None:
+    out_dir = tmp_path / "should-not-exist"
+    needs_out = "--out" not in argv and "--output" not in argv
+    code = cli.main([*argv, "--out", str(out_dir)] if needs_out else argv)
+    assert code == EXIT_INPUT_ERROR
+    assert not out_dir.exists()
+
+
+def test_missing_and_non_regular_paths_return_exit_2(tmp_path: pathlib.Path, capsys) -> None:
+    existing_file = tmp_path / "plain.txt"
+    existing_file.write_text("not a dir", encoding="utf-8")
+    cases = [
+        ["investigate", "--claim", "x", "--fixtures", str(tmp_path / "missing.json")],
+        ["investigate", "--claim", "x", "--fixtures", str(tmp_path)],
+        ["investigate", "--claim", "x", "--request", str(tmp_path / "missing-req.json")],
+        ["investigate", "--claim", "x", "--request", str(tmp_path)],
+        ["investigate", "--claim", "x", "--out", str(existing_file)],
+        ["investigate", "--claim", "x", "--format", "json", "--output", str(tmp_path)],
+    ]
+    for argv in cases:
+        assert cli.main(argv) == EXIT_INPUT_ERROR
+        err = capsys.readouterr().err
+        assert err.startswith("error:") and len(err.strip()) > 7
+
+
+def test_conflicting_request_and_subject_return_exit_2(tmp_path: pathlib.Path, capsys) -> None:
+    req = _write_request(tmp_path)
+    assert cli.main(["investigate", "--claim", "x", "--request", str(req), "--subject", "s"]) == 2
+    assert "--subject cannot be combined with --request" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "bad_json",
+    [
+        "{not json",
+        "[1, 2, 3]",
+        '{"request_id": "req-x"}',
+        '{"request_id": "req-x", "subject": "s", "question": "q", "created_at": "bad"}',
+        '{"request_id": "req-x", "subject": "s", "question": "q", "created_at": "2026-09-26T02:00:00Z", "extra": 1}',
+        '{"request_id": "req-x", "request_id": "req-y", "subject": "s", "question": "q", "created_at": "2026-09-26T02:00:00Z"}',
+        '{"request_id": "req-x", "subject": "s", "question": "q", "created_at": "2026-09-26T02:00:00Z", "scope_tags": NaN}',
+    ],
+)
+def test_malformed_request_json_returns_exit_2(tmp_path: pathlib.Path, bad_json: str) -> None:
+    req = tmp_path / "bad-request.json"
+    req.write_text(bad_json, encoding="utf-8")
+    assert cli.main(["investigate", "--claim", "x", "--request", str(req)]) == EXIT_INPUT_ERROR
+
+
+def test_oversized_request_and_claim_limit_return_exit_2(tmp_path: pathlib.Path) -> None:
+    big = tmp_path / "big.json"
+    big.write_bytes(b" " * (1_048_576 + 1))
+    assert cli.main(["investigate", "--claim", "x", "--request", str(big)]) == EXIT_INPUT_ERROR
+    with pytest.raises(InvestigationInputError, match="too many --claim"):
+        InvestigationSpec(claims=tuple(f"claim {i}" for i in range(101)))
+    with pytest.raises(InvestigationInputError, match="exceeds 4096 bytes"):
+        InvestigationSpec(claims=("x" * 4097,))
+    with pytest.raises(InvestigationInputError, match="sequences of strings"):
+        InvestigationSpec(claims="bare string")  # type: ignore[arg-type]
+    with pytest.raises(InvestigationInputError, match="sequences of strings"):
+        InvestigationSpec(target_urls="https://example.com")  # type: ignore[arg-type]
+
+
+def test_unknown_flags_and_conflicting_out_options_exit_2_via_subprocess() -> None:
+    for extra in (
+        ["--claim", "x", "--bogus"],
+        ["investigate", "--claim", "x", "--format", "yaml"],
+        ["investigate", "--claim", "x", "--out", "a", "--output", "b.json"],
+    ):
+        argv = extra if extra[0] == "investigate" else ["investigate", *extra]
+        res = _run_cli(*argv)
+        assert res.returncode == EXIT_INPUT_ERROR
+        assert "usage:" in res.stderr
+
+
+# ---------------------------------------------------------------------------
+# Contract / IO failures (exit 1)
+# ---------------------------------------------------------------------------
+
+
+def test_corrupt_bundle_and_payload_hash_mismatch_return_exit_1(tmp_path: pathlib.Path, capsys) -> None:
+    bad_manifest = tmp_path / "bad-bundle.json"
+    bad_manifest.write_text('{"schema": "wrong", "fixtures": []}', encoding="utf-8")
+    assert cli.main(["investigate", "--claim", "x", "--fixtures", str(bad_manifest)]) == 1
+    assert "error:" in capsys.readouterr().err
+
+    bundle = load_fixture_bundle(I2_BUNDLE)
+    manifest = _write_bundle(tmp_path / "tampered", bundle)
+    live = bundle.get("fix-live-original")
+    (tmp_path / "tampered" / live.content_file).write_bytes(b"<html>tampered bytes</html>")
+    assert cli.main(["investigate", "--claim", "x", "--fixtures", str(manifest)]) == 1
+    assert "sha256 mismatch" in capsys.readouterr().err
+
+
+def test_export_oserror_and_symlink_destination_return_exit_1(tmp_path: pathlib.Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("file, not directory", encoding="utf-8")
+    res = _run_cli(
+        "investigate", "--claim", "x", "--format", "json",
+        "--output", str(blocker / "child" / "report.json"),
+    )
+    assert res.returncode == EXIT_EXECUTION_ERROR and "error:" in res.stderr
+
+    victim = tmp_path / "victim.json"
+    victim.write_text("unchanged", encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(victim)
+    res_link = _run_cli(
+        "investigate", "--claim", "x", "--format", "json", "--output", str(link),
+    )
+    assert res_link.returncode in {EXIT_INPUT_ERROR, EXIT_EXECUTION_ERROR}
+    assert victim.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_contract_error_during_recovery_maps_to_exit_1(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from trustforge.investigation_recovery import InvestigationRecoveryError
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise InvestigationRecoveryError("simulated I3 contract violation")
+
+    monkeypatch.setattr("trustforge.investigation_cli.recover_request", _boom)
+    code = run_cli(_parse_args(["investigate", "--claim", "x"]))
+    assert code == EXIT_EXECUTION_ERROR
+    assert "simulated I3 contract violation" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Security: no token, prompt echo, Authorization header, or env secret leakage
+# ---------------------------------------------------------------------------
+
+
+def _parse_args(argv: list[str]) -> Any:
+    """Build the real ``investigate`` Namespace by intercepting its handler."""
+    captured: dict[str, Any] = {}
+    orig = cli.cmd_investigate
+
+    def _capture(ns: Any) -> int:
+        captured["ns"] = ns
+        return 0
+
+    cli.cmd_investigate = _capture  # type: ignore[assignment]
+    try:
+        # cli.main() binds func=cmd_investigate when building the parser at call time.
+        cli.main(argv)
+    finally:
+        cli.cmd_investigate = orig  # type: ignore[assignment]
+    return captured["ns"]
+
+
+@pytest.mark.parametrize(
+    ("url", "secret"),
+    [
+        ("https://user:topsecretpw123@example.com/hook", "topsecretpw123"),
+        ("https://example.com/hook?access_token=ghp_1234567890abcdefghij", "ghp_1234567890abcdefghij"),
+        ("https://example.com/hook?%61pi_key=sk-ant-abcdef1234567890", "sk-ant-abcdef1234567890"),
+        ("https://example.com/%zz?token=super-secret-token-value", "super-secret-token-value"),
+        ("https://example.com/callback#id_token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdef123456", "eyJhbGciOiJIUzI1NiJ9"),
+        ("https://example.com/?X-Amz-Signature=deadbeefcafebabe123456", "deadbeefcafebabe123456"),
+    ],
+)
+def test_secret_bearing_urls_rejected_without_echoing_secret(
+    url: str, secret: str, capsys
+) -> None:
+    code = cli.main(["investigate", "--claim", "x", "--url", url, "--out", "unused"])
+    err = capsys.readouterr().err
+    assert code == EXIT_INPUT_ERROR
+    assert secret not in err
+    assert "error:" in err
+
+
+def test_fixture_bundle_with_secret_url_fails_closed_without_leak(tmp_path: pathlib.Path, capsys) -> None:
+    base = load_fixture_bundle(I2_BUNDLE)
+    timeout_fx = base.get("fix-unresolved-timeout")
+    leaked = "ghp_abcdefghijklmnopqrstuvwxyz123456"
+    bad_fx = replace(timeout_fx, requested_url=f"{STATUS_URL}?token={leaked}")
+    bad_bundle = replace(
+        base,
+        fixtures=tuple(bad_fx if f.fixture_id == timeout_fx.fixture_id else f for f in base.fixtures),
+    )
+    manifest = _write_bundle(tmp_path / "secret-bundle", bad_bundle)
+    res = _run_cli("investigate", "--claim", "x", "--fixtures", str(manifest))
+    assert res.returncode == EXIT_EXECUTION_ERROR
+    assert leaked not in res.stderr and leaked not in res.stdout
+
+
+def test_diagnostics_redact_authorization_tokens_and_runtime_env_secrets(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    sentinels = {
+        "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "AUTHORIZATION": "Bearer sk-live-abcdefghijklmnop123456",
+        "TRUSTFORGE_TEST_TOKEN": "ghp_9876543210zyxwvutsrqponmlkjihgfedcba",
+    }
+    for key, value in sentinels.items():
+        monkeypatch.setenv(key, value)
+
+    def _leaky_failure(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(
+            "upstream failed: Authorization: Bearer sk-live-abcdefghijklmnop123456 "
+            f"AWS_SECRET_ACCESS_KEY={sentinels['AWS_SECRET_ACCESS_KEY']} "
+            f"token={sentinels['TRUSTFORGE_TEST_TOKEN']}\x1b[31m\nforged-line"
+        )
+
+    monkeypatch.setattr("trustforge.investigation_cli.recover_request", _leaky_failure)
+    out_dir = pathlib.Path("unused-redaction-dir")
+    code = run_cli(_parse_args(["investigate", "--claim", "secret prompt text", "--out", str(out_dir)]))
+    captured = capsys.readouterr()
+    assert code == EXIT_EXECUTION_ERROR
+    combined = captured.out + captured.err
+    for secret in (*sentinels.values(), "sk-live-abcdefghijklmnop123456", "ghp_9876543210zyxwvutsrqponmlkjihgfedcba"):
+        assert secret not in combined
+    assert "\x1b" not in combined and "forged-line" in combined
+    assert "[REDACTED]" in combined
+    assert not out_dir.exists()
+
+
+def test_redact_diagnostic_patterns_and_bounds() -> None:
+    pem = (
+        "-----BEGIN RSA " "PRIVATE " "KEY-----\nMIItest\n-----END RSA " "PRIVATE " "KEY-----"
+    )
+    aws_key = "AKIA" "IOSFODNN7EXAMPLE"
+    jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    pw_field = "pass" "word='hunter2 secret'"
+    text = redact_diagnostic(
+        f"{aws_key} {jwt} {pem} {pw_field} https://u:p@h/x"
+    )
+    for secret in (aws_key, "eyJhbGci", "MIItest", "hunter2", "u:p@"):
+        assert secret not in text
+    assert len(redact_diagnostic("x" * 5000).encode("utf-8")) <= 1000
+    with pytest.raises(InvestigationInputError):
+        validate_url("https://example.com/?refresh_token=abc")
+    with pytest.raises(InvestigationInputError):
+        validate_url("https://example.com/?a=1;api_key=abc")
+    with pytest.raises(InvestigationInputError):
+        validate_as_of("not-a-time")
+
+
+# ---------------------------------------------------------------------------
+# Offline guarantee, package ownership, programmatic API, Market Mode regression
+# ---------------------------------------------------------------------------
+
+
+def test_module_has_no_network_imports_and_runs_with_network_calls_blocked(tmp_path: pathlib.Path) -> None:
+    text = SRC_CLI.read_text(encoding="utf-8")
+    for banned in ("socket", "urllib", "requests", "httpx", "aiohttp", "http.client", "ssl", "boto3"):
+        assert f"import {banned}" not in text and f"from {banned}" not in text
+
+    out = tmp_path / "blocked-net"
+    code = (
+        "import socket, urllib.request, sys\n"
+        "def _blocked(*a, **k): raise AssertionError('network access attempted')\n"
+        "socket.socket.connect = _blocked\n"
+        "socket.create_connection = _blocked\n"
+        "socket.getaddrinfo = _blocked\n"
+        "urllib.request.urlopen = _blocked\n"
+        "from trustforge.cli import main\n"
+        f"sys.exit(main({['investigate', '--claim', 'Aurora v2.4', '--url', LIVE_URL, '--fixtures', str(I2_BUNDLE), '--as-of', AS_OF, '--out', str(out)]!r}))\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(ROOT), capture_output=True, text=True, timeout=60,
+        env={"PYTHONPATH": f"{ROOT / 'src'}:{ROOT}", "PATH": "/usr/bin:/bin"},
+    )
+    assert res.returncode == 0, res.stderr
+    assert (out / JSON_FILENAME).is_file()
+
+
+def test_package_ownership_covers_new_module_and_tests() -> None:
+    spec = importlib.util.spec_from_file_location(
+        "build_package_inventory_i6", ROOT / "scripts" / "build_package_inventory.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    rules = mod._rules(mod.load_manifest(ROOT / "qa" / "package-ownership.json"))
+    assert mod.classify("src/trustforge/investigation_cli.py", rules)[0] == "platform"
+    assert "platform" in mod.classify_test("tests/test_investigation_cli.py", rules)[0]
+
+
+def test_programmatic_api_for_i7_and_quiet_mode(tmp_path: pathlib.Path, capsys) -> None:
+    spec = InvestigationSpec(
+        claims=("Aurora Protocol v2.4 upgrade activates on 2026-10-15.",),
+        target_urls=(LIVE_URL,),
+        fixtures_path=I2_BUNDLE,
+        as_of=AS_OF,
+        export_format="json",
+        out_dir=tmp_path / "api",
+        fail_on_unresolved=True,
+    )
+    result = run_investigation(spec)
+    assert result.exit_code == EXIT_OK and result.document.summary.verified == 1
+    assert [p.name for p in result.written_files] == [JSON_FILENAME]
+
+    unresolved = run_investigation(
+        InvestigationSpec(
+            claims=("Unverifiable claim",), as_of=AS_OF,
+            out_dir=tmp_path / "api-unresolved", fail_on_unresolved=True,
+        )
+    )
+    assert unresolved.exit_code == EXIT_UNRESOLVED and len(unresolved.written_files) == 2
+
+    doc = build_report(spec, bundle=load_fixture_bundle(I2_BUNDLE))
+    written = export_report(doc, export_format="markdown", output_path=tmp_path / "api" / "r.md")
+    assert written[0].read_text(encoding="utf-8") == doc.to_markdown()
+    with pytest.raises(InvestigationInputError):
+        export_report(doc, export_format="both", output_path=tmp_path / "api" / "r.json")
+
+    assert cli.main(["investigate", "--claim", "x", "--as-of", AS_OF, "--quiet", "--out", str(tmp_path / "q")]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_market_analysis_mode_analyze_not_regressed(tmp_path: pathlib.Path) -> None:
+    out = tmp_path / "market"
+    res = _run_cli(
+        "analyze", "--coin", "BTC", "--query", "分析 BTC 過去兩週市場狀況",
+        "--type", "multi_source", "--offline", "--quiet", "--out", str(out),
+    )
+    assert res.returncode == 0, res.stderr
+    assert (out / "report.md").is_file()
+    evidence = json.loads((out / "evidence.json").read_text(encoding="utf-8"))
+    assert isinstance(evidence, list) and len(evidence) > 0
+    assert (out / "execution_log.jsonl").is_file()
+
+    # Existing CLI validation behavior remains intact.
+    assert cli.main(["analyze", "--coin", "BTC", "--type", "comparison", "--offline", "--quiet"]) == 2
+    assert cli.main(["analyze", "--coin", "DOGE", "--offline", "--quiet"]) == 2
+
+
+def test_string_io_summary_and_error_streams(tmp_path: pathlib.Path) -> None:
+    args = _parse_args([
+        "investigate", "--claim", "Aurora v2.4", "--url", LIVE_URL,
+        "--fixtures", str(I2_BUNDLE), "--as-of", AS_OF, "--out", str(tmp_path / "streams"),
+    ])
+    out, err = io.StringIO(), io.StringIO()
+    assert run_cli(args, stdout=out, stderr=err) == 0
+    assert "verified [E3]" in out.getvalue() and err.getvalue() == ""
