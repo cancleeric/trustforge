@@ -209,7 +209,7 @@ def run(coin: str, query: str, qtype: QuestionType,
         *,
         pre_reserved: bool = False,
         accounting_authority: str | None = None,
-        locale: str = "zh-Hant",
+        locale: str | None = None,
         ledger_persistence_observer: Callable[[bool, float], None] | None = None,
         ) -> tuple[Report, list[Evidence], ExecutionLog]:
     """跑完整管線：collect → 多步 agent 推理 → 報告。回傳 (report, evidence, log)。
@@ -437,18 +437,20 @@ def run(coin: str, query: str, qtype: QuestionType,
             offline=llm_offline,
             stance_offline=stance_offline,
         )
+        # Forward #1406 kwargs only when explicitly requested so legacy callers
+        # and strict-signature test doubles keep the exact pre-#1406 call shape.
+        _agent_kwargs: dict[str, Any] = {}
+        if locale is not None:
+            _agent_kwargs["locale"] = locale
+        if accounting_authority is not None:
+            _agent_kwargs["ledger_extra"] = {"accounting_authority": accounting_authority}
         report, evidence = run_agent_pipeline(
             query, coin, qtype, docs,
             client=llm_client, log=log,
             ledger_persistence_observer=_observe_ledger_persistence,
             run_scope_id=run_scope_id,
             model_provider=providers.model,
-            locale=locale,
-            ledger_extra=(
-                {"accounting_authority": accounting_authority}
-                if accounting_authority
-                else None
-            ),
+            **_agent_kwargs,
         )
         if "report" in _runtime_policies:
             _apply_report_policy(

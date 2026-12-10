@@ -479,6 +479,21 @@ def test_comparison_variants_and_nfkc(q):
     assert compile_analysis_intent(q, ["BTC", "ETH"]).matched_official_template == "dual_asset_comparison"
 
 
+def test_legacy_pipeline_run_preserves_strict_run_agent_pipeline_signature(monkeypatch):
+    """Pre-#1406 strict fakes (no **kwargs) must not receive unset new kwargs."""
+    seen = {}
+
+    def strict_pipeline(query, coin, qtype, docs, client=None, log=None,
+                        ledger_persistence_observer=None, run_scope_id="", model_provider=None):
+        seen["ok"] = True
+        return SimpleNamespace(limits=[]), []
+
+    monkeypatch.setattr(pipeline, "collect", lambda *a, **kw: [SimpleNamespace(id="d")])
+    monkeypatch.setattr(pipeline, "run_agent_pipeline", strict_pipeline)
+    pipeline.run("BTC", "q", pipeline.QuestionType.MULTI_SOURCE, offline=True, run_scope_id="s")
+    assert seen == {"ok": True}
+
+
 def test_llm_overflow_fallback_and_recursive_authority_keys():
     def huge_parser(_q, assets):
         return {

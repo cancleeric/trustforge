@@ -2020,7 +2020,7 @@ def run_agent_pipeline(
     run_scope_id: str = "",
     model_provider: ModelProvider | None = None,
     *,
-    locale: str = _loc.DEFAULT_LOCALE,
+    locale: str | None = None,
     ledger_extra: dict[str, Any] | None = None,
 ) -> tuple[Report, list[Evidence]]:
     """三步驟顯式推理鏈。
@@ -2188,7 +2188,7 @@ def run_agent_pipeline(
         kernel_judgment=kernel_judgment,
         run_scope_id=run_scope_id,
         model_provider=model_provider,
-        locale=locale,
+        **({"locale": locale} if locale is not None else {}),
     )
     # 防禦性再收割一次（demo 可靠性 #32 追加 cost-integrity HIGH 修正）：
     # build_report() 內部已在 Step2.5 偵測後自行收割一次，這裡屬於
