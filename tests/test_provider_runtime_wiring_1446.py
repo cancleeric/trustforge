@@ -1532,3 +1532,171 @@ def test_run_comparison_online_synthesis_reserves_and_ledgers_cost(monkeypatch):
         for r in records
     )
     assert _RESERVATION._reserved == pytest.approx(0.0)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 9. PENDING-13 / R4-1: comparison synthesis preserves AgentCore authoritative cost
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_VALID_SYNTHESIS_JSON = json.dumps({
+    "conclusion": "AgentCore 綜合：BTC 動能優於 ETH",
+    "overall_confidence": 0.72,
+    "dimensions": [
+        {"dimension": dim, "finding": "雙邊結構化比較", "confidence": 0.6,
+         "decision": "normal", "a_evidence_refs": [0], "b_evidence_refs": [0]}
+        for dim in ("價格動能", "鏈上活動", "市場情緒", "生態發展")
+    ],
+}, ensure_ascii=False)
+
+
+def _run_agentcore_comparison_synthesis(monkeypatch, agentcore_output: dict):
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+    monkeypatch.setattr(
+        pl, "run",
+        lambda coin, query, qtype, offline=False, data_dir=None, _log=None, **kw: (
+            _comparison_subrun_report(coin), _comparison_evidence(coin),
+            _log or ExecutionLog(),
+        ),
+    )
+    real_resolve = pl.resolve_providers
+    monkeypatch.setattr(
+        pl, "resolve_providers",
+        lambda **kw: real_resolve(
+            **kw,
+            agentcore_invoker=lambda **k: {
+                "run_id": "ac-synth", "status": "succeeded", "output": agentcore_output,
+            },
+        ),
+    )
+    return pl.run_comparison(
+        "BTC", "ETH", "比較", data_mode="sample", llm_mode="bedrock",
+        run_scope_id="phase2-cmp-ac-authoritative",
+    )
+
+
+def test_agentcore_comparison_synthesis_missing_usage_ledgers_conservative_bound(monkeypatch):
+    """PENDING-13 / R4-1: AgentCore synthesis without usage records >= $0.05 in
+    both llm.cost and comparison_synthesis ledger (not estimate_cost(..., 0, 0)=$0)."""
+    from trustforge.budget_guard import _RESERVATION
+    from trustforge.ledger import get_ledger
+
+    result = _run_agentcore_comparison_synthesis(
+        monkeypatch, {"completion": _VALID_SYNTHESIS_JSON}
+    )
+
+    assert result.comparison.conclusion == "AgentCore 綜合：BTC 動能優於 ETH"
+    synth_costs = [
+        c for c in _cost_events(result.log)
+        if c["tokens_in"] == 0 and c["tokens_out"] == 0 and c["cost_usd"] > 0
+    ]
+    assert len(synth_costs) == 1
+    assert synth_costs[0]["cost_usd"] >= 0.05
+
+    records = get_ledger().read_all()
+    synth_records = [r for r in records if r.get("question_type") == "comparison_synthesis"]
+    assert len(synth_records) == 1
+    assert synth_records[0]["total_cost_usd"] >= 0.05
+    assert _RESERVATION._reserved == pytest.approx(0.0)
+
+
+def test_agentcore_comparison_synthesis_preserves_remote_cost_usd_with_zero_tokens(monkeypatch):
+    """PENDING-13 / R4-1: remote cost_usd=$0.025 with 0 tokens is preserved end-to-end."""
+    from trustforge.ledger import get_ledger
+
+    result = _run_agentcore_comparison_synthesis(
+        monkeypatch,
+        {
+            "completion": _VALID_SYNTHESIS_JSON,
+            "usage": {"inputTokens": 0, "outputTokens": 0, "cost_usd": 0.025},
+        },
+    )
+
+    assert result.comparison.conclusion == "AgentCore 綜合：BTC 動能優於 ETH"
+    synth_costs = [
+        c for c in _cost_events(result.log)
+        if c["tokens_in"] == 0 and c["tokens_out"] == 0
+    ]
+    assert len(synth_costs) == 1
+    assert synth_costs[0]["cost_usd"] == pytest.approx(0.025)
+
+    synth_records = [
+        r for r in get_ledger().read_all()
+        if r.get("question_type") == "comparison_synthesis"
+    ]
+    assert len(synth_records) == 1
+    assert synth_records[0]["total_cost_usd"] == pytest.approx(0.025)
+
+
+def test_comparison_synthesis_zero_cost_does_not_release_dynamodb_reservation(monkeypatch):
+    """PENDING-13: online-admitted tail synthesis with $0 total cost retains
+    shared DynamoDB reservation instead of releasing on ledger write success."""
+    valid_zero_client_calls: list[str] = []
+
+    class _ZeroCostClient:
+        def __init__(self, *, offline: bool = False, stance_offline=None):
+            self.offline = offline
+            self.stance_offline = offline if stance_offline is None else stance_offline
+            self.config = BedrockConfig(model_id="unpriced-label")
+
+        def complete(self, system: str, prompt: str) -> LLMResult:
+            valid_zero_client_calls.append(prompt)
+            return LLMResult(
+                text=_VALID_SYNTHESIS_JSON, input_tokens=0, output_tokens=0,
+                model_id="unpriced-label",
+            )
+
+    monkeypatch.setenv("BEDROCK_MODEL_ID", _PRICED_MODEL)
+    monkeypatch.setenv("TRUSTFORGE_BUDGET_GUARD_BACKEND", "dynamodb")
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+    monkeypatch.setattr(
+        pl, "run",
+        lambda coin, query, qtype, offline=False, data_dir=None, _log=None, **kw: (
+            _comparison_subrun_report(coin), _comparison_evidence(coin),
+            _log or ExecutionLog(),
+        ),
+    )
+    monkeypatch.setattr("trustforge.bedrock.BedrockClient", _ZeroCostClient)
+    retained: list[float] = []
+    released: list[float] = []
+    monkeypatch.setattr(pl, "try_reserve_request_budget", lambda: 0.05)
+    monkeypatch.setattr(pl, "mark_reservation_accounting_uncertain", retained.append)
+    monkeypatch.setattr(pl, "release_request_budget", released.append)
+
+    pl.run_comparison(
+        "BTC", "ETH", "比較", data_mode="sample", llm_mode="bedrock",
+        run_scope_id="phase2-cmp-zero-dynamodb",
+    )
+
+    assert valid_zero_client_calls, "tail synthesis should have executed"
+    assert retained == [0.05]
+    assert released == []
+
+
+def test_run_comparison_rate_limit_reason_not_masked_by_subrun_degrade(monkeypatch):
+    """dev-manager suggestion: force_stance_offline + online_stance_requested
+    classifies tail skip as rate_limit even when sub-runs also degraded."""
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE", "1")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "arn:test:runtime")
+    monkeypatch.setenv("TRUSTFORGE_AGENTCORE_MODEL_ID", _PRICED_MODEL)
+    monkeypatch.setenv("TRUSTFORGE_ONLINE_STANCE", "1")
+    monkeypatch.setattr(pl, "daily_cap_exceeded", lambda: False)
+    monkeypatch.setattr(
+        pl, "run",
+        lambda coin, query, qtype, offline=False, data_dir=None, _log=None, **kw: (
+            _comparison_subrun_report(coin, degraded=True), _comparison_evidence(coin),
+            _log or ExecutionLog(),
+        ),
+    )
+
+    result = pl.run_comparison(
+        "BTC", "ETH", "比較", data_mode="live", llm_mode="bedrock",
+        force_stance_offline=True, run_scope_id="phase2-cmp-rate-limit-reason",
+    )
+
+    skipped = [e for e in result.log.events if e["tool"] == "comparison.synthesis.skipped"]
+    assert len(skipped) == 1
+    assert skipped[0]["params"]["reason"] == "rate_limit"
+    assert any("本 IP 線上分析請求過於頻繁" in s for s in result.comparison.limits)

@@ -55,12 +55,18 @@ class _ProviderClient:
         )()
         # Claim extraction on this bridge is deterministic regex, never LLM.
         self.last_claim_extraction_model_invoked = False
+        # Provider-authoritative cost of the most recent complete() call
+        # (e.g. AgentCore conservative bound or runtime cost_usd; #1446 R4-1).
+        self.last_cost_usd: float | None = None
 
     def complete(self, system: str, prompt: str) -> LLMResult:
         if self.offline:
+            self.last_cost_usd = None
             return LLMResult(text="[offline]", input_tokens=0, output_tokens=0, model_id=None)
         text = self._provider.complete(system, prompt)
         usage = getattr(self._provider, "last_usage", None)
+        raw_cost = getattr(usage, "cost_usd", None)
+        self.last_cost_usd = float(raw_cost) if raw_cost is not None else None
         return LLMResult(
             text=text,
             input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
@@ -574,12 +580,16 @@ def run_comparison(
         _skip_reason: str | None = None
         if offline:
             _skip_reason = "offline"
-        elif _sub_degraded or daily_cap_exceeded():
+        elif daily_cap_exceeded():
+            _skip_reason = "cap"
+        elif force_stance_offline and online_stance_requested():
+            # Check rate_limit before _sub_degraded so per-IP throttling is not
+            # misclassified as daily-cap exhaustion (dev-manager suggestion).
+            _skip_reason = "rate_limit"
+        elif _sub_degraded:
             _skip_reason = "cap"
         elif not narrative_model_priced():
             _skip_reason = "unpriced_model"
-        elif force_stance_offline and online_stance_requested():
-            _skip_reason = "rate_limit"
 
         _synthesis_reservation: float | None = None
         if _skip_reason is None:
@@ -629,7 +639,14 @@ def run_comparison(
                     model_id = call.get("model_id")
                     tokens_in = int(call.get("input_tokens", 0) or 0)
                     tokens_out = int(call.get("output_tokens", 0) or 0)
-                    cost = estimate_cost(model_id, tokens_in, tokens_out)
+                    estimated = estimate_cost(model_id, tokens_in, tokens_out)
+                    authoritative = call.get("cost_usd")
+                    if authoritative is not None and float(authoritative) > 0:
+                        # Preserve provider-authoritative cost (conservative
+                        # bound / remote cost_usd) without double-counting (#1446 R4-1).
+                        cost = round(max(estimated, float(authoritative)), 6)
+                    else:
+                        cost = estimated
                     log.record_llm_cost(model_id, tokens_in, tokens_out, cost)
                     _synthesis_run_calls.append({
                         "model": model_id,
@@ -649,7 +666,9 @@ def run_comparison(
                     })
                     if not _persisted and _synthesis_total_cost > 0:
                         record_unledgered_spend(_synthesis_total_cost)
-                    _durable_synthesis_commit = _persisted
+                    # Tail synthesis is always online-admitted: a $0 write must
+                    # not release shared DynamoDB capacity on write success alone.
+                    _durable_synthesis_commit = _persisted if _synthesis_total_cost > 0 else False
             except Exception:
                 # Synthesis failure → keep deterministic fallback; reservation
                 # still settles in finally (retained if shared spend is uncertain).
