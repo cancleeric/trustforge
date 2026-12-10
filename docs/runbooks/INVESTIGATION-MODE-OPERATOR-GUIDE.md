@@ -37,9 +37,9 @@ python -c "import trustforge; print(trustforge.__file__)"
 
 | 參數 | 必填 | 說明 |
 | --- | --- | --- |
-| `--claim TEXT` | 條件必填 | 待調查的原子 claim 文字，可重複傳入（上限 100 筆；不可空白或重複）。與 `--url` 至少提供一項。 |
-| `--url URL` | 條件必填 | 目標來源絕對 `http(s)` URL，可重複傳入（上限 100 個），作為 `target_urls` 範圍；禁止內嵌憑證。 |
-| `--request PATH` | 否 | I1 `InvestigationRequest` JSON 檔（亦接受 `{"request": {...}}` 包裝；上限 1 MiB，拒絕重複 key / NaN）。 |
+| `--claim TEXT` | 條件必填 | 待調查的原子 claim 文字，可重複傳入（上限 100 筆；不可空白、重複或含控制字元）。後續 `--url` 僅綁定至本 claim。 |
+| `--url URL` | 條件必填 | 目標來源絕對 `http(s)` URL（總上限 100 個），**綁定至其前方最近的 `--claim`**；禁止內嵌憑證或 secret 參數。 |
+| `--request PATH` | 否 | I1 `InvestigationRequest` JSON 檔（外層若有 `request` key 必須是唯一的 key；上限 1 MiB，拒絕 symlink / 重複 key / NaN）。 |
 | `--subject TEXT` | 否 | 調查主題；未提供時由第一個 claim 或 URL 推導。**不可與 `--request` 並用**。 |
 | `--fixtures PATH` | 否 | 離線 I2 fixture bundle JSON；所有 payload 必須通過 SHA-256 驗證。省略時輸出 `unresolved`。 |
 | `--as-of ISO_UTC` | 否 | 評估時間，嚴格格式 `YYYY-MM-DDTHH:MM:SSZ`；省略時取本機目前 UTC（整秒）。重現報告時務必固定。 |
@@ -49,19 +49,34 @@ python -c "import trustforge; print(trustforge.__file__)"
 | `--fail-on-unresolved` | 否 | 報告寫出後，若任一 claim 為 `unresolved`，回傳 exit code `3`（預設仍回傳 `0`）。 |
 | `--quiet` | 否 | 不印出 stdout 摘要；錯誤訊息仍輸出至 stderr。 |
 
-程式化呼叫可使用 `trustforge.investigation_cli.InvestigationSpec` 搭配
-`run_investigation(spec)` 或純函式 `build_report(spec, bundle=bundle)`。
+程式化呼叫使用 `InvestigationSpec(cases=(ClaimTarget(text=..., target_urls=(...)), ...), ...)`
+搭配 `run_investigation(spec)` 或純函式 `build_report(spec, bundle=load_bundle(path))`
+（`build_report` 不會自動從 `spec.fixtures_path` 讀檔；`bundle=None` 一律輸出 `unresolved`）。
 
-### 2.2 Exit codes
+### 2.2 Claim–URL 交錯配對與 URL 正規化規則
+
+1. **就近綁定、絕不廣播**：每個 `--url` 只綁定到它**前方最近的 `--claim`**。
+   多 claim 必須交錯書寫 `--claim A --url UA --claim B --url UB`；URL **不會**跨 claim 共用。
+2. **未綁定 URL 的 claim**：該 claim 的 scope 為空，即使 `--fixtures` 內有相同主題的來源，
+   也**絕不掃描整包 bundle**，一律誠實輸出 `unresolved`（`target_urls=[]`）。
+3. **拒絕模糊配對（exit `2`）**：`--url` 出現在第一個 `--claim` 之前會回傳 exit code `2`；
+   而 `--claim A --claim B --url UB` 中 `UB` 只綁定到 `B`（`A` 視為未綁定）。程式化
+   `InvestigationSpec(claims=(...), target_urls=(...))` 若同時給多個 claims 與 URLs
+   會拒絕廣播並拋錯，必須改用 `cases=(ClaimTarget(...), ...)` 明確配對。
+4. **純 URL 模式**：完全不提供 `--claim` 時，所有 `--url` 組成單一 URL 調查 claim。
+5. **URL 正規化**：比對前會剝除 `#fragment`、將 scheme/host 轉小寫（path/query 保留）；
+   userinfo（`user:pass@`）與巢狀編碼、全形／零寬字元偽裝的 secret query 參數一律拒絕。
+
+### 2.3 Exit codes
 
 | Exit code | 常數 | 含義 | Operator 處置 |
 | --- | --- | --- | --- |
 | `0` | `EXIT_OK` | 執行成功（包含 `verified`、`corroborated`、`unverified`，以及未加 `--fail-on-unresolved` 的 `unresolved`）。 | 檢查報告內各 claim 的 `status` 與 `unknowns`，勿僅看 exit code 就視為已證實。 |
 | `1` | `EXIT_EXECUTION_ERROR` | 執行期／合約／IO 錯誤：fixture 不存在或 SHA-256 不符、payload 竄改、bundle schema 錯誤、匯出路徑為 symlink 或不可寫、I3/I5 合約違規。 | 停止流程，檢查 stderr 的 `error:` 訊息與 bundle 完整性，禁止繞過雜湊檢查。 |
-| `2` | `EXIT_INPUT_ERROR` | CLI 輸入驗證失敗：缺少 `--claim`/`--url`、URL 含憑證或格式錯誤、`--as-of` 非 UTC 整秒格式、`--subject` 與 `--request` 並用、`--output` 副檔名與 `--format` 不符、參數數量超限。 | 修正指令參數後重跑；此時不會寫出報告。 |
+| `2` | `EXIT_INPUT_ERROR` | CLI 輸入驗證失敗：`--url` 置於首個 `--claim` 前、URL 含憑證/控制字元、輸出檔覆盖輸入檔、`--subject` 與 `--request` 並用、參數超限。 | 修正指令參數後重跑；此時不會寫出報告。 |
 | `3` | `EXIT_UNRESOLVED` | 已加上 `--fail-on-unresolved` 且至少一個 claim 為 `unresolved`；報告**已正常寫出**。 | 開啟 Markdown/JSON 檢視矛盾來源或 recovery failures，轉人工查證，不得當成肯定結論引用。 |
 
-### 2.3 五個固定案例指令（可複製執行）
+### 2.4 五個固定案例指令（可複製執行）
 
 以下五組指令與 `tests/test_investigation_golden_qa.py` 綁定，每次回歸皆會實際執行。
 
@@ -151,6 +166,38 @@ export PYTHONPATH=src:.
 `--fail-on-unresolved` 不會對 `unverified` 回傳 `3`；5b 未提供 `--fixtures`，
 狀態為 `unresolved`（`no_evidence`, `unresolved_source`），回傳 exit code `3`。
 
+### 2.5 多 claim 交錯配對範例
+
+同一 claim 綁定多個不同 `canonical_url` 的來源（含矛盾來源），未綁定 URL 的第三個 claim 保持 `unresolved`：
+
+```bash
+# multi-claim-example
+export PYTHONPATH=src:.
+.venv/bin/python -m trustforge.cli investigate \
+  --claim "Aurora draft schedule activates on 2026-10-15." \
+  --url "https://aurora.fixture.invalid/announcements/2026-09-10-draft" \
+  --url "https://critique.fixture.invalid/articles/aurora-draft-nov" \
+  --claim "Aurora Protocol legacy v1.9 maintenance window starts on 2026-08-15T02:00:00Z." \
+  --url "https://aurora.fixture.invalid/announcements/2026-08-01-legacy-notice" \
+  --claim "Unbound claim without any URL." \
+  --fixtures tests/fixtures/investigation/recovery_fixtures_v1.json \
+  --as-of 2026-12-11T00:00:00Z \
+  --fail-on-unresolved \
+  --out out/investigation-guide/multi-claim
+```
+
+### 2.6 Timeline 縮窄與原子寫入
+
+- **Timeline 僅含引用快照＋同源閉包**：報告 `timeline` 與 report-level `summary`
+  只保留實際被證據引用的快照，以及與其同源（共用正規化 URL、`content_hash`、
+  `source_id`，或顯式 `same_source_group` / `derives_from` / `same_entity`）的快照；
+  bundle 內無關快照不會混入。注意 claim 內的 `group_summary` 只統計該 claim **實際引用**
+  的快照（例如 mirror 已定論時，skipped 的 toolbar archive 會出現在 `timeline`
+  同源閉包中，但不計入該 claim 的 `group_summary.article_count`）。
+- **原子寫入與輸入保護**：`--request` 與 `--fixtures` 透過 `read_regular_file`
+  以 pinned fd 限量讀取；報告匯出前先對所有目標做 preflight（拒絕 symlink、
+  非一般檔案、覆蓋輸入檔），再經 `safe_fs.write_atomic` 寫入，避免中途失敗留下新舊混合的報告。
+
 ## 3. Recovery Ladder 七階說明
 
 I3 `recover_claim` 嚴格依照固定順序檢索；所有已註冊 provider 都會被查詢後才進行
@@ -213,13 +260,12 @@ I5 報告對未 settled 或存在不確定性的 claim 輸出結構化 `UnknownI
    `category="live_original"` 的離線捕獲紀錄；其新鮮度取決於 `retrieved_at`/`captured_at`
    與呼叫端給定的 `--as-of`。要接入真實 connector，須透過 `RecoveryProvider`
    介面另行註冊並審查。
-2. **URL scope 需列全矛盾來源 URL**：`target_urls`（`--url`）以
-   `fixture_url_components` 的 `requested_url` + `canonical_url` 傳遞閉包過濾；
-   `corroborates` / `contradicts` 關係**不會**自動擴大 URL scope。若矛盾報導位於
-   不同 URL component（例如 `critique.fixture.invalid/...`），必須將該 URL 一併列入
-   `--url`，否則該來源會被 scope 過濾而不會參與裁決。多 claim 共用一次 CLI 呼叫時，
-   所有 `--url` 會套用到每一個 claim；需要不同 URL scope 時請分次呼叫或使用
-   Python API `target_urls_by_claim`。
+2. **URL scope 需在同一 claim 下綁定全部矛盾來源 URL**：每個 claim 以正規化後的
+   `requested_url` + `canonical_url` 傳遞閉包過濾 fixture；`corroborates` / `contradicts`
+   關係**不會**自動擴大 URL scope。若矛盾報導位於不同 URL component（例如
+   `critique.fixture.invalid/...`），必須把該 URL 放在**同一個 `--claim` 之後**一併綁定，
+   否則會被 scope 過濾而不參與裁決（可能從 `unresolved` 變成單方面 `verified`）。
+   多 claim 批次調查請使用 CLI 交錯配對或 Python API `cases=(ClaimTarget(...), ...)`。
 3. **E0 / E4 目前僅能經 Python API 傳入**：CLI 沒有 `--inference` 或 `--reproduction`
    參數。E0 須由呼叫端顯式傳入 `inferences={claim_id: InferenceInput(...)}`；
    E4 須傳入 `reproductions_by_claim={claim_id: (ReproductionInput(...),)}`，
@@ -265,8 +311,8 @@ digest 不符時回傳 `1`；manifest 路徑或格式錯誤回傳 `2`。
   每類統計、每案 `status`/`evidence_level`/`group_summary`/`unknown_reasons`、
   每筆 citation 五項檢核（`exists_in_bundle`（同時比對 bundle 與 report timeline）、
   `hash_verified`、`uri_traceable`、`timestamp_valid`、`claim_relevant`）、
-  `latency_ms`、per-case `report_digest`
-  與整體 `golden_set_digest`。
+  `latency_ms`、`expected_timeline` 同源閉包檢核、per-case `report_digest`
+  與整體 `golden_set_digest`（QA 對 CLI 與 Python API 路徑皆執行 `audit_timeline_closure`）。
 - `out/investigation-golden-qa/golden_qa_report.md`：人類可讀摘要（Release Gates、
   分類統計表、每案結果表、每案 citation 與失敗明細）。
 

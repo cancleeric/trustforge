@@ -47,6 +47,7 @@ from trustforge.investigation_cli import (
     EXIT_UNRESOLVED,
     JSON_FILENAME,
     MARKDOWN_FILENAME,
+    ClaimTarget,
     InvestigationSpec,
     build_request_and_claims,
     export_report,
@@ -60,20 +61,24 @@ from trustforge.investigation_contract import (
     EVIDENCE_LEVELS,
     InvestigationContractError,
     InvestigationRequest,
+    SourceRelation,
+    SourceSnapshot,
     canonical_json_bytes,
 )
 from trustforge.investigation_fixtures import (
     FixtureBundle,
+    SourceFixture,
     sha256_digest,
 )
 from trustforge.investigation_recovery import (
     RECOVERY_RUNGS,
     REPRODUCTION_RUNG,
     InferenceInput,
+    RecoveryBatchResult,
     ReproductionInput,
     recover_request,
 )
-from trustforge.investigation_recovery_models import LEVEL_RANK, fixture_url_components
+from trustforge.investigation_recovery_models import LEVEL_RANK, UnionFind
 from trustforge.investigation_report import (
     InvestigationReportDocument,
     build_report_from_recovery,
@@ -110,8 +115,9 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z", re.ASCII)
 _AFFIRMATIVE_HEADLINE = re.compile(r"(?i)^\s*(verified|corroborated)\b")
 
 _SPEC_FIELDS = frozenset(
-    {"claims", "target_urls", "subject", "request", "as_of", "fail_on_unresolved"}
+    {"claims", "target_urls", "cases", "subject", "request", "as_of", "fail_on_unresolved"}
 )
+_CLAIM_CASE_FIELDS = frozenset({"text", "target_urls"})
 _CASE_FIELDS = frozenset(
     {
         "case_id", "category", "title", "description", "bundle", "spec",
@@ -123,7 +129,8 @@ _EXPECTED_FIELDS = frozenset(
         "status", "evidence_level", "settled_rung", "is_original_source",
         "conclusion_affirmative", "conclusion_settled", "group_summary",
         "unknown_reasons", "min_supporting_evidence", "min_contradicting_evidence",
-        "required_citations", "required_attempts", "exit_code", "report_digest",
+        "required_citations", "required_attempts", "expected_timeline",
+        "exit_code", "report_digest",
     }
 )
 _CITATION_FIELDS = frozenset(
@@ -241,9 +248,37 @@ class GoldenCase:
                 if raw_request is not None
                 else None
             )
+            raw_cases = data.get("cases")
+            claims = tuple(data.get("claims", ()))
+            urls = tuple(data.get("target_urls", ()))
+            if raw_cases is not None:
+                _require(
+                    isinstance(raw_cases, list) and not claims and not urls,
+                    f"{self.case_id}.spec cases must be a list and cannot combine with claims/target_urls",
+                )
+                cases = tuple(
+                    ClaimTarget(
+                        text=_strict_fields(f"{self.case_id}.spec.cases", c, _CLAIM_CASE_FIELDS)["text"],
+                        target_urls=tuple(c.get("target_urls", ())),
+                    )
+                    for c in raw_cases
+                )
+            elif claims:
+                # Explicit ClaimTarget binding: URLs bind only to their own claim,
+                # and a claim without URLs receives an empty scope (never bundle-wide).
+                if len(claims) > 1 and urls:
+                    raise InvestigationGoldenQAError(
+                        f"{self.case_id}.spec multiple claims require explicit per-claim cases"
+                    )
+                cases = tuple(
+                    ClaimTarget(text=text, target_urls=urls if index == 0 else ())
+                    for index, text in enumerate(claims)
+                )
+            else:
+                cases = ()
             return InvestigationSpec(
-                claims=tuple(data.get("claims", ())),
-                target_urls=tuple(data.get("target_urls", ())),
+                cases=cases,
+                target_urls=urls if not cases else (),
                 subject=data.get("subject", ""),
                 request=request,
                 fixtures_path=bundle_path,
@@ -348,7 +383,10 @@ class GoldenSetManifest:
                 raise InvestigationGoldenQAError(f"{case_id} must declare a fixture bundle")
 
             spec = _strict_fields(f"{case_id}.spec", item.get("spec"), _SPEC_FIELDS)
-            _require("claims" in spec or "target_urls" in spec, f"{case_id}.spec requires claims or target_urls")
+            _require(
+                bool({"claims", "target_urls", "cases"} & set(spec)),
+                f"{case_id}.spec requires claims, target_urls, or cases",
+            )
             inferences = tuple(item.get("inferences", ()))
             reproductions = tuple(item.get("reproductions", ()))
             expected = _validate_expected(case_id, _strict_fields(f"{case_id}.expected", item.get("expected"), _EXPECTED_FIELDS))
@@ -403,6 +441,12 @@ def _validate_expected(case_id: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     _check_count("min_contradicting_evidence", expected["min_contradicting_evidence"])
     _require(expected["exit_code"] in (EXIT_OK, EXIT_UNRESOLVED), f"{case_id} exit_code must be 0 or 3")
     _check_digest(f"{case_id}.report_digest", expected["report_digest"])
+    timeline = expected["expected_timeline"]
+    _require(isinstance(timeline, list), f"{case_id}.expected_timeline must be a list")
+    for sid in timeline:
+        _check_id(f"{case_id}.expected_timeline entry", sid)
+    _require(len(set(timeline)) == len(timeline), f"{case_id} duplicate expected_timeline ids")
+    expected["expected_timeline"] = sorted(timeline)
 
     citations = expected["required_citations"]
     _require(isinstance(citations, list), f"{case_id}.required_citations must be a list")
@@ -656,20 +700,104 @@ def _fixture_index(bundle: FixtureBundle | None) -> dict[str, Any]:
     }
 
 
+def _normalize_scope_url(url: str) -> str:
+    """Match I6 URL identity: strip fragment and lowercase scheme/host."""
+    try:
+        return validate_url(url, field_name="scope_url")
+    except (InvestigationContractError, ValueError):
+        return url.partition("#")[0]
+
+
+def _normalized_url_components(fixtures: Sequence[SourceFixture]) -> dict[str, frozenset[str]]:
+    """Connected components over normalized ``requested_url`` / ``canonical_url``."""
+    pairs = [
+        (_normalize_scope_url(fx.requested_url), _normalize_scope_url(fx.canonical_url) if fx.canonical_url else "")
+        for fx in fixtures
+    ]
+    urls = {u for pair in pairs for u in pair if u}
+    uf = UnionFind(urls)
+    for req, canon in pairs:
+        if canon:
+            uf.union(req, canon)
+    members: dict[str, set[str]] = {}
+    for url in urls:
+        members.setdefault(uf.find(url), set()).add(url)
+    frozen = {root: frozenset(m) for root, m in members.items()}
+    return {fx.fixture_id: frozen[uf.find(req)] for fx, (req, _) in zip(fixtures, pairs)}
+
+
+def _scope_fixtures(
+    fixtures: Sequence[SourceFixture], target_urls: Sequence[str]
+) -> tuple[SourceFixture, ...]:
+    """Restrict fixtures to the union of normalized target URL components."""
+    if not target_urls:
+        return ()
+    components = _normalized_url_components(fixtures)
+    targets = {_normalize_scope_url(u) for u in target_urls}
+    return tuple(f for f in fixtures if components[f.fixture_id] & targets)
+
+
 def _scoped_snapshot_ids(
     bundle: FixtureBundle | None, target_urls: Sequence[str]
-) -> frozenset[str] | None:
-    if bundle is None:
+) -> frozenset[str]:
+    if bundle is None or not target_urls:
         return frozenset()
-    if not target_urls:
-        return None
-    components = fixture_url_components(bundle.fixtures)
-    targets = set(target_urls)
     return frozenset(
         f.snapshot.snapshot_id
-        for f in bundle.fixtures
-        if f.snapshot is not None and (components[f.fixture_id] & targets)
+        for f in _scope_fixtures(bundle.fixtures, target_urls)
+        if f.snapshot is not None
     )
+
+
+def _same_origin_closure_sids(
+    fixtures: Sequence[SourceFixture],
+    cited_sids: set[str],
+    relations: Sequence[SourceRelation],
+) -> frozenset[str]:
+    """Cited snapshots plus same-origin closure (URL, hash, source_id, lineage)."""
+    if not cited_sids:
+        return frozenset()
+    components = _normalized_url_components(fixtures)
+    snap_ids = [f.snapshot.snapshot_id for f in fixtures if f.snapshot is not None]
+    uf = UnionFind(snap_ids)
+    by_source: dict[str, str] = {}
+    by_hash: dict[str, str] = {}
+    by_url: dict[str, str] = {}
+    for fx in fixtures:
+        snap = fx.snapshot
+        if snap is None:
+            continue
+        sid = snap.snapshot_id
+        uf.union(sid, by_source.setdefault(snap.source_id, sid))
+        uf.union(sid, by_hash.setdefault(snap.content_hash, sid))
+        for key in components[fx.fixture_id]:
+            uf.union(sid, by_url.setdefault(key, sid))
+    for rel in relations:
+        if rel.relation in {"same_source_group", "derives_from"} or rel.independence == "same_entity":
+            uf.union(rel.from_snapshot, rel.to_snapshot)
+    roots = {uf.find(sid) for sid in cited_sids if sid in snap_ids}
+    return frozenset(sid for sid in snap_ids if uf.find(sid) in roots)
+
+
+def audit_timeline_closure(
+    doc: InvestigationReportDocument,
+    bundle: FixtureBundle | None,
+    target_urls: Sequence[str],
+) -> tuple[str, ...]:
+    """Verify report timeline holds exactly cited snapshots + their same-origin closure."""
+    cited = {sid for claim in doc.claims for sid in claim.snapshot_ids}
+    actual = {t.snapshot_id for t in doc.timeline}
+    scoped = _scope_fixtures(bundle.fixtures, target_urls) if bundle is not None else ()
+    relations = bundle.effective_relations() if bundle is not None else doc.effective_relations
+    expected = _same_origin_closure_sids(scoped, cited, relations)
+    violations: list[str] = []
+    if not cited <= actual:
+        violations.append(f"timeline_missing_cited:{sorted(cited - actual)}")
+    if actual - expected:
+        violations.append(f"timeline_unrelated_snapshots:{sorted(actual - expected)}")
+    if expected - actual:
+        violations.append(f"timeline_missing_same_origin_closure:{sorted(expected - actual)}")
+    return tuple(violations)
 
 
 def audit_citations(
@@ -909,6 +1037,25 @@ def audit_unsupported_affirmatives(
 # ---------------------------------------------------------------------------
 
 
+def _scoped_sub_bundle(
+    bundle: FixtureBundle, target_urls: tuple[str, ...], *, scope_id: str
+) -> FixtureBundle:
+    """Mirror I6 per-claim URL scoping (normalized URL components only)."""
+    fixtures = _scope_fixtures(bundle.fixtures, target_urls) if target_urls else ()
+    sids = {f.snapshot.snapshot_id for f in fixtures if f.snapshot is not None}
+    relations = tuple(
+        r for r in bundle.relations if r.from_snapshot in sids and r.to_snapshot in sids
+    )
+    digest = hashlib.sha256(scope_id.encode("utf-8")).hexdigest()[:16]
+    return FixtureBundle(
+        bundle_id=f"bundle-scope-{digest}",
+        description=f"URL-scoped view of {bundle.bundle_id}",
+        created_at=bundle.created_at,
+        fixtures=fixtures,
+        relations=relations,
+    )
+
+
 def _execute_case(
     manifest: GoldenSetManifest, case: GoldenCase, work_root: Path
 ) -> tuple[InvestigationReportDocument, int, FixtureBundle | None, str, tuple[str, ...]]:
@@ -929,15 +1076,38 @@ def _execute_case(
 
     as_of = spec.as_of or manifest.default_as_of
     request, claims, targets_by_claim = build_request_and_claims(spec, as_of=as_of)
-    batch = recover_request(
-        request, claims, bundle=bundle, target_urls_by_claim=targets_by_claim,
-        inferences=case.inference_inputs(claims),
-        reproductions_by_claim=case.reproduction_inputs(claims),
-        generated_at=as_of,
+    inferences = case.inference_inputs(claims)
+    reproductions = case.reproduction_inputs(claims)
+    active = bundle if bundle is not None else FixtureBundle(
+        bundle_id="bundle-none", description="No bundle", created_at=as_of, fixtures=()
+    )
+    scoped_fixtures: dict[str, SourceFixture] = {}
+    scoped_relations: dict[str, SourceRelation] = {}
+    results = []
+    for claim in claims:
+        sub = _scoped_sub_bundle(active, targets_by_claim.get(claim.claim_id, ()), scope_id=claim.claim_id)
+        for fx in sub.fixtures:
+            scoped_fixtures[fx.fixture_id] = fx
+        for rel in sub.effective_relations():
+            scoped_relations[rel.relation_id] = rel
+        single = recover_request(
+            request, (claim,), bundle=sub,
+            inferences={claim.claim_id: inferences[claim.claim_id]} if claim.claim_id in inferences else None,
+            reproductions_by_claim={claim.claim_id: reproductions[claim.claim_id]} if claim.claim_id in reproductions else None,
+            generated_at=as_of,
+        )
+        results.append(single.results[0])
+    cited_sids = {snap.snapshot_id for result in results for snap in result.snapshots}
+    captured = tuple(f for f in scoped_fixtures.values() if f.snapshot is not None)
+    kept_sids = _same_origin_closure_sids(captured, cited_sids, tuple(scoped_relations.values()))
+    kept = tuple(f for f in captured if f.snapshot is not None and f.snapshot.snapshot_id in kept_sids)
+    batch = RecoveryBatchResult(
+        request=request, results=tuple(results),
+        snapshots=tuple(f.snapshot for f in kept if f.snapshot is not None),
+        relations=tuple(r for r in scoped_relations.values() if r.from_snapshot in kept_sids and r.to_snapshot in kept_sids),
     )
     doc = build_report_from_recovery(
-        batch, report_id=f"rep-golden-{case.case_id}", as_of=as_of,
-        fixtures=bundle.fixtures if bundle is not None else (),
+        batch, report_id=f"rep-golden-{case.case_id}", as_of=as_of, fixtures=kept,
     )
     written = export_report(doc, export_format="both", out_dir=spec.out_dir)
     payloads = {p.name: p.read_bytes() for p in written}
@@ -992,6 +1162,7 @@ def _check_expectations(
             f"contradicting_evidence: expected >= {exp['min_contradicting_evidence']}, got {len(claim.contradicting_evidence_ids)}"
         )
     _eq("exit_code", exit_code, exp["exit_code"])
+    _eq("timeline", sorted(t.snapshot_id for t in doc.timeline), exp["expected_timeline"])
     _eq("report_digest", digest, exp["report_digest"])
 
     attempts = claim.recovery.attempts if claim.recovery is not None else ()
@@ -1038,6 +1209,8 @@ def evaluate_case(
         failures.append(f"original_source_mislabels:{mislabels}")
     if unsupported:
         failures.append(f"unsupported_affirmative_conclusions:{unsupported}")
+    target_urls = tuple(dict.fromkeys(u for c in doc.claims if c.recovery for u in c.recovery.target_urls))
+    failures.extend(audit_timeline_closure(doc, bundle, target_urls))
     valid_count = sum(1 for c in citations if c.valid)
     return CaseQAResult(
         case_id=case.case_id, category=case.category, title=case.title,
@@ -1318,6 +1491,7 @@ __all__ = [
     "InvestigationGoldenQAError",
     "audit_citations",
     "audit_original_source_mislabels",
+    "audit_timeline_closure",
     "audit_unsupported_affirmatives",
     "compute_golden_set_digest",
     "evaluate_case",

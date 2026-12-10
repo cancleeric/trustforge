@@ -20,7 +20,12 @@ from dataclasses import replace
 
 import pytest
 
-from trustforge.investigation_cli import InvestigationSpec, build_report, build_request_and_claims
+from trustforge.investigation_cli import (
+    ClaimTarget,
+    InvestigationSpec,
+    build_report,
+    build_request_and_claims,
+)
 from trustforge.investigation_fixtures import FixtureBundle, load_fixture_bundle, sha256_digest
 from trustforge.investigation_golden_qa import (
     CATEGORY_TARGETS,
@@ -31,6 +36,7 @@ from trustforge.investigation_golden_qa import (
     InvestigationGoldenQAError,
     audit_citations,
     audit_original_source_mislabels,
+    audit_timeline_closure,
     audit_unsupported_affirmatives,
     compute_golden_set_digest,
     load_golden_manifest,
@@ -137,6 +143,15 @@ def test_golden_qa_twenty_of_twenty_pass_and_acceptance_gates() -> None:
         assert by_id[cid].status == "unverified" and by_id[cid].conclusion_affirmative is False
     for cid in ("unres-01", "unres-02"):
         assert by_id[cid].status == "unresolved" and by_id[cid].conclusion_affirmative is False
+
+    # Timeline narrowing: Python API E4 case excludes an unrelated bundle fixture,
+    # while arch-04 retains skipped toolbar archive in same-origin closure only.
+    live05 = _load_case(manifest, "live-05")
+    assert len(load_fixture_bundle(manifest.resolve_bundle(live05)).fixtures) == 2
+    assert live05.expected["expected_timeline"] == ["snap-g-live05-origin"]
+    arch04 = _load_case(manifest, "arch-04")
+    assert arch04.expected["expected_timeline"] == ["snap-g-arch04-mirror", "snap-g-arch04-toolbar"]
+    assert arch04.expected["group_summary"]["article_count"] == 1
 
     # Canonical QA comparison bytes exclude volatile latency and stay identical across runs.
     assert report.to_canonical_bytes() == run_golden_qa(manifest).to_canonical_bytes()
@@ -299,6 +314,78 @@ def test_e4_reproduction_only_settles_reproduction_and_never_marks_original(tmp_
 
 
 # ---------------------------------------------------------------------------
+# I6 claim–URL binding, timeline narrowing, and atomic export alignment
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.subprocess
+def test_multi_claim_interleaved_cli_and_unbound_claim_isolation(tmp_path: pathlib.Path) -> None:
+    legacy_url = "https://aurora.fixture.invalid/announcements/2026-08-01-legacy-notice"
+    draft_url = "https://aurora.fixture.invalid/announcements/2026-09-10-draft"
+    critique_url = "https://critique.fixture.invalid/articles/aurora-draft-nov"
+    out = tmp_path / "multi"
+    res = _run_py(
+        "-m", "trustforge.cli", "investigate",
+        "--claim", "Aurora draft schedule activates on 2026-10-15.",
+        "--url", draft_url, "--url", critique_url,
+        "--claim", "Aurora Protocol legacy v1.9 maintenance window starts on 2026-08-15T02:00:00Z.",
+        "--url", legacy_url,
+        "--claim", "Unbound claim without any URL.",
+        "--fixtures", str(I3_BUNDLE), "--as-of", AS_OF,
+        "--fail-on-unresolved", "--out", str(out),
+    )
+    assert res.returncode == 3, res.stderr
+    doc = json.loads((out / "investigation_report.json").read_text(encoding="utf-8"))
+    by_text = {c["text"]: c for c in doc["claims"]}
+    assert by_text["Aurora draft schedule activates on 2026-10-15."]["status"] == "unresolved"
+    assert by_text["Aurora Protocol legacy v1.9 maintenance window starts on 2026-08-15T02:00:00Z."]["status"] == "verified"
+    unbound = by_text["Unbound claim without any URL."]
+    assert unbound["status"] == "unresolved" and unbound["evidences"] == []
+    assert unbound["recovery"]["target_urls"] == []
+    assert {t["snapshot_id"] for t in doc["timeline"]} == {
+        "snap-rec-draft-search", "snap-rec-draft-quote-a", "snap-rec-draft-quote-b",
+        "snap-rec-legacy-mirror", "snap-rec-legacy-archive",
+    }
+
+    leading = _run_py("-m", "trustforge.cli", "investigate", "--url", legacy_url, "--claim", "A")
+    assert leading.returncode == 2 and "before the first --claim" in leading.stderr
+
+    # Trailing --url binds only to claim B; claim A stays unbound (exit 0, not broadcast).
+    trailing_out = tmp_path / "trailing"
+    trailing = _run_py(
+        "-m", "trustforge.cli", "investigate", "--claim", "A", "--claim", "B",
+        "--url", legacy_url, "--fixtures", str(I3_BUNDLE), "--as-of", AS_OF, "--out", str(trailing_out),
+    )
+    assert trailing.returncode == 0, trailing.stderr
+    tdoc = json.loads((trailing_out / "investigation_report.json").read_text(encoding="utf-8"))
+    tby = {c["text"]: c for c in tdoc["claims"]}
+    assert tby["A"]["status"] == "unresolved" and tby["A"]["recovery"]["target_urls"] == []
+    assert tby["B"]["status"] == "verified" and tby["B"]["recovery"]["target_urls"] == [legacy_url]
+
+    from trustforge.investigation_cli import InvestigationInputError
+    with pytest.raises(InvestigationInputError, match="explicit per-claim URL bindings"):
+        InvestigationSpec(claims=("A", "B"), target_urls=(legacy_url,))
+
+
+def test_contradiction_scope_requires_all_contradicting_urls_bound() -> None:
+    manifest = load_golden_manifest(GOLDEN_MANIFEST)
+    case = _load_case(manifest, "contra-02")
+    bundle = load_fixture_bundle(manifest.resolve_bundle(case))
+    live_url, critique_url = case.spec["target_urls"]
+    only_live = build_report(
+        InvestigationSpec(cases=(ClaimTarget(text=case.spec["claims"][0], target_urls=(live_url,)),), as_of=AS_OF),
+        bundle=bundle,
+    )
+    assert only_live.claims[0].status == "verified"
+    both = build_report(
+        InvestigationSpec(cases=(ClaimTarget(text=case.spec["claims"][0], target_urls=(live_url, critique_url)),), as_of=AS_OF),
+        bundle=bundle,
+    )
+    assert both.claims[0].status == "unresolved"
+    assert audit_timeline_closure(both, bundle, (live_url, critique_url)) == ()
+
+
+# ---------------------------------------------------------------------------
 # Adversarial QA auditor checks: tampering must fail closed
 # ---------------------------------------------------------------------------
 
@@ -415,6 +502,18 @@ def test_digest_and_manifest_tampering_fail_closed(tmp_path: pathlib.Path) -> No
     assert report.passed_cases == 19
     assert any(f.startswith("report_digest:") for f in report.cases[0].failures)
 
+    # Dropping a same-origin closure entry from expected_timeline fails that case.
+    bad_tl = json.loads(json.dumps(raw))
+    arch04_idx = next(i for i, c in enumerate(bad_tl["cases"]) if c["case_id"] == "arch-04")
+    bad_tl["cases"][arch04_idx]["expected"]["expected_timeline"] = ["snap-g-arch04-mirror"]
+    bad_tl["cases"][arch04_idx]["expected"]["report_digest"] = "sha256:" + "e" * 64
+    bad_tl["golden_set_digest"] = compute_golden_set_digest({c["case_id"]: c["expected"]["report_digest"] for c in bad_tl["cases"]})
+    tl_path = tmp_path / "bad-timeline.json"
+    tl_path.write_text(json.dumps(bad_tl), encoding="utf-8")
+    tl_report = run_golden_qa(load_golden_manifest(tl_path))
+    assert tl_report.passed is False and tl_report.passed_cases == 19
+    assert any(f.startswith("timeline:") for f in tl_report.cases[arch04_idx].failures)
+
     for mutate, match in (
         (lambda d: d["category_targets"].update({"live_source": 4}), "category_targets"),
         (lambda d: d["cases"].__setitem__(1, {**d["cases"][1], "case_id": "live-01"}), "duplicate case_id"),
@@ -445,32 +544,35 @@ def test_operator_guide_covers_required_topics_and_five_fixed_cli_commands() -> 
         *UNKNOWN_REASONS,
         "Known limitations", "PYTHONHASHSEED", "run_investigation_golden_qa.py",
         "Release checklist", "URL", "Python API", "ML clustering",
+        "ClaimTarget", "同源閉包", "write_atomic", "交錯", "read_regular_file",
     ):
         assert token in text, f"operator guide missing {token!r}"
 
-    # Extract the five fenced bash blocks tagged `# fixed-case:N` and execute them offline.
+    # Extract fenced bash blocks tagged `# fixed-case:N` / `# multi-claim-example` and run them.
     lines = text.splitlines()
-    commands: list[tuple[int, list[str]]] = []
+    commands: list[tuple[str, list[str]]] = []
     idx = 0
     while idx < len(lines):
         line = lines[idx]
-        if line.strip() == "```bash" and idx + 1 < len(lines) and lines[idx + 1].startswith("# fixed-case:"):
-            case_no = int(lines[idx + 1].split(":", 1)[1].strip())
+        if line.strip() == "```bash" and idx + 1 < len(lines) and lines[idx + 1].startswith(("# fixed-case:", "# multi-claim-example")):
+            tag = lines[idx + 1].lstrip("# ").strip()
             block: list[str] = []
             idx += 2
             while idx < len(lines) and lines[idx].strip() != "```":
                 block.append(lines[idx])
                 idx += 1
-            commands.append((case_no, block))
+            commands.append((tag, block))
         idx += 1
-    assert [n for n, _ in commands] == [1, 2, 3, 4, 5]
+    assert [tag for tag, _ in commands] == [
+        "fixed-case:1", "fixed-case:2", "fixed-case:3", "fixed-case:4", "fixed-case:5", "multi-claim-example",
+    ]
 
     env = _subprocess_env()
-    for case_no, block in commands:
+    for tag, block in commands:
         script = "\n".join(block)
         res = subprocess.run(
             ["/bin/bash", "-c", script], cwd=str(ROOT), env=env,
             capture_output=True, text=True, timeout=60,
         )
-        expected_rc = 3 if case_no in (4, 5) else 0
-        assert res.returncode == expected_rc, f"fixed-case:{case_no} rc={res.returncode}\n{res.stdout}\n{res.stderr}"
+        expected_rc = 3 if tag in ("fixed-case:4", "fixed-case:5", "multi-claim-example") else 0
+        assert res.returncode == expected_rc, f"{tag} rc={res.returncode}\n{res.stdout}\n{res.stderr}"

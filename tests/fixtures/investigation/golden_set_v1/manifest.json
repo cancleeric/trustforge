@@ -53,7 +53,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:91408c443bed1eaeeadeb7da9820af002ba110eb8ceefac90284ed6830f97fc1"
+        "report_digest": "sha256:ab512e8a4fb6a6453cccce207b3d01b536c8d7324ee303233b3bf9972e80b2e1",
+        "expected_timeline": ["snap-g-live01-origin"]
       }
     },
     {
@@ -103,7 +104,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:ac8ece2c102765150c2dbf4fb2efee26ecae8ce768541b36dc9693b61410d599"
+        "report_digest": "sha256:78d21f252f08e796114f1e557bfd40fa6eb1e8aff6d2312415f9aee08dbed068",
+        "expected_timeline": ["snap-g-live02-mirror", "snap-g-live02-origin"]
       }
     },
     {
@@ -154,7 +156,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:3bd53a15868be48f523fd9003ef77d9f27522534e252ecd5e9fd715924f80ab1"
+        "report_digest": "sha256:3bd53a15868be48f523fd9003ef77d9f27522534e252ecd5e9fd715924f80ab1",
+        "expected_timeline": ["snap-g-live03-origin", "snap-g-live03-rss", "snap-g-live03-search"]
       }
     },
     {
@@ -209,7 +212,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:76e52f6dfe7ce5ba7fbea5a73ce64b91879d30e570437925ad8b8ad478eac71c"
+        "report_digest": "sha256:1cf221ff4e0c39242315c063dfdfe7493b8fa8c2796133414804ede549166d19",
+        "expected_timeline": ["snap-g-live04-origin", "snap-g-live04-update"]
       }
     },
     {
@@ -261,7 +265,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:3eb3e2dc7028da9a1846c00f7f900cc84e866b6ff835b2ebba0821d06668b701"
+        "report_digest": "sha256:bd9efe08526ca369356800963873bea3734931681993c8ed77949fa308180768",
+        "expected_timeline": ["snap-g-live05-origin"]
       }
     },
     {
@@ -293,12 +298,7 @@
           }
         ],
         "required_attempts": [
-          {
-            "rung": "live",
-            "outcome": "failed",
-            "fixture_id": "fix-g-arch01-gone",
-            "failure_reason": "http_410_gone"
-          },
+          {"rung": "live", "outcome": "failed", "fixture_id": "fix-g-arch01-gone", "failure_reason": "http_410_gone"},
           {"rung": "official_mirror", "outcome": "selected", "fixture_id": "fix-g-arch01-mirror"},
           {"rung": "archive", "outcome": "skipped", "detail_contains": "settled_by:official_mirror"}
         ],
@@ -314,7 +314,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:f1b0b0310dea37f09767f1e74637bcc833153246d590831a5f95646a47f08d81"
+        "report_digest": "sha256:eb75dcc729288e390a86381fcc35569687e3ec536467b1daea08a55a17d83000",
+        "expected_timeline": ["snap-g-arch01-archive", "snap-g-arch01-mirror"]
       }
     },
     {
@@ -346,12 +347,7 @@
           }
         ],
         "required_attempts": [
-          {
-            "rung": "live",
-            "outcome": "failed",
-            "fixture_id": "fix-g-arch02-gone",
-            "failure_reason": "http_404_not_found"
-          },
+          {"rung": "live", "outcome": "failed", "fixture_id": "fix-g-arch02-gone", "failure_reason": "http_404_not_found"},
           {"rung": "archive", "outcome": "selected", "fixture_id": "fix-g-arch02-archive"}
         ],
         "status": "verified",
@@ -366,7 +362,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:17fd6f6125ec8eb335db5588cfa4bae600603dad3d07818c74622f186625a1e1"
+        "report_digest": "sha256:d9f86932f649fecd60e120d630f85c6afada044928ecb41d46d15d8fa99a9532",
+        "expected_timeline": ["snap-g-arch02-archive"]
       }
     },
     {
@@ -422,7 +419,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": ["insufficient_evidence"],
-        "report_digest": "sha256:ed75f9513f3d4eff7c704fbf3f630641e12a407871457b45a09e6cfbf7734201"
+        "report_digest": "sha256:8588ae028a2758b1921dd76c3cb1ac63247e6509652d2a1f10a34e1e23fcec44",
+        "expected_timeline": ["snap-g-arch03-quote", "snap-g-arch03-toolbar"]
       }
     },
     {
@@ -469,7 +467,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:b76afa1b95a83ad825a2b45643627b663757ea988613a13c77f52e8396392a12"
+        "report_digest": "sha256:6282ce78792083f36d9ac0756a43bbd6cfacf74e40e74d9eb1a4fe4aff7bc46a",
+        "expected_timeline": ["snap-g-arch04-mirror", "snap-g-arch04-toolbar"]
       }
     },
     {
@@ -532,7 +531,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:0eee421c38bc99b48c4419440c13d3703047902a5dba8fee21d6b556b9679b7d"
+        "report_digest": "sha256:f698cfa492d84a420e21d1fd8f47a44b171c68a3185e9753abd32c3a5ddf5905",
+        "expected_timeline": ["snap-g-arch05-archive", "snap-g-arch05-rss", "snap-g-arch05-search"]
       }
     },
     {
@@ -604,7 +604,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:0bf0170f245a466e9d7fd71ca55f3234f34be9af9fff813863070d63f1f6ab27"
+        "report_digest": "sha256:65b17a994b3042f0b292345497f6d147dc06d3424b43d2834aae9e51914f2c44",
+        "expected_timeline": ["snap-g-dup01-audit", "snap-g-dup01-press", "snap-g-dup01-repost", "snap-g-dup01-toolbar"]
       }
     },
     {
@@ -664,7 +665,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": [],
-        "report_digest": "sha256:55fcee20ca422830dea7748da66709287b43fe51e179090603eb3cb42a107380"
+        "report_digest": "sha256:51c83c187c48b3b204fbb3a5e6a21b62bed27e365514c39a8b5d8eefffbbb82d",
+        "expected_timeline": ["snap-g-dup02-mirror", "snap-g-dup02-origin", "snap-g-dup02-update", "snap-g-dup02-wire"]
       }
     },
     {
@@ -728,7 +730,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": ["insufficient_evidence"],
-        "report_digest": "sha256:4d1356417a80ee762388532c5e20465de04a95ca42a4513bea3ca61c6411ebbb"
+        "report_digest": "sha256:c277732e6072168dbf801b79a01582c338571e07928dc9cdcc9a8f570397470c",
+        "expected_timeline": ["snap-g-dup03-press", "snap-g-dup03-wire-a", "snap-g-dup03-wire-b"]
       }
     },
     {
@@ -799,7 +802,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": ["unresolved_contradiction"],
-        "report_digest": "sha256:a1a6a90c059029c34d5b5924bc4459d5b362757b6627fdd5ea301416acda41cc"
+        "report_digest": "sha256:e509916e48cb0c1ea13a867be0a2f24efa512d0d8b729a665930543e19b825d5",
+        "expected_timeline": ["snap-g-contra01-quote-a", "snap-g-contra01-quote-b", "snap-g-contra01-search"]
       }
     },
     {
@@ -810,10 +814,7 @@
       "bundle": "bundles/contra-02/bundle.json",
       "spec": {
         "claims": ["Aurora Protocol v2.5 upgrade activates on 2026-11-15T00:00:00Z."],
-        "target_urls": [
-          "https://aurora.fixture.invalid/announcements/2026-11-01-v25",
-          "https://critique.fixture.invalid/aurora-v25-delay"
-        ],
+        "target_urls": ["https://aurora.fixture.invalid/announcements/2026-11-01-v25", "https://critique.fixture.invalid/aurora-v25-delay"],
         "fail_on_unresolved": true
       },
       "expected": {
@@ -861,7 +862,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": ["unresolved_contradiction"],
-        "report_digest": "sha256:3c44de91e02a121563bc5642ede825d0362646dad4e4fcb0c7d14aadf3b10d6a"
+        "report_digest": "sha256:b0b66ed0d8a46a09984936a96b559ad793070bf0f34ef63a21c0800da5ab2f22",
+        "expected_timeline": ["snap-g-contra02-critique", "snap-g-contra02-live"]
       }
     },
     {
@@ -933,7 +935,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": ["unresolved_contradiction"],
-        "report_digest": "sha256:dac4fd5f0897aea1f75650e670b4561bff4106014ddd5171ec02ac2e91b9a347"
+        "report_digest": "sha256:a2d9763d5dfd7876fa6421c00748af961d355d23f466586cfce4ba6262771ea7",
+        "expected_timeline": ["snap-g-contra03-a", "snap-g-contra03-b", "snap-g-contra03-c"]
       }
     },
     {
@@ -984,7 +987,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": ["insufficient_evidence"],
-        "report_digest": "sha256:c18d86455c17a383d7e45120eec5a81a46f0f6c9df6aacbfb70d1f6fc076c3b0"
+        "report_digest": "sha256:cae732e3eea00634db4b83a1def57d92d632ab1b5d2a97b16d84c655bdc3c8bf",
+        "expected_timeline": ["snap-g-insuf01-audit"]
       }
     },
     {
@@ -1029,7 +1033,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": ["no_captured_source"],
-        "report_digest": "sha256:5c145250ba1d0bbe9731ca6e4c4b655a66b9be1d0a05e5b5c71ed69a29ea1c94"
+        "report_digest": "sha256:bb39ca007c390bf868fef5d796110a73bcef80194089a9fbd095649a8c1d1595",
+        "expected_timeline": []
       }
     },
     {
@@ -1068,7 +1073,8 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": ["no_evidence", "unresolved_source"],
-        "report_digest": "sha256:359d3f85326ed1f712360b3242808fe0305d807e60836421a416a46466216416"
+        "report_digest": "sha256:6892657c2b0197d6bcbee87847c042d3d0b9429995a06967669f69b18a365dc9",
+        "expected_timeline": []
       }
     },
     {
@@ -1111,9 +1117,10 @@
           "unknown_group_count": 0
         },
         "unknown_reasons": ["no_captured_source", "unresolved_source"],
-        "report_digest": "sha256:798c4aa0a29bbd502a6ef86b776e853802e23f062944a6191e64fb491bf321ec"
+        "report_digest": "sha256:5592c38e929cb609b78a347347a6cd91c764bc6ab353ea535b49a150d160ece8",
+        "expected_timeline": []
       }
     }
   ],
-  "golden_set_digest": "sha256:1c17f1d52a50e54179c2f20417a2e59d181b1ea04589b0ce3925c9253b553953"
+  "golden_set_digest": "sha256:702b7e8057745134e832345164ba9f4c103310da5ff3ff6f690f73c98ecae043"
 }
