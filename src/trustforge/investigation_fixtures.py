@@ -22,14 +22,18 @@ Design rules:
 - Every captured fixture binds its I1 ``SourceSnapshot`` to local payload bytes
   via ``sha256:<64 hex>`` and verifies that ``snapshot.excerpt`` occurs verbatim
   in the payload.  Official mirrors and primary archive captures must reference
-  a ``live_original`` in the bundle via ``canonical_url`` and match its exact
-  ``content_sha256`` (modified/toolbar-injected archives must be ``secondary``).
-- Same-origin groups never rely on caller-supplied ``relations``: canonical URL
-  resolution (transitive) and shared ``content_sha256`` deterministically bind
-  mirrors, archives, index entries, and quotations to their ``live_original``.
-  Independent ``corroborates`` edges inside one origin group are rejected, and
-  :meth:`FixtureBundle.to_report` auto-supplements missing ``derives_from``
-  (``same_entity``) relations so I1 union-find always rejects same-origin E2.
+  a ``live_original`` or ``unresolved_source`` via ``canonical_url``; when a
+  ``live_original`` exists at that URL its exact ``content_sha256`` must match
+  (modified/toolbar-injected archives must be ``secondary``).  Anchoring on an
+  ``unresolved_source`` (e.g. HTTP 410) lets a verified mirror/archive carry E3.
+- Same-origin groups never rely on caller-supplied ``relations``: URL buckets
+  (``requested_url`` + ``canonical_url``, transitive) and ``content_sha256``
+  buckets compute connected components in O(N α(N)) via bucket representatives.
+  Every multi-member component emits a full ``same_source_group``
+  (``same_entity``) star to its anchor (smallest-``fixture_id`` ``live_original``
+  if present, else smallest ``fixture_id``).  Independent ``corroborates`` edges
+  inside one origin group are rejected, and :meth:`FixtureBundle.to_report`
+  auto-supplements missing star edges so I1 union-find always rejects same-origin E2.
 - A single fixture never declares ``E2`` (needs >=2 independent source groups)
   or ``E4`` (needs an independently reproduced artifact digest).
 - Purity: all dataclasses, validators, evidence/report builders, and canonical
@@ -674,18 +678,31 @@ class FixtureBundle:
 
         self._validate_origin_constraints()
 
-    def _derived_origin_links(self) -> tuple[tuple[str, str], ...]:
-        """Deterministic ``(derived_snapshot_id, live_snapshot_id)`` pairs.
+    def _captured_pairs(self) -> list[tuple[SourceFixture, SourceSnapshot]]:
+        """Captured fixtures paired with their snapshots (type-narrowed)."""
+        pairs: list[tuple[SourceFixture, SourceSnapshot]] = []
+        for fixture in self.fixtures:
+            snapshot = fixture.snapshot
+            if snapshot is not None:
+                pairs.append((fixture, snapshot))
+        return pairs
 
-        Non-live fixtures are same-origin with a ``live_original`` when their
-        ``canonical_url`` resolves (directly or transitively) to that live
-        original's ``requested_url``, or when they share its ``content_sha256``.
-        Multiple captures of one live URL also share one origin component;
-        distinct live URLs never merge merely by hash.  Component roots are
-        chosen by smallest ``fixture_id`` so results never depend on input order.
+    def _origin_star_edges(self) -> tuple[tuple[str, str], ...]:
+        """Shared same-origin partition as ``(member_snapshot_id, anchor_id)`` stars.
+
+        Both ``requested_url`` and ``canonical_url`` feed URL buckets, and
+        ``content_sha256`` feeds hash buckets.  Each bucket unions its members
+        against the bucket's first entry only (O(N α(N)), never all-pairs), so
+        repeated live captures, cyclic/multi-hop canonical links, shared-hash
+        bridges, and live-less verbatim reposts all land in one component.
+
+        Every component of size > 1 emits a full star to its anchor: the
+        smallest-``fixture_id`` ``live_original`` when present, otherwise the
+        smallest ``fixture_id`` in the component.  Output is sorted and fully
+        deterministic regardless of input fixture order.
         """
-        captured = [f for f in self.fixtures if f.snapshot is not None]
-        parent = {f.fixture_id: f.fixture_id for f in captured}
+        captured = self._captured_pairs()
+        parent = {fixture.fixture_id: fixture.fixture_id for fixture, _ in captured}
 
         def _find(fid: str) -> str:
             root = fid
@@ -704,79 +721,78 @@ class FixtureBundle:
             else:
                 parent[ra] = rb
 
-        by_url: dict[str, list[str]] = {}
-        by_hash: dict[str, list[str]] = {}
-        for fixture in captured:
-            by_url.setdefault(fixture.requested_url, []).append(fixture.fixture_id)
-            by_hash.setdefault(fixture.content_sha256, []).append(fixture.fixture_id)
+        by_url: dict[str, str] = {}
+        by_hash: dict[str, str] = {}
+        for fixture, _ in captured:
+            fid = fixture.fixture_id
+            _union(fid, by_url.setdefault(fixture.requested_url, fid))
+            if fixture.canonical_url != fixture.requested_url:
+                _union(fid, by_url.setdefault(fixture.canonical_url, fid))
+            _union(fid, by_hash.setdefault(fixture.content_sha256, fid))
 
-        for fixture in captured:
-            if fixture.category == "live_original":
-                for other_id in by_url.get(fixture.requested_url, ()):
-                    _union(fixture.fixture_id, other_id)
+        components: dict[str, list[tuple[SourceFixture, SourceSnapshot]]] = {}
+        for fixture, snapshot in captured:
+            components.setdefault(_find(fixture.fixture_id), []).append((fixture, snapshot))
+
+        stars: list[tuple[str, str]] = []
+        for members in components.values():
+            if len(members) <= 1:
                 continue
-            targets = [
-                *by_url.get(fixture.canonical_url, ()),
-                *by_hash.get(fixture.content_sha256, ()),
-            ]
-            for target_id in targets:
-                _union(fixture.fixture_id, target_id)
-
-        lives_by_root: dict[str, list[SourceFixture]] = {}
-        for fixture in captured:
-            if fixture.category == "live_original":
-                lives_by_root.setdefault(_find(fixture.fixture_id), []).append(fixture)
-
-        links: list[tuple[str, str]] = []
-        for fixture in captured:
-            if fixture.category == "live_original" or fixture.snapshot is None:
-                continue
-            candidates = lives_by_root.get(_find(fixture.fixture_id))
-            if candidates:
-                root_live = min(candidates, key=lambda item: item.fixture_id)
-                links.append((fixture.snapshot.snapshot_id, root_live.snapshot.snapshot_id))
-        return tuple(sorted(links))
+            lives = [m for m in members if m[0].category == "live_original"]
+            _, anchor_snap = min(lives or members, key=lambda m: m[0].fixture_id)
+            for member, member_snap in members:
+                if member_snap.snapshot_id != anchor_snap.snapshot_id:
+                    stars.append((member_snap.snapshot_id, anchor_snap.snapshot_id))
+        return tuple(sorted(stars))
 
     def _validate_origin_constraints(self) -> None:
         """Enforce mirror/primary-archive attribution and same-origin honesty."""
-        captured = [f for f in self.fixtures if f.snapshot is not None]
-        live_fixtures = [f for f in captured if f.category == "live_original"]
-        live_by_url: dict[str, list[SourceFixture]] = {}
-        for live in live_fixtures:
-            live_by_url.setdefault(live.requested_url, []).append(live)
+        captured = self._captured_pairs()
+        live_hashes_by_url: dict[str, set[str]] = {}
+        unresolved_urls: set[str] = set()
+        for fixture in self.fixtures:
+            if fixture.category == "live_original":
+                live_hashes_by_url.setdefault(fixture.requested_url, set()).add(
+                    fixture.content_sha256
+                )
+            elif fixture.category == "unresolved_source":
+                unresolved_urls.add(fixture.requested_url)
 
-        for fixture in captured:
+        for fixture, snapshot in captured:
             is_primary_archive = (
-                fixture.category == "archive_snapshot"
-                and fixture.snapshot is not None
-                and fixture.snapshot.kind == "primary"
+                fixture.category == "archive_snapshot" and snapshot.kind == "primary"
             )
             if fixture.category != "official_mirror" and not is_primary_archive:
                 continue
-            candidates = live_by_url.get(fixture.canonical_url, [])
-            if not candidates:
-                raise InvestigationFixtureError(
-                    f"{fixture.category} {fixture.fixture_id} canonical_url must match "
-                    "a live_original.requested_url in the same bundle"
-                )
-            if not any(
-                live.content_sha256 == fixture.content_sha256 for live in candidates
-            ):
+            live_hashes = live_hashes_by_url.get(fixture.canonical_url)
+            if live_hashes is None:
+                if fixture.canonical_url not in unresolved_urls:
+                    raise InvestigationFixtureError(
+                        f"{fixture.category} {fixture.fixture_id} canonical_url must match "
+                        "a live_original.requested_url or unresolved_source.requested_url "
+                        "in the same bundle"
+                    )
+            elif fixture.content_sha256 not in live_hashes:
                 raise InvestigationFixtureError(
                     f"{fixture.category} {fixture.fixture_id} content_sha256 must equal "
                     "the referenced live_original; modified archives must use "
                     "kind='secondary' (E1), not primary/E3"
                 )
 
-        # Union-find over deterministic links + explicit same-origin signals,
-        # mirroring I1's group semantics (same_group/derives_from/same_entity/source_id).
-        by_fixture_id = {f.fixture_id: f for f in captured}
-        snap_to_fixture = {
-            f.snapshot.snapshot_id: f.fixture_id
-            for f in captured
-            if f.snapshot is not None
-        }
-        parent = {fid: fid for fid in by_fixture_id}
+        # Union-find over the exact same star partition used by
+        # effective_relations(), plus explicit same-origin signals (mirroring
+        # I1's same_group/derives_from/same_entity/source_id semantics).
+        snap_to_fixture: dict[str, str] = {}
+        source_pairs: list[tuple[str, str]] = []
+        by_source: dict[str, str] = {}
+        parent: dict[str, str] = {}
+        for fixture, snapshot in captured:
+            fid = fixture.fixture_id
+            parent[fid] = fid
+            snap_to_fixture[snapshot.snapshot_id] = fid
+            rep_source = by_source.setdefault(snapshot.source_id, fid)
+            if rep_source != fid:
+                source_pairs.append((fid, rep_source))
 
         def _find(fid: str) -> str:
             while parent[fid] != fid:
@@ -787,15 +803,11 @@ class FixtureBundle:
         def _union(left: str, right: str) -> None:
             parent[_find(left)] = _find(right)
 
-        for derived_sid, live_sid in self._derived_origin_links():
-            _union(snap_to_fixture[derived_sid], snap_to_fixture[live_sid])
-        by_source: dict[str, list[str]] = {}
-        for fixture in captured:
-            if fixture.snapshot is not None:
-                by_source.setdefault(fixture.snapshot.source_id, []).append(fixture.fixture_id)
-        for members in by_source.values():
-            for other in members[1:]:
-                _union(members[0], other)
+        for source_left, source_right in source_pairs:
+            _union(source_left, source_right)
+
+        for member_sid, anchor_sid in self._origin_star_edges():
+            _union(snap_to_fixture[member_sid], snap_to_fixture[anchor_sid])
         for relation in self.relations:
             if (
                 relation.relation in {"same_source_group", "derives_from"}
@@ -817,41 +829,56 @@ class FixtureBundle:
                     )
 
     def effective_relations(self) -> tuple[SourceRelation, ...]:
-        """Declared relations plus auto-derived same-origin ``derives_from`` links.
+        """Declared relations plus auto-derived ``same_source_group`` star edges.
 
+        Uses the exact same ``_origin_star_edges()`` partition as validation.
         Callers assembling I1 reports manually must use this instead of raw
         ``self.relations`` so omitted relations cannot bypass origin grouping.
         """
-        covered_pairs = {
-            frozenset((r.from_snapshot, r.to_snapshot))
-            for r in self.relations
-            if r.relation in {"same_source_group", "derives_from"}
-            or r.independence == "same_entity"
-        }
+        explicit_parent: dict[str, str] = {}
+
+        def _find_explicit(sid: str) -> str:
+            explicit_parent.setdefault(sid, sid)
+            root = sid
+            while explicit_parent[root] != root:
+                root = explicit_parent[root]
+            while explicit_parent[sid] != root:
+                explicit_parent[sid], sid = root, explicit_parent[sid]
+            return root
+
+        for relation in self.relations:
+            if (
+                relation.relation in {"same_source_group", "derives_from"}
+                or relation.independence == "same_entity"
+            ):
+                left = _find_explicit(relation.from_snapshot)
+                right = _find_explicit(relation.to_snapshot)
+                if left != right:
+                    explicit_parent[right] = left
+
         used_ids = {r.relation_id for r in self.relations}
         supplemented = list(self.relations)
-        for derived_sid, live_sid in self._derived_origin_links():
-            pair = frozenset((derived_sid, live_sid))
-            if pair in covered_pairs:
+        for member_sid, anchor_sid in self._origin_star_edges():
+            if _find_explicit(member_sid) == _find_explicit(anchor_sid):
                 continue
             digest = hashlib.sha256(
-                f"{derived_sid}\0{live_sid}".encode("utf-8")
+                f"{member_sid}\0{anchor_sid}".encode("utf-8")
             ).hexdigest()
             relation_id = f"auto-origin-{digest}"
             if relation_id in used_ids:
                 raise InvestigationFixtureError(
-                    f"auto-derived relation_id collision for {derived_sid} -> {live_sid}"
+                    f"auto-derived relation_id collision for {member_sid} -> {anchor_sid}"
                 )
             used_ids.add(relation_id)
-            covered_pairs.add(pair)
+            explicit_parent[_find_explicit(member_sid)] = _find_explicit(anchor_sid)
             supplemented.append(
                 SourceRelation(
                     relation_id=relation_id,
-                    from_snapshot=derived_sid,
-                    to_snapshot=live_sid,
-                    relation="derives_from",
+                    from_snapshot=member_sid,
+                    to_snapshot=anchor_sid,
+                    relation="same_source_group",
                     independence="same_entity",
-                    note="auto-derived same-origin constraint (canonical_url or content_sha256)",
+                    note="auto-derived same-origin star (canonical_url or content_sha256)",
                 )
             )
         return tuple(sorted(supplemented, key=lambda r: r.relation_id))
@@ -1045,6 +1072,10 @@ class FixtureBundle:
             raise
         except (json.JSONDecodeError, RecursionError) as exc:
             raise InvestigationFixtureError(f"fixture bundle is not valid JSON: {exc}") from exc
+        except ValueError as exc:
+            raise InvestigationFixtureError(
+                f"fixture bundle JSON value is invalid or out of range: {exc}"
+            ) from exc
         if not isinstance(data, dict):
             raise InvestigationFixtureError("fixture bundle payload must be a JSON object")
         return cls.from_dict(data)

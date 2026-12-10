@@ -22,6 +22,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import urllib.request
 from dataclasses import replace
 from typing import Any
@@ -1542,3 +1543,355 @@ def test_loader_checks_manifest_size_before_and_after_read(
     )
     with pytest.raises(InvestigationFixtureError, match="bundle exceeds size limit"):
         load_fixture_bundle(small)
+
+
+# ---------------------------------------------------------------------------
+# Review round 3 regressions (#1459): full star projection over bucket-union
+# components, unresolved_source canonical anchors, linear scaling, huge ints
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_captured(
+    fixture_id: str,
+    *,
+    requested_url: str,
+    category: str = "secondary_quotation",
+    canonical_url: str = "",
+    payload: bytes | None = None,
+    kind: str | None = None,
+    source_id: str | None = None,
+    archived_at: str = "",
+) -> SourceFixture:
+    body = (
+        payload
+        if payload is not None
+        else f"<html><body>{fixture_id} unique capture body</body></html>".encode("utf-8")
+    )
+    digest = sha256_digest(body)
+    defaults = {
+        "live_original": ("live_http", "available", "primary", "E3"),
+        "official_mirror": ("official_mirror", "available", "primary", "E3"),
+        "index_metadata": ("search_index", "metadata_only", "tertiary", "E1"),
+        "archive_snapshot": ("web_archive", "available", "primary", "E3"),
+        "secondary_quotation": ("secondary_quote", "available", "secondary", "E1"),
+    }
+    method, availability, default_kind, level = defaults[category]
+    snap_kind = kind or default_kind
+    if snap_kind != "primary":
+        level = "E1"
+    snapshot = SourceSnapshot(
+        snapshot_id="snap-" + fixture_id.removeprefix("fix-"),
+        source_id=source_id or f"src-{fixture_id}",
+        uri=requested_url,
+        captured_at="2026-09-26T00:50:00Z",
+        content_hash=digest,
+        kind=snap_kind,
+        excerpt=body.decode("utf-8") if payload is not None else fixture_id,
+    )
+    return SourceFixture(
+        fixture_id=fixture_id,
+        category=category,
+        retrieval_method=method,
+        availability=availability,
+        evidence_level=level,
+        requested_url=requested_url,
+        retrieved_at="2026-09-26T00:50:00Z",
+        canonical_url=canonical_url,
+        http_status=200,
+        content_type="text/html; charset=utf-8",
+        content_file=f"sources/{fixture_id}.html",
+        content_sha256=digest,
+        archived_at=archived_at,
+        snapshot=snapshot,
+    ).with_payload(body)
+
+
+def test_same_url_two_live_captures_cannot_e2_corroborate() -> None:
+    bundle = _golden()
+    live2 = _synthetic_captured(
+        "fix-live-2", category="live_original", requested_url=LIVE_URL
+    )
+    two_live = replace(bundle, fixtures=bundle.fixtures + (live2,), relations=())
+    # "fix-live-2" < "fix-live-original", so fix-live-2 is the live anchor.
+    assert ("snap-live-original", "snap-live-2") in two_live._origin_star_edges()
+    auto = {
+        (r.from_snapshot, r.to_snapshot): (r.relation, r.independence)
+        for r in two_live.effective_relations()
+        if r.relation_id.startswith("auto-origin-")
+    }
+    assert auto[("snap-live-original", "snap-live-2")] == (
+        "same_source_group",
+        "same_entity",
+    )
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(two_live, "snap-live-original", "snap-live-2")
+
+    # Distinct live URLs sharing identical payload bytes also share one origin.
+    live1 = bundle.get("fix-live-original")
+    live3 = _synthetic_captured(
+        "fix-live-3",
+        category="live_original",
+        requested_url="https://aurora.fixture.invalid/announcements/copy",
+        payload=live1.payload,
+    )
+    same_hash_live = replace(bundle, fixtures=bundle.fixtures + (live3,), relations=())
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(same_hash_live, "snap-live-original", "snap-live-3")
+
+
+def test_cyclic_and_multihop_live_canonical_urls_form_one_star() -> None:
+    url_a, url_b, url_c = (
+        "https://a.fixture.invalid/n",
+        "https://b.fixture.invalid/n",
+        "https://c.fixture.invalid/n",
+    )
+    live_a = _synthetic_captured(
+        "fix-live-a", category="live_original", requested_url=url_a, canonical_url=url_b
+    )
+    live_b = _synthetic_captured(
+        "fix-live-b", category="live_original", requested_url=url_b, canonical_url=url_c
+    )
+    live_c = _synthetic_captured(
+        "fix-live-c", category="live_original", requested_url=url_c, canonical_url=url_a
+    )
+    cyclic = FixtureBundle(
+        bundle_id="b-cyclic-live",
+        description="cyclic canonical live originals",
+        created_at="2026-09-26T01:00:00Z",
+        fixtures=(live_c, live_a, live_b),
+        relations=(),
+    )
+    expected = (("snap-live-b", "snap-live-a"), ("snap-live-c", "snap-live-a"))
+    assert cyclic._origin_star_edges() == expected
+    reversed_cyclic = replace(cyclic, fixtures=(live_b, live_c, live_a))
+    assert reversed_cyclic._origin_star_edges() == expected
+    for left, right in (
+        ("snap-live-a", "snap-live-b"),
+        ("snap-live-a", "snap-live-c"),
+        ("snap-live-b", "snap-live-c"),
+    ):
+        with pytest.raises(InvestigationFixtureError, match="same source group"):
+            _attempt_e2(cyclic, left, right)
+
+
+def test_multihop_mirror_and_index_chain_blocks_e2() -> None:
+    bundle = _golden()
+    hop1 = _synthetic_captured(
+        "fix-hop-1", requested_url="https://press.fixture.invalid/1", canonical_url=LIVE_URL
+    )
+    hop2 = _synthetic_captured(
+        "fix-hop-2",
+        requested_url="https://press.fixture.invalid/2",
+        canonical_url="https://press.fixture.invalid/1",
+    )
+    hop3 = _synthetic_captured(
+        "fix-hop-3",
+        category="index_metadata",
+        requested_url="https://search.fixture.invalid/3",
+        canonical_url="https://press.fixture.invalid/2",
+    )
+    chained = replace(bundle, fixtures=bundle.fixtures + (hop1, hop2, hop3), relations=())
+    stars = dict(chained._origin_star_edges())
+    for sid in ("snap-hop-1", "snap-hop-2", "snap-hop-3"):
+        assert stars[sid] == "snap-live-original"
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(chained, "snap-live-original", "snap-hop-3")
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(chained, "snap-hop-1", "snap-hop-3")
+
+
+def test_shared_hash_bridge_blocks_e2_between_distinct_live_urls() -> None:
+    live_a = _synthetic_captured(
+        "fix-live-a", category="live_original", requested_url="https://a.fixture.invalid/n"
+    )
+    live_b = _synthetic_captured(
+        "fix-live-b", category="live_original", requested_url="https://b.fixture.invalid/n"
+    )
+    wire_url = "https://wire.fixture.invalid/shared"
+    bridge1 = _synthetic_captured(
+        "fix-bridge-1", requested_url=wire_url, payload=live_a.payload
+    )
+    bridge2 = _synthetic_captured(
+        "fix-bridge-2", requested_url=wire_url, payload=live_b.payload
+    )
+    bridged = FixtureBundle(
+        bundle_id="b-hash-bridge",
+        description="shared hash and url bridge across live urls",
+        created_at="2026-09-26T01:00:00Z",
+        fixtures=(live_b, bridge2, live_a, bridge1),
+        relations=(),
+    )
+    assert set(bridged._origin_star_edges()) == {
+        ("snap-bridge-1", "snap-live-a"),
+        ("snap-bridge-2", "snap-live-a"),
+        ("snap-live-b", "snap-live-a"),
+    }
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(bridged, "snap-live-a", "snap-live-b")
+
+    fake = SourceRelation(
+        relation_id="rel-fake-bridged-live",
+        from_snapshot="snap-live-a",
+        to_snapshot="snap-live-b",
+        relation="corroborates",
+        independence="independent",
+    )
+    with pytest.raises(InvestigationFixtureError, match="same-origin snapshots"):
+        replace(bridged, relations=(fake,))
+
+
+def test_live_less_verbatim_reposts_share_group_and_anchor() -> None:
+    rep_a = _synthetic_captured(
+        "fix-rep-a", requested_url="https://a.fixture.invalid/copy"
+    )
+    rep_b = _synthetic_captured(
+        "fix-rep-b", requested_url="https://b.fixture.invalid/copy", payload=rep_a.payload
+    )
+    no_live = FixtureBundle(
+        bundle_id="b-live-less-reposts",
+        description="byte-identical reposts without live original",
+        created_at="2026-09-26T01:00:00Z",
+        fixtures=(rep_b, rep_a),
+        relations=(),
+    )
+    assert no_live._origin_star_edges() == (("snap-rep-b", "snap-rep-a"),)
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(no_live, "snap-rep-a", "snap-rep-b")
+
+    # Live-less shared canonical target with different payload hashes.
+    origin = "https://origin.fixture.invalid/story"
+    syn_a = _synthetic_captured(
+        "fix-syn-a", requested_url="https://a.fixture.invalid/s", canonical_url=origin
+    )
+    syn_b = _synthetic_captured(
+        "fix-syn-b", requested_url="https://b.fixture.invalid/s", canonical_url=origin
+    )
+    syndicated = FixtureBundle(
+        bundle_id="b-live-less-syndicated",
+        description="shared canonical without live original",
+        created_at="2026-09-26T01:00:00Z",
+        fixtures=(syn_b, syn_a),
+        relations=(),
+    )
+    assert syndicated._origin_star_edges() == (("snap-syn-b", "snap-syn-a"),)
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(syndicated, "snap-syn-a", "snap-syn-b")
+
+
+def test_unresolved_source_anchors_mirror_and_primary_archive_e3() -> None:
+    bundle = _golden()
+    deleted = bundle.get("fix-unresolved-deleted")
+    mirror = _synthetic_captured(
+        "fix-mirror-recovered",
+        category="official_mirror",
+        requested_url="https://mirror.aurora-fixture.invalid/legacy",
+        canonical_url=deleted.requested_url,
+    )
+    archive = _synthetic_captured(
+        "fix-archive-recovered",
+        category="archive_snapshot",
+        requested_url=(
+            "https://web.archive.fixture.invalid/web/20260801/"
+            "https://aurora.fixture.invalid/announcements/2026-08-01-legacy-notice"
+        ),
+        canonical_url=deleted.requested_url,
+        archived_at="2026-08-01T10:00:00Z",
+    )
+    recovered = FixtureBundle(
+        bundle_id="b-recovered-from-deleted",
+        description="E3 recovery from official mirror and primary archive after 410",
+        created_at="2026-09-26T01:00:00Z",
+        fixtures=(deleted, mirror, archive),
+        relations=(),
+    )
+    # Both copies declare the same deleted canonical URL, so they share one
+    # origin group (anchored at fix-archive-recovered) and cannot E2 each other.
+    auto = [
+        (r.from_snapshot, r.to_snapshot, r.relation, r.independence)
+        for r in recovered.effective_relations()
+    ]
+    assert auto == [
+        ("snap-mirror-recovered", "snap-archive-recovered", "same_source_group", "same_entity")
+    ]
+    with pytest.raises(InvestigationFixtureError, match="same source group"):
+        _attempt_e2(recovered, "snap-mirror-recovered", "snap-archive-recovered")
+
+    for fixture in (mirror, archive):
+        ev = fixture.to_evidence(evidence_id=f"ev-{fixture.fixture_id}", claim_id="c-rec")
+        assert ev.level == "E3"
+        report = recovered.to_report(
+            report_id=f"report-{fixture.fixture_id}",
+            investigation_id="inv-i2",
+            request=_request(),
+            claims=(
+                Claim(
+                    claim_id="c-rec",
+                    investigation_id="inv-i2",
+                    text="legacy notice recovered from authoritative copy",
+                    status="verified",
+                    evidence_ids=(ev.evidence_id,),
+                ),
+            ),
+            evidences=(ev,),
+            generated_at="2026-09-26T01:00:00Z",
+        )
+        assert report.claims[0].status == "verified"
+        assert len(report.relations) == 1
+
+    # If a live_original also exists at the same URL, hash equality still applies.
+    live_same_url = _synthetic_captured(
+        "fix-live-same-url", category="live_original", requested_url=deleted.requested_url
+    )
+    with pytest.raises(InvestigationFixtureError, match="content_sha256 must equal"):
+        replace(recovered, fixtures=recovered.fixtures + (live_same_url,))
+    matching_mirror = replace(
+        mirror,
+        content_sha256=live_same_url.content_sha256,
+        snapshot=replace(
+            live_same_url.snapshot,
+            snapshot_id="snap-mirror-recovered",
+            uri=mirror.requested_url,
+            captured_at=mirror.retrieved_at,
+        ),
+        payload=live_same_url.payload,
+    )
+    ok_bundle = replace(recovered, fixtures=(deleted, live_same_url, matching_mirror))
+    assert ok_bundle.get("fix-mirror-recovered").evidence_level == "E3"
+
+
+def test_origin_star_construction_is_linear_for_2000_same_url_fixtures() -> None:
+    n = 2_000
+    fixtures = tuple(
+        _synthetic_captured(
+            f"fix-bulk-{i:04d}",
+            category="live_original" if i % 2 == 0 else "secondary_quotation",
+            requested_url=LIVE_URL,
+        )
+        for i in range(n)
+    )
+    start = time.perf_counter()
+    bulk = FixtureBundle(
+        bundle_id="b-bulk-2000",
+        description="2000 same-url fixtures",
+        created_at="2026-09-26T01:00:00Z",
+        fixtures=fixtures,
+        relations=(),
+    )
+    stars = bulk._origin_star_edges()
+    relations = bulk.effective_relations()
+    elapsed = time.perf_counter() - start
+    print(f"\nN={n} same-URL bundle + star + effective_relations: {elapsed * 1000:.2f} ms")
+    assert len(stars) == n - 1
+    assert len(relations) == n - 1
+    assert elapsed < 0.2, f"origin grouping took {elapsed:.3f}s (expected < 0.2s)"
+
+
+def test_huge_json_integer_wrapped_as_fixture_error() -> None:
+    payload = (
+        b'{"schema":"trustforge.investigation.fixtures/v1","bundle_id":'
+        + b"9" * 5000
+        + b"}"
+    )
+    with pytest.raises(InvestigationFixtureError, match="out of range") as exc_info:
+        FixtureBundle.from_canonical_bytes(payload)
+    assert isinstance(exc_info.value.__cause__, ValueError)
