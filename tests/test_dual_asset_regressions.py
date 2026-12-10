@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import stat
+import time
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ import pytest
 
 from trustforge import budget_guard, pipeline
 from trustforge.analysis_intent import compile_analysis_intent
-from trustforge.bedrock import LLMResult
+from trustforge.bedrock import BedrockClient, BedrockConfig, LLMResult
 from trustforge.dual_asset_budget import BudgetGuardDualAdmission, ChildBudgetLease
 from trustforge.dual_asset_idempotency import (
     DualAssetIdempotencyUnavailable,
@@ -28,9 +29,11 @@ from trustforge.dual_asset_orchestration import (
     DualAssetOrchestrator,
     EvidenceBindingError,
     LLMSynthesisAdapter,
+    NonDualAssetPlanError,
     PipelineChildRunner,
     PublishedClaim,
     bind_synthesis_proposal,
+    default_dual_asset_idempotency_path,
     dropped_authority_fields,
 )
 from trustforge.formal_budget_reservation import SqliteFormalBudgetAuthority
@@ -71,19 +74,19 @@ class _Admission:
     def __init__(self):
         self.settled = []
 
-    def admit_pair(self, *, parent_job_id, child_job_ids, cost_per_child_usd):
+    def admit_pair(self, *, parent_job_id, child_job_ids, cost_per_child_usd, attempt_id=""):
         from trustforge.dual_asset_orchestration import DualBudgetAdmission
 
         return DualBudgetAdmission(parent_job_id, tuple(
-            ChildBudgetLease(f"br-{c}", object(), False, cost_per_child_usd) for c in child_job_ids
+            ChildBudgetLease(f"br-{c}-{attempt_id[:6]}", object(), False, cost_per_child_usd) for c in child_job_ids
         ))
 
     def release_pair(self, admission):
         pass
 
-    def settle_child(self, lease, *, actual_cost_usd):
+    def settle_child(self, lease, *, actual_cost_usd, usage_uncertain: bool = False):
         self.settled.append((lease.reservation_id, actual_cost_usd))
-        return "uncertain" if actual_cost_usd is None else "settled"
+        return "uncertain" if actual_cost_usd is None else ("settled_with_residual" if usage_uncertain else "settled")
 
 
 def _run(orch, key="k1", q="比較 BTC 與 ETH"):
@@ -194,6 +197,7 @@ def test_replay_from_dict_revalidates_complete_invariants():
 # PENDING-2: single accounting authority, pre_reserved, uncertain usage
 def _online_providers(monkeypatch, complete_fn):
     class _Client:
+        model_id = "apac.anthropic.claude-haiku-4-5"
         supports_llm_claim_extraction = False
         offline = False
         stance_offline = True
@@ -205,13 +209,17 @@ def _online_providers(monkeypatch, complete_fn):
         last_model = "apac.anthropic.claude-haiku-4-5"
 
         def complete(self, system, prompt):
+            from trustforge.ledger import estimate_cost
             res = complete_fn(system, prompt)
             self.last_usage = ModelUsage(
                 input_tokens=res.input_tokens, output_tokens=res.output_tokens,
                 total_tokens=res.input_tokens + res.output_tokens,
-                cost_usd=0.001,
+                cost_usd=estimate_cost(res.model_id, res.input_tokens, res.output_tokens) if res.model_id else None,
             )
             return res.text
+
+        def classify_stance(self, a, b):
+            return "neutral"
 
     client = _Client()
     providers = ProviderSet(
@@ -310,7 +318,8 @@ def test_llm_synthesis_cap_zero_never_calls_llm_and_notes_limit(tmp_path, monkey
     assert any("今日 Bedrock 預算已達上限" in note for note in result.limits)
 
 
-def test_llm_synthesis_records_cost_ledger_and_enforces_prompt_bounds(tmp_path):
+def test_llm_synthesis_records_cost_ledger_and_enforces_prompt_bounds(tmp_path, monkeypatch):
+    monkeypatch.setattr(budget_guard, "narrative_model_priced", lambda: True)
     captured = []
     req_a, req_b = _request("a", "BTC"), _request("b", "ETH")
 
@@ -350,6 +359,7 @@ def test_llm_synthesis_timeout_marks_uncertain_and_degrades(monkeypatch):
     monkeypatch.setattr(budget_guard, "daily_cap_exceeded", lambda: False)
     monkeypatch.setattr(budget_guard, "try_reserve_request_budget", lambda: 0.05)
     monkeypatch.setattr(budget_guard, "record_unledgered_spend", lambda amt: unledgered.append(amt))
+    monkeypatch.setattr(budget_guard, "narrative_model_priced", lambda: True)
     adapter = LLMSynthesisAdapter(lambda s, p: (_ for _ in ()).throw(TimeoutError("timeout")))
     orch = DualAssetOrchestrator(child_runner=_Runner(), admission=_Admission(), synthesizer=adapter)
     result = _run(orch)
@@ -368,8 +378,9 @@ def test_cross_side_duplicate_claim_id_and_asset_mismatch_rejected():
     orch = DualAssetOrchestrator(
         child_runner=_Runner(lambda r: _child(r, claim_id="clm1:dup")), admission=_Admission()
     )
-    with pytest.raises(EvidenceBindingError):
-        _run(orch)
+    dup_result = _run(orch)
+    assert dup_result.status == "failed" and dup_result.synthesis is None
+    assert _run(orch).replayed is True
 
     wrong_asset = DualAssetOrchestrator(
         child_runner=_Runner(lambda r: _child(r, asset="SOL") if r.side == "a" else _child(r)),
@@ -507,3 +518,218 @@ def test_llm_overflow_fallback_and_recursive_authority_keys():
     assert dropped_authority_fields({"a": [{"b": {"api_key": "x", "trust_score": 1}}], "c": [{"url": "u"}]}) == (
         "api_key", "trust_score", "url",
     )
+
+
+# R2-PENDING-1: real-authority attempt isolation, stale fencing, heartbeat, lease validation
+def test_real_authority_crash_takeover_uses_fresh_attempt_reservations(tmp_path):
+    now = [1000.0]
+    store = JsonDualAssetIdempotencyStore(tmp_path / "idem.json", clock=lambda: now[0])
+    auth = SqliteFormalBudgetAuthority(tmp_path / "b.db", environment="test")
+
+    class CrashB:
+        def __init__(self):
+            self.a_result = None
+        def run_child(self, req):
+            if req.side == "b":
+                raise asyncio.CancelledError("crash after A settled")
+            self.a_result = _child(req)
+            return self.a_result
+
+    crashed = CrashB()
+    orch1 = DualAssetOrchestrator(
+        child_runner=crashed, cost_per_child_usd=0.2, lease_seconds=30, idempotency_store=store,
+        admission=BudgetGuardDualAdmission(authority=auth, cap_fn=lambda: 1.0, spent_fn=lambda: 0.0),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        _run(orch1, key="real-takeover")
+    now[0] += 31.0
+    runner2 = _Runner()
+    orch2 = DualAssetOrchestrator(
+        child_runner=runner2, cost_per_child_usd=0.2, lease_seconds=30, idempotency_store=store,
+        admission=BudgetGuardDualAdmission(authority=auth, cap_fn=lambda: 1.0, spent_fn=lambda: 0.0),
+    )
+    second = _run(orch2, key="real-takeover")
+    assert second.status == "complete" and len(runner2.calls) == 2
+    with sqlite3.connect(tmp_path / "b.db") as db:
+        states = sorted(r[0] for r in db.execute("SELECT state FROM formal_budget_reservation"))
+    assert states == ["reserved_uncertain", "settled", "settled", "settled"]
+    import hashlib
+    digest = hashlib.sha256(json.dumps(
+        {"assets": ["BTC", "ETH"], "question": "比較 BTC 與 ETH", "time_window": None, "locale": "zh-Hant"},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    stale = store.acquire(scope="reg", idempotency_key="real-takeover", request_digest=digest)
+    assert stale.kind == "replay" and stale.result.run_ids == second.run_ids
+
+
+def test_background_heartbeat_prevents_slow_child_and_synthesis_takeover(tmp_path):
+    path = tmp_path / "idem.json"
+    auth = SqliteFormalBudgetAuthority(tmp_path / "b.db", environment="test")
+
+    import hashlib
+    digest = hashlib.sha256(json.dumps(
+        {"assets": ["BTC", "ETH"], "question": "比較 BTC 與 ETH", "time_window": None, "locale": "zh-Hant"},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+
+    class SlowRunner:
+        def run_child(self, req):
+            if req.side == "a":
+                time.sleep(0.35)
+                other = JsonDualAssetIdempotencyStore(path)
+                assert other.acquire(scope="reg", idempotency_key="slow", request_digest=digest).kind == "in_progress"
+            return _child(req)
+
+    class SlowSynth:
+        def propose_synthesis(self, ctx):
+            time.sleep(0.35)
+            return {"conclusion": "慢合成", "findings": [{"statement": "s", "a_claim_ids": [ctx.claims_a[0].claim_id], "b_claim_ids": [ctx.claims_b[0].claim_id]}]}
+
+    orch = DualAssetOrchestrator(
+        child_runner=SlowRunner(), synthesizer=SlowSynth(), cost_per_child_usd=0.1, lease_seconds=0.15,
+        idempotency_store=JsonDualAssetIdempotencyStore(path),
+        admission=BudgetGuardDualAdmission(authority=auth, cap_fn=lambda: 1.0, spent_fn=lambda: 0.0),
+    )
+    assert _run(orch, key="slow").status == "complete"
+
+
+@pytest.mark.parametrize("bad", [True, False, float("nan"), float("inf"), float("-inf"), 0, -1])
+def test_lease_validation_rejects_bool_and_non_finite(bad, tmp_path):
+    with pytest.raises(ValueError):
+        DualAssetOrchestrator(lease_seconds=bad)
+    with pytest.raises(ValueError):
+        JsonDualAssetIdempotencyStore(tmp_path / "l.json").acquire(scope="s", idempotency_key="k", request_digest="d", lease_seconds=bad)
+
+
+# R2-PENDING-2/3: stage usage signals, residual vs known spend, $0/unpriced fail-closed
+def test_step4_timeout_keeps_paid_answered_report_and_retains_residual(tmp_path, monkeypatch):
+    def complete(system, prompt):
+        if "已知限制" in prompt:
+            raise TimeoutError("optional Step 4 timeout")
+        return LLMResult(text="正式付費敘述", input_tokens=1000, output_tokens=500, model_id="apac.anthropic.claude-haiku-4-5")
+
+    _online_providers(monkeypatch, complete)
+    monkeypatch.setattr(budget_guard, "narrative_model_priced", lambda: True)
+    real_collect = pipeline.collect
+    monkeypatch.setattr(pipeline, "collect", lambda q, *, coin, offline, data_dir=None, _failed=None: real_collect(q, coin=coin, offline=True, data_dir=data_dir, _failed=_failed))
+    auth = SqliteFormalBudgetAuthority(tmp_path / "b.db", environment="test")
+    orch = DualAssetOrchestrator(
+        child_runner=PipelineChildRunner(offline=False, data_mode="live", llm_mode="bedrock"),
+        cost_per_child_usd=0.02, admission=BudgetGuardDualAdmission(authority=auth, cap_fn=lambda: 1.0, spent_fn=lambda: 0.0),
+    )
+    result = _run(orch)
+    assert result.status == "partial" and not result.is_complete, [(c.status, c.reason) for c in result.children]
+    assert result.children[0].status == "answered" and result.children[0].claims
+    assert result.children[0].actual_cost_usd == pytest.approx(0.0035)
+    assert result.children[0].usage_uncertain is True
+    with sqlite3.connect(tmp_path / "b.db") as db:
+        assert db.execute("SELECT count(*) FROM formal_budget_reservation WHERE state='settled'").fetchone()[0] == 2
+    assert budget_guard._UNLEDGERED_SPEND.total() > 0
+
+
+def test_step1_stance_zero_cost_online_fail_closed_and_bedrock_flags(monkeypatch):
+    client = BedrockClient(BedrockConfig(model_id="apac.anthropic.claude-haiku-4-5", stance_model_id="apac.anthropic.claude-haiku-4-5"), offline=False)
+    monkeypatch.setattr(client, "complete", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("step1")))
+    monkeypatch.setattr(client, "_classify_stance_impl", lambda *a: (_ for _ in ()).throw(TimeoutError("stance")))
+    client.extract_claims_with_llm([SimpleNamespace(id="d1", kind="news", source="s", text="t")])
+    assert client.last_claim_extraction_failed is True and client.last_claim_extraction_model_invoked is False
+    assert client.classify_stance("a", "b") == "neutral" and client.last_stance_failed is True
+
+    _online_providers(monkeypatch, lambda s, p: LLMResult(text="zero", input_tokens=0, output_tokens=0, model_id=None))
+    out = PipelineChildRunner(offline=False, data_mode="live", llm_mode="bedrock").run_child(_request("a"))
+    assert out.actual_cost_usd is None and out.usage_uncertain is True and out.status == "failed"
+
+
+def test_llm_synthesis_unpriced_zero_cost_and_str_authoritative(monkeypatch):
+    called = []
+    unpriced = LLMSynthesisAdapter(lambda s, p: called.append(1) or "{}", priced_check=lambda: False, cap_exceeded=lambda: False)
+    orch = DualAssetOrchestrator(child_runner=_Runner(), admission=_Admission(), synthesizer=unpriced)
+    res = _run(orch, key="unpriced")
+    assert res.status == "complete" and called == [] and any("尚未登記計價" in n for n in res.limits)
+
+    unledgered = []
+    monkeypatch.setattr(budget_guard, "record_unledgered_spend", lambda amt: unledgered.append(amt))
+    monkeypatch.setattr(budget_guard, "try_reserve_request_budget", lambda: 0.05)
+    zero = LLMSynthesisAdapter(lambda s, p: "{}", priced_check=lambda: True, cap_exceeded=lambda: False)
+    res2 = _run(DualAssetOrchestrator(child_runner=_Runner(), admission=_Admission(), synthesizer=zero), key="zero-synth")
+    assert res2.status == "complete" and unledgered == [0.05]
+
+    def metered_str(s, p):
+        metered_str.last_cost_usd = 0.03
+        return json.dumps({"conclusion": "c", "findings": [{"statement": "s", "a_claim_ids": ["clm1:a"], "b_claim_ids": ["clm1:b"]}]})
+    metered_str.last_cost_usd = None
+    settled = []
+    adapter = LLMSynthesisAdapter(metered_str, priced_check=lambda: True, cap_exceeded=lambda: False,
+                                  reserve_budget=lambda: 0.05, settle_budget=lambda t, c: settled.append(c) or True)
+    from trustforge.dual_asset_orchestration import _synthesis_context
+    child_a, child_b = _child(_request("a")), _child(_request("b"))
+    adapter.propose_synthesis(_synthesis_context("p", "q", child_a, child_b))
+    assert settled == [0.03]
+
+
+def test_online_degraded_offline_after_admission_is_partial_with_limit(monkeypatch):
+    _online_providers(monkeypatch, lambda s, p: LLMResult(text="x", input_tokens=1, output_tokens=1))
+    monkeypatch.setattr(pipeline, "daily_cap_exceeded", lambda: True)
+    orch = DualAssetOrchestrator(child_runner=PipelineChildRunner(offline=False, data_mode="live", llm_mode="bedrock"), admission=_Admission())
+    res = _run(orch)
+    assert res.status == "partial" and not res.is_complete
+    assert any("降級為離線分析" in n for n in res.limits)
+
+
+# R2-PENDING-4 + R1 NEW-5: store size cap, default path, replay shape, claim bounds, run() consistency
+def test_json_store_size_cap_never_writes_poison_file(tmp_path):
+    from dataclasses import replace as dc_replace
+    path = tmp_path / "cap.json"
+    store = JsonDualAssetIdempotencyStore(path, max_bytes=2048)
+    decision = store.acquire(scope="s", idempotency_key="k1", request_digest="d")
+    assert decision.kind == "owner"
+    big = dc_replace(_run(DualAssetOrchestrator(child_runner=_Runner(), admission=_Admission())), limits=("x" * 5000,))
+    with pytest.raises(DualAssetIdempotencyUnavailable, match="exceeds maximum byte size"):
+        store.complete(identity=decision.identity, result=big)
+    assert JsonDualAssetIdempotencyStore(path).acquire(scope="s", idempotency_key="k2", request_digest="d").kind == "owner"
+
+
+def test_default_path_replay_shape_claim_bounds_and_run_consistency(tmp_path, monkeypatch):
+    for var in ("TRUSTFORGE_DUAL_ASSET_IDEMPOTENCY_PATH", "TRUSTFORGE_CACHE_DIR", "XDG_STATE_HOME", "TRUSTFORGE_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    default_path = default_dual_asset_idempotency_path()
+    assert ".local/state/trustforge" in str(default_path) and "site-packages" not in str(default_path)
+    monkeypatch.setenv("TRUSTFORGE_CACHE_DIR", str(tmp_path / "cache"))
+    assert default_dual_asset_idempotency_path() == tmp_path / "dual_asset_idempotency.json"
+
+    good = _run(DualAssetOrchestrator(child_runner=_Runner(), admission=_Admission())).to_dict()
+    for mutate in (
+        lambda d: d["coverage"]["items"].reverse(),
+        lambda d: d["coverage"]["items"][0].update(evidence_claim_ids=["forged"]),
+        lambda d: d.update(run_ids=["hermes-only-one"]),
+        lambda d: d["children"][1].update(run_id=d["children"][0]["run_id"]),
+    ):
+        bad = json.loads(json.dumps(good))
+        mutate(bad)
+        with pytest.raises((ValueError, EvidenceBindingError)):
+            DualAssetComparisonResult.from_dict(bad)
+    for bad_claim in ("", "x" * 300, "a\nb"):
+        with pytest.raises(ValueError):
+            PublishedClaim(bad_claim, "ev", "a", "run")
+
+    runner = _Runner()
+    orch = DualAssetOrchestrator(child_runner=runner, admission=_Admission())
+    intent = compile_analysis_intent("比較 BTC 與 ETH", ["BTC", "ETH"])
+    with pytest.raises(NonDualAssetPlanError):
+        orch.run(intent, question="比較 BTC 與 ETH 價格差異", idempotency_key="bypass")
+    assert runner.calls == []
+
+
+def test_compiler_unicode_normalization_and_r2_semantic_edges():
+    for ok_q in ("比\u200b較 BTC 與 ETH", "為什麼 BTC 與 ETH 會背離，請比較兩者", "比　較 BTC 與 ETH"):
+        assert compile_analysis_intent(ok_q, ["BTC", "ETH"]).matched_official_template == "dual_asset_comparison"
+    excluded = [
+        "比較 BTC 與 ETH 技術分析", "比較 BTC 與 ETH 合規", "比較 BTC 與 ETH 資訊", "比較 BTC 與 ETH 討論熱度",
+        "比較 BTC 與 ETH 報價", "Compare BTC and ETH charts", "比較 BTC 與 ETH 波動率", "Compare BTC and ETH volatility",
+        "比較 BTC 與 ETH 輿論", "比較 BTC 與 ETH 供應量", "Compare BTC and ETH supply", "比較 BTC 與 ETH 風險",
+        "Compare BTC and ETH risk", "請勿比較 BTC 與 ETH", "请勿比较 BTC 与 ETH", "禁止比較 BTC 與 ETH",
+        "不可比較 BTC 與 ETH", "不准比較 BTC 與 ETH", "never compare BTC and ETH", "don’t compare BTC and ETH",
+        "Compare BTC and ETH on\u2011chain", "我比較看好 BTC 與 ETH", "BTC 比較適合持有嗎", "比較偏好 ETH",
+    ]
+    for q in excluded:
+        assert compile_analysis_intent(q, ["BTC", "ETH"]).matched_official_template != "dual_asset_comparison", q

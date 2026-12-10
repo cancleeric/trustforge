@@ -16,12 +16,14 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Protocol, runtime_checkable
+from typing import Any, Callable, Iterator, Literal, Mapping, Protocol, runtime_checkable
 
 from . import budget_guard
 from .analysis_intent import (
@@ -96,8 +98,14 @@ class PublishedClaim:
     summary: str = ""
 
     def __post_init__(self) -> None:
-        if not self.claim_id or not self.evidence_id or not self.run_id:
-            raise ValueError("published claim requires claim_id, evidence_id, and run_id")
+        for name, value, limit in (
+            ("claim_id", self.claim_id, 256), ("evidence_id", self.evidence_id, 256),
+            ("run_id", self.run_id, 128), ("summary", self.summary, 2000),
+        ):
+            if not isinstance(value, str) or (name != "summary" and not value.strip()) or len(value) > limit:
+                raise ValueError(f"published claim {name} must be a string of length 1..{limit}")
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+                raise ValueError(f"published claim {name} contains control characters")
         if self.side not in ("a", "b"):
             raise ValueError("published claim side must be 'a' or 'b'")
 
@@ -137,6 +145,8 @@ class ChildAnalysisResult:
     confidence: float = 0.0
     report: Any = None
     execution_log_events: tuple[dict[str, Any], ...] = ()
+    usage_uncertain: bool = False
+    degraded_reason: str = ""
 
     def __post_init__(self) -> None:
         if not self.child_job_id or self.side not in ("a", "b"):
@@ -198,6 +208,7 @@ class PipelineChildRunner:
         self._data_dir = data_dir
         self._data_mode = data_mode
         self._llm_mode = llm_mode
+        self._wants_online = (not offline and data_mode != "sample") and llm_mode in (None, "bedrock")
 
     def run_child(self, request: ChildAnalysisRequest) -> ChildAnalysisResult:
         from .pipeline import run
@@ -258,57 +269,59 @@ class PipelineChildRunner:
         confidence = float(chosen)
 
         pre_reserved_events = [
-            event["params"]
-            for event in log.events
-            if event.get("tool") == "pipeline.budget.pre_reserved"
+            event["params"] for event in log.events if event.get("tool") == "pipeline.budget.pre_reserved"
         ]
-        online_admitted = bool(
-            pre_reserved_events and pre_reserved_events[-1].get("online_admitted")
-        )
+        online_admitted = bool(pre_reserved_events and pre_reserved_events[-1].get("online_admitted"))
+        degraded_reason = ""
+        if self._wants_online and not online_admitted:
+            # Admitted online but cap/kill-switch forced pure offline: honest partial.
+            degraded_reason = "線上預算已達上限或緊急關閉，子分析已降級為離線分析。"
+            return ChildAnalysisResult(
+                child_job_id=request.child_job_id, side=request.side, asset=request.asset,
+                status="insufficient_data", run_id=log.run_id, execution_log_id=log.run_id,
+                claims=claims, conclusion=str(getattr(report, "market_judgment", "") or ""),
+                reason="online_admission_degraded_offline", actual_cost_usd=0.0,
+                confidence=min(max(confidence, 0.0), 1.0), report=report,
+                execution_log_events=tuple(log.events), degraded_reason=degraded_reason,
+            )
+
         llm_cost_events = [e for e in log.events if e.get("tool") == "llm.cost"]
-        cost = round(
-            sum(float(e.get("params", {}).get("cost_usd", 0.0) or 0.0) for e in llm_cost_events),
-            6,
-        )
+        cost = round(sum(float(e.get("params", {}).get("cost_usd", 0.0) or 0.0) for e in llm_cost_events), 6)
         limits = list(getattr(report, "limits", ()) or ())
-        narrative_failed = any("本次線上模型生成失敗" in item for item in limits)
-        step4_index = next(
-            (idx for idx, e in enumerate(log.events) if e.get("tool") == "pipeline.step4.start"),
-            None,
+        bedrock_events = [e.get("params", {}) for e in log.events if e.get("tool") == "bedrock.complete"]
+        step1_failed = any(p.get("step") == 1 and p.get("usage_failed") for p in bedrock_events)
+        stance_failed = any(
+            e.get("tool") == "llm.usage_uncertain" and e.get("params", {}).get("stage") == "stance"
+            for e in log.events
         )
-        step4_costed = (
-            True
-            if step4_index is None
-            else any(e.get("tool") == "llm.cost" for e in log.events[step4_index + 1 :])
+        narrative_failed = any(p.get("step") == 3 and p.get("outcome") == "failed" for p in bedrock_events) or any(
+            "本次線上模型生成失敗" in item for item in limits
         )
-        usage_uncertain = online_admitted and (
-            not llm_cost_events
-            or narrative_failed
-            or not step4_costed
-            or ledger_state["persisted"] is False
+        step4_failed = any(p.get("step") == 4 and p.get("outcome") == "failed" for p in bedrock_events)
+        step4_index = next((i for i, e in enumerate(log.events) if e.get("tool") == "pipeline.step4.start"), None)
+        step4_costed = step4_index is None or any(e.get("tool") == "llm.cost" for e in log.events[step4_index + 1 :])
+        residual_uncertain = step1_failed or stance_failed or step4_failed or not step4_costed
+        no_verifiable_spend = (
+            not online_admitted or cost <= 0 or narrative_failed or ledger_state["persisted"] is False
         )
-        actual_cost: float | None = None if usage_uncertain else (cost if online_admitted else 0.0)
-        if usage_uncertain:
-            status = "failed"
-        reason = ""
-        if usage_uncertain:
-            reason = "live_usage_uncertain"
-        elif status != "answered":
-            reason = "insufficient_evidence"
+        if online_admitted and no_verifiable_spend:
+            status, actual_cost, usage_uncertain, reason = "failed", None, True, "live_usage_uncertain"
+        else:
+            actual_cost = cost if online_admitted else 0.0
+            usage_uncertain = bool(online_admitted and residual_uncertain)
+            reason = (
+                "partial_stage_usage_uncertain" if usage_uncertain
+                else ("insufficient_evidence" if status != "answered" else "")
+            )
+            if usage_uncertain:
+                degraded_reason = "部分線上階段缺用量收據，已結算已知花費並保守保留不確定額度。"
         return ChildAnalysisResult(
-            child_job_id=request.child_job_id,
-            side=request.side,
-            asset=request.asset,
-            status=status,
-            run_id=log.run_id,
-            execution_log_id=log.run_id,
-            claims=claims if status != "failed" else (),
-            conclusion=str(getattr(report, "market_judgment", "") or ""),
-            reason=reason,
-            actual_cost_usd=actual_cost,
-            confidence=min(max(confidence, 0.0), 1.0),
-            report=report,
-            execution_log_events=tuple(log.events),
+            child_job_id=request.child_job_id, side=request.side, asset=request.asset, status=status,
+            run_id=log.run_id, execution_log_id=log.run_id, claims=claims if status != "failed" else (),
+            conclusion=str(getattr(report, "market_judgment", "") or ""), reason=reason,
+            actual_cost_usd=actual_cost, confidence=min(max(confidence, 0.0), 1.0),
+            report=report, execution_log_events=tuple(log.events),
+            usage_uncertain=usage_uncertain, degraded_reason=degraded_reason,
         )
 
 
@@ -429,6 +442,7 @@ class LLMSynthesisAdapter:
         reserve_budget: Callable[[], Any] | None = None,
         release_budget: Callable[[Any], None] | None = None,
         settle_budget: Callable[[Any, float], bool] | None = None,
+        priced_check: Callable[[], bool] | None = None,
     ) -> None:
         if max_claims_per_side < 1 or max_prompt_chars < 512:
             raise ValueError("LLM synthesis bounds are too small")
@@ -441,6 +455,7 @@ class LLMSynthesisAdapter:
         self._reserve = reserve_budget or (lambda: budget_guard.try_reserve_request_budget())
         self._release = release_budget or (lambda token: budget_guard.release_request_budget(token))
         self._settle = settle_budget or (lambda token, cost: budget_guard.settle_request_budget(token, cost))
+        self._priced = priced_check or (lambda: budget_guard.narrative_model_priced())
 
     def _build_prompts(self, context: SynthesisContext) -> tuple[str, str]:
         system = (
@@ -478,18 +493,19 @@ class LLMSynthesisAdapter:
         system, user = self._build_prompts(context)
         if self._cap_exceeded():
             raise SynthesisBudgetUnavailable("daily_cap_exceeded")
+        if not self._priced():
+            raise SynthesisBudgetUnavailable("unpriced_model")
         reservation = self._reserve()
         if reservation is None:
             raise SynthesisBudgetUnavailable("budget_unavailable")
         conservative_cost = float(reservation)
-        started = time.time()
         try:
             raw = self._complete(system, user)
             input_tokens = int(getattr(raw, "input_tokens", 0) or 0)
             output_tokens = int(getattr(raw, "output_tokens", 0) or 0)
-            model_id = getattr(raw, "model_id", None)
+            model_id = getattr(raw, "model_id", None) or getattr(self._complete, "last_model", None)
             authoritative = getattr(raw, "cost_usd", None)
-            if authoritative is None and isinstance(raw, str):
+            if authoritative is None:
                 authoritative = getattr(self._complete, "last_cost_usd", None)
             if isinstance(raw, str):
                 text = raw
@@ -497,15 +513,15 @@ class LLMSynthesisAdapter:
                 text = json.dumps(raw, ensure_ascii=False)
             else:
                 text = str(getattr(raw, "text", ""))
-                if authoritative is None:
-                    authoritative = getattr(raw, "cost_usd", None)
-            estimated = estimate_cost(model_id, input_tokens, output_tokens)
-            cost = round(
-                max(estimated, float(authoritative))
-                if authoritative is not None and float(authoritative) > 0
-                else estimated,
-                6,
-            )
+            estimated = estimate_cost(model_id, input_tokens, output_tokens) if budget_guard.model_is_priced(model_id) else 0.0
+            auth_cost = float(authoritative) if authoritative is not None else 0.0
+            if not math.isfinite(auth_cost) or auth_cost < 0:
+                auth_cost = 0.0
+            cost = round(max(estimated, auth_cost), 6)
+            # Online synthesis with zero verifiable positive cost (0-token $0 or
+            # unmetered plain str) is financially uncertain — never settle/release $0.
+            if not math.isfinite(cost) or cost <= 0:
+                raise SynthesisBudgetUnavailable("synthesis_usage_uncertain")
             if context.log is not None:
                 context.log.record_llm_cost(model_id, input_tokens, output_tokens, cost)
             persisted = append_run(
@@ -784,6 +800,8 @@ class DualAssetComparisonResult:
                 "confidence": child.confidence,
                 "report": dict(report) if isinstance(report, Mapping) else None,
                 "execution_log_events": list(child.execution_log_events),
+                "usage_uncertain": child.usage_uncertain,
+                "degraded_reason": child.degraded_reason,
             }
 
         return {
@@ -815,6 +833,8 @@ class DualAssetComparisonResult:
             if item is None:
                 children.append(None)
             else:
+                if len(json.dumps(item, ensure_ascii=False)) > 4 * 1024 * 1024:
+                    raise ValueError("stored child result exceeds embedded size limit")
                 cost = item.get("actual_cost_usd")
                 children.append(
                     ChildAnalysisResult(
@@ -831,6 +851,8 @@ class DualAssetComparisonResult:
                         confidence=float(item.get("confidence", 0.0)),
                         report=item.get("report"),
                         execution_log_events=tuple(item.get("execution_log_events", ())),
+                        usage_uncertain=bool(item.get("usage_uncertain", False)),
+                        degraded_reason=item.get("degraded_reason", ""),
                     )
                 )
         child_a, child_b = children
@@ -874,21 +896,43 @@ class DualAssetComparisonResult:
         status = payload["status"]
         if status not in {"complete", "partial", "failed", "unsupported"} or coverage.status != status:
             raise ValueError("stored dual-asset status does not match answer coverage")
+        child_job_ids = tuple(payload["child_job_ids"])
+        run_ids = tuple(payload.get("run_ids", ()))
+        if len(child_job_ids) != 2 or len(set(child_job_ids)) != 2:
+            raise ValueError("stored child_job_ids must be two distinct IDs")
+        present = [c for c in (child_a, child_b) if c is not None]
+        if [c.child_job_id for c in present] != [child_job_ids[i] for i, c in enumerate((child_a, child_b)) if c is not None]:
+            raise ValueError("stored child_job_ids do not match child results")
+        if run_ids != tuple(c.run_id for c in present if c.run_id):
+            raise ValueError("stored run_ids do not match child results")
+        if child_a is not None and child_b is not None and child_a.run_id == child_b.run_id:
+            raise ValueError("stored child run_ids must be distinct")
         if status == "complete":
             if (
-                child_a is None
-                or child_b is None
-                or child_a.status != "answered"
-                or child_b.status != "answered"
-                or child_a.actual_cost_usd is None
-                or child_b.actual_cost_usd is None
-                or synthesis is None
+                child_a is None or child_b is None
+                or child_a.status != "answered" or child_b.status != "answered"
+                or child_a.actual_cost_usd is None or child_b.actual_cost_usd is None
+                or child_a.usage_uncertain or child_b.usage_uncertain or synthesis is None
             ):
                 raise ValueError("stored complete result has incomplete or uncertain children")
+        stored_summary = next((i for i in coverage.items if i.deliverable == "comparison_summary"), None)
+        summary_failure = (
+            stored_summary.reason
+            if synthesis is None and stored_summary is not None and stored_summary.status == "failed"
+            and stored_summary.reason in {"duplicate_cross_side_claim_ids", "synthesis_evidence_binding_failed"}
+            else ""
+        )
+        recomputed = evaluate_answer_coverage(
+            AnalysisIntent(assets=("BTC", "ETH"), operations=(), deliverables=("asset_report_a", "asset_report_b", "comparison_summary")),
+            _coverage_results_map(child_a, child_b, synthesis, summary_failure_reason=summary_failure),
+        )
+        shape = lambda items: [(i.deliverable, i.status, i.evidence_claim_ids) for i in items]
+        if recomputed.status != coverage.status or shape(recomputed.items) != shape(coverage.items):
+            raise ValueError("stored coverage does not match recomputed child/synthesis coverage")
         return cls(
             parent_job_id=payload["parent_job_id"],
-            child_job_ids=tuple(payload["child_job_ids"]),
-            run_ids=tuple(payload.get("run_ids", ())),
+            child_job_ids=child_job_ids,
+            run_ids=run_ids,
             execution_log_id=payload["execution_log_id"],
             child_execution_log_ids=dict(payload.get("child_execution_log_ids", {})),
             status=status,
@@ -907,12 +951,72 @@ class DualAssetComparisonResult:
 # ---------------------------------------------------------------------------
 
 
+def _coverage_results_map(
+    child_a: ChildAnalysisResult | None, child_b: ChildAnalysisResult | None,
+    synthesis: BoundSynthesis | None, *, summary_failure_reason: str = "",
+    summary_incomplete_reason: str = "child_not_answered",
+) -> dict[str, Mapping[str, object]]:
+    results: dict[str, Mapping[str, object]] = {}
+    for deliverable, child in (("asset_report_a", child_a), ("asset_report_b", child_b)):
+        if child is None:
+            results[deliverable] = {"status": "failed", "reason": "missing_result"}
+        elif child.status == "answered" and not child.claims:
+            results[deliverable] = {"status": "answered", "reason": "answered_without_evidence", "evidence_claim_ids": ()}
+        else:
+            results[deliverable] = {"status": child.status, "reason": child.reason, "evidence_claim_ids": list(child.claim_ids)}
+    if summary_failure_reason:
+        results["comparison_summary"] = {"status": "failed", "reason": summary_failure_reason}
+    elif synthesis is not None:
+        results["comparison_summary"] = {"status": "answered", "evidence_claim_ids": list(synthesis.claim_ids)}
+    else:
+        failed = any(c is None or c.status == "failed" for c in (child_a, child_b))
+        results["comparison_summary"] = {
+            "status": "failed" if failed else "insufficient_data",
+            "reason": "child_not_answered" if failed else summary_incomplete_reason,
+        }
+    return results
+
+
 def default_dual_asset_idempotency_path() -> Path:
+    """Resolve durable state outside repo root / site-packages/out."""
     configured = os.getenv("TRUSTFORGE_DUAL_ASSET_IDEMPOTENCY_PATH", "").strip()
     if configured:
         return Path(configured)
-    home = Path(os.getenv("TRUSTFORGE_HOME", str(Path(__file__).resolve().parents[2])))
-    return home / "out" / "dual_asset_idempotency.json"
+    cache_dir = os.getenv("TRUSTFORGE_CACHE_DIR", "").strip()
+    if cache_dir:
+        return Path(cache_dir).parent / "dual_asset_idempotency.json"
+    state_home = os.getenv("XDG_STATE_HOME", "").strip()
+    if state_home:
+        return Path(state_home) / "trustforge" / "dual_asset_idempotency.json"
+    home = os.getenv("TRUSTFORGE_HOME", "").strip()
+    if home:
+        return Path(home) / "out" / "dual_asset_idempotency.json"
+    return Path.home() / ".local" / "state" / "trustforge" / "dual_asset_idempotency.json"
+
+
+@contextmanager
+def _lease_heartbeat(
+    store: DualAssetIdempotencyStore, identity: DualAssetIdentity, lease_seconds: float
+) -> Iterator[None]:
+    """Renew the owner lease in the background during slow child/synthesis calls."""
+    stop = threading.Event()
+    interval = max(0.02, lease_seconds / 3.0)
+
+    def _beat() -> None:
+        while not stop.wait(interval):
+            try:
+                store.renew(identity=identity, lease_seconds=lease_seconds)
+            except Exception:
+                _log.warning("[dual_asset] lease heartbeat stopped (fenced or unavailable)", exc_info=True)
+                return
+
+    worker = threading.Thread(target=_beat, name=f"dual-lease-{identity.attempt_id[:8]}", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join(timeout=max(1.0, interval * 2))
 
 
 def _default_idempotency_store() -> DualAssetIdempotencyStore:
@@ -969,6 +1073,8 @@ class DualAssetOrchestrator:
         self._synthesizer = synthesizer or DeterministicSynthesisPort()
         self._idempotency = idempotency_store or _default_idempotency_store()
         self._cost_per_child_usd = cost_per_child_usd
+        if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, (int, float)) or not math.isfinite(lease_seconds) or lease_seconds <= 0:
+            raise ValueError("lease_seconds must be a positive finite number")
         self._lease_seconds = float(lease_seconds)
 
     def _child_cost(self) -> Decimal:
@@ -1006,6 +1112,15 @@ class DualAssetOrchestrator:
         _validate_request_text(question, name="question", max_chars=_MAX_QUESTION_CHARS, multiline=True)
         _validate_request_text(idempotency_key, name="idempotency_key", max_chars=_MAX_IDEMPOTENCY_KEY_CHARS)
         _validate_request_text(caller_scope, name="caller_scope", max_chars=512)
+        # Prevent pairing a pre-compiled dual-asset intent with a vertical/negated
+        # question that deterministic compilation would have excluded (#1406 R2).
+        compiled = compile_analysis_intent(question, intent.assets)
+        if (
+            compiled.operations != intent.operations
+            or compiled.deliverables != intent.deliverables
+            or compiled.matched_official_template != intent.matched_official_template
+        ):
+            raise NonDualAssetPlanError("question does not compile to the supplied dual-asset plan")
         canonical_locale = normalize_locale(locale)
         if canonical_locale != locale and locale not in {"zh-TW", "zh", "en-US", "en-GB"}:
             raise ValueError(f"unsupported locale: {locale!r}")
@@ -1041,6 +1156,7 @@ class DualAssetOrchestrator:
                 parent_job_id=identity.parent_job_id,
                 child_job_ids=identity.child_job_ids,
                 cost_per_child_usd=self._child_cost(),
+                attempt_id=identity.attempt_id,
             )
             if admission is not None:
                 for lease in admission.leases:
@@ -1114,6 +1230,7 @@ class DualAssetOrchestrator:
             ("asset_analysis_b", "b", asset_b, child_b_id),
         )
         children: list[ChildAnalysisResult | None] = []
+        residual_uncertain = False
         for operation_id, side, asset, child_job_id in specs:
             self._idempotency.renew(identity=identity, lease_seconds=self._lease_seconds)
             lease = lease_by_child[child_job_id]
@@ -1131,7 +1248,8 @@ class DualAssetOrchestrator:
             )
             child: ChildAnalysisResult | None = None
             try:
-                child = self._child_runner.run_child(request)
+                with _lease_heartbeat(self._idempotency, identity, self._lease_seconds):
+                    child = self._child_runner.run_child(request)
                 if (
                     child.child_job_id != child_job_id
                     or child.side != side
@@ -1139,16 +1257,17 @@ class DualAssetOrchestrator:
                 ):
                     raise ValueError("child runner returned mismatched job ID, side, or asset")
                 if (
-                    side == "b"
-                    and children[0] is not None
-                    and child.run_id
+                    side == "b" and children[0] is not None and child.run_id
                     and child.run_id == children[0].run_id
                 ):
                     raise ValueError("child runner returned duplicate run_id across sides")
-                outcome = self._admission.settle_child(lease, actual_cost_usd=child.actual_cost_usd)
+                outcome = self._admission.settle_child(
+                    lease, actual_cost_usd=child.actual_cost_usd, usage_uncertain=child.usage_uncertain
+                )
                 unsettled.pop(lease.reservation_id, None)
                 if outcome == "uncertain":
                     raise DualAssetOrchestrationError("child budget accounting is uncertain")
+                residual_uncertain = residual_uncertain or outcome == "settled_with_residual" or child.usage_uncertain
             except Exception as exc:
                 if lease.reservation_id in unsettled:
                     self._admission.settle_child(
@@ -1184,57 +1303,51 @@ class DualAssetOrchestrator:
             children.append(child)
 
         child_a, child_b = children
-        results_map: dict[str, Mapping[str, object]] = {}
-        for deliverable, child in (("asset_report_a", child_a), ("asset_report_b", child_b)):
-            if child is None:
-                results_map[deliverable] = {"status": "failed", "reason": "missing_result"}
-            elif child.status == "answered" and not child.claims:
-                results_map[deliverable] = {
-                    "status": "answered", "reason": "answered_without_evidence", "evidence_claim_ids": (),
-                }
-            else:
-                results_map[deliverable] = {
-                    "status": child.status,
-                    "reason": child.reason,
-                    "evidence_claim_ids": list(child.claim_ids),
-                }
-
         limits: list[str] = []
+        for child in (child_a, child_b):
+            if child is not None and child.degraded_reason and child.degraded_reason not in limits:
+                limits.append(child.degraded_reason)
         synthesis: BoundSynthesis | None = None
-        if (
+        summary_failure_reason = ""
+        both_answered = (
             child_a is not None and child_b is not None
             and child_a.status == "answered" and child_b.status == "answered"
-            and child_a.claims and child_b.claims
-        ):
-            overlap = set(child_a.claim_ids).intersection(child_b.claim_ids)
-            if overlap:
-                raise EvidenceBindingError(f"children published duplicate claim IDs: {sorted(overlap)}")
+            and bool(child_a.claims) and bool(child_b.claims)
+        )
+        overlap = set(child_a.claim_ids).intersection(child_b.claim_ids) if both_answered else set()
+        if overlap:
+            # Typed terminal failure (never leave the idempotency key stuck in_progress).
+            summary_failure_reason = "duplicate_cross_side_claim_ids"
+            parent_log.record(
+                "dual_asset.synthesis.rejected",
+                params={"outcome": "failed", "reason": "duplicate_cross_side_claim_ids"},
+                summary="雙側子結果發布重複 claim_id，拒絕合成並記錄終態失敗",
+            )
+        elif residual_uncertain and both_answered:
+            parent_log.record(
+                "dual_asset.synthesis.skipped",
+                params={"reason": "residual_usage_uncertain", "status": "insufficient_data"},
+                summary="子分析存在不確定用量殘差，保留有效子報告但不宣稱完整比較",
+            )
+        elif both_answered:
             self._idempotency.renew(identity=identity, lease_seconds=self._lease_seconds)
             synthesis = self._run_synthesis(
                 parent_log, identity=identity, question=question,
                 child_a=child_a, child_b=child_b, limits=limits,
             )
-            if synthesis is not None:
-                results_map["comparison_summary"] = {
-                    "status": "answered", "evidence_claim_ids": list(synthesis.claim_ids),
-                }
-            else:
-                results_map["comparison_summary"] = {
-                    "status": "failed", "reason": "synthesis_evidence_binding_failed",
-                }
+            if synthesis is None:
+                summary_failure_reason = "synthesis_evidence_binding_failed"
         else:
-            summary_status = (
-                "failed"
-                if any(child is None or child.status == "failed" for child in (child_a, child_b))
-                else "insufficient_data"
-            )
-            results_map["comparison_summary"] = {"status": summary_status, "reason": "child_not_answered"}
             parent_log.record(
                 "dual_asset.synthesis.skipped",
-                params={"reason": "child_not_answered", "status": summary_status},
+                params={"reason": "child_not_answered"},
                 summary="子結果未齊備，不產生完整比較宣稱",
             )
 
+        results_map = _coverage_results_map(
+            child_a, child_b, synthesis, summary_failure_reason=summary_failure_reason,
+            summary_incomplete_reason="residual_usage_uncertain" if residual_uncertain and both_answered else "child_not_answered",
+        )
         result = self._build_result(
             intent=intent, identity=identity, parent_log=parent_log,
             children=(child_a, child_b), synthesis=synthesis,
@@ -1249,7 +1362,8 @@ class DualAssetOrchestrator:
     ) -> BoundSynthesis | None:
         context = _synthesis_context(identity.parent_job_id, question, child_a, child_b, log=parent_log)
         try:
-            proposal = self._synthesizer.propose_synthesis(context)
+            with _lease_heartbeat(self._idempotency, identity, self._lease_seconds):
+                proposal = self._synthesizer.propose_synthesis(context)
             dropped = dropped_authority_fields(proposal)
             if dropped:
                 parent_log.record(
@@ -1260,11 +1374,12 @@ class DualAssetOrchestrator:
             return bind_synthesis_proposal(proposal, child_a=child_a, child_b=child_b)
         except SynthesisBudgetUnavailable as exc:
             reason = str(exc)
-            note = (
-                "本次比較未使用線上模型綜合（今日 Bedrock 預算已達上限），已改用確定性證據綁定綜合。"
-                if reason in {"daily_cap_exceeded", "budget_unavailable"}
-                else "本次比較線上模型綜合未放行（用量或記帳不確定），已改用確定性證據綁定綜合。"
-            )
+            notes = {
+                "daily_cap_exceeded": "本次比較未使用線上模型綜合（今日 Bedrock 預算已達上限），已改用確定性證據綁定綜合。",
+                "budget_unavailable": "本次比較未使用線上模型綜合（今日 Bedrock 預算已達上限），已改用確定性證據綁定綜合。",
+                "unpriced_model": "本次比較未使用線上模型綜合（所設定的線上模型尚未登記計價），已改用確定性證據綁定綜合。",
+            }
+            note = notes.get(reason, "本次比較線上模型綜合未放行（用量或記帳不確定），已改用確定性證據綁定綜合。")
             if note not in limits:
                 limits.append(note)
             parent_log.record("dual_asset.synthesis.budget_degraded", params={"reason": reason}, summary=note)

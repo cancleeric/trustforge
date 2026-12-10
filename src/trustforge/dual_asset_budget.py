@@ -20,7 +20,7 @@ from . import budget_guard
 
 _log = logging.getLogger(__name__)
 
-SettleOutcome = Literal["settled", "released", "uncertain"]
+SettleOutcome = Literal["settled", "settled_with_residual", "released", "uncertain"]
 
 
 @dataclass(frozen=True)
@@ -47,6 +47,7 @@ class DualAssetAdmissionPort(Protocol):
         parent_job_id: str,
         child_job_ids: tuple[str, str],
         cost_per_child_usd: Decimal,
+        attempt_id: str = "",
     ) -> DualBudgetAdmission | None:
         """Admit both children atomically, or return ``None`` with zero held spend."""
 
@@ -54,9 +55,9 @@ class DualAssetAdmissionPort(Protocol):
         """Release both leases when execution cannot start."""
 
     def settle_child(
-        self, lease: ChildBudgetLease, *, actual_cost_usd: float | None
+        self, lease: ChildBudgetLease, *, actual_cost_usd: float | None, usage_uncertain: bool = False
     ) -> SettleOutcome:
-        """Settle actual spend, or retain uncertain capacity when usage is unknown."""
+        """Settle known spend, retaining any uncertain residual conservatively."""
 
 
 class BudgetGuardDualAdmission:
@@ -87,8 +88,8 @@ class BudgetGuardDualAdmission:
         self._now_fn = now_fn
 
     @staticmethod
-    def reservation_id_for(parent_job_id: str, child_job_id: str) -> str:
-        digest = hashlib.sha256(f"{parent_job_id}\0{child_job_id}".encode()).hexdigest()
+    def reservation_id_for(parent_job_id: str, child_job_id: str, attempt_id: str = "") -> str:
+        digest = hashlib.sha256(f"{parent_job_id}\0{child_job_id}\0{attempt_id}".encode()).hexdigest()
         return f"br_{digest[:32]}"
 
     def _shared_authority(self) -> Any | None:
@@ -163,6 +164,7 @@ class BudgetGuardDualAdmission:
         parent_job_id: str,
         child_job_ids: tuple[str, str],
         cost_per_child_usd: Decimal,
+        attempt_id: str = "",
     ) -> DualBudgetAdmission | None:
         if len(child_job_ids) != 2 or child_job_ids[0] == child_job_ids[1]:
             raise ValueError("dual-asset admission requires two distinct child job IDs")
@@ -175,8 +177,8 @@ class BudgetGuardDualAdmission:
         except Exception:
             _log.exception("[dual_asset] shared budget authority unavailable; fail-closed")
             return None
-        first_id = self.reservation_id_for(parent_job_id, child_job_ids[0])
-        second_id = self.reservation_id_for(parent_job_id, child_job_ids[1])
+        first_id = self.reservation_id_for(parent_job_id, child_job_ids[0], attempt_id)
+        second_id = self.reservation_id_for(parent_job_id, child_job_ids[1], attempt_id)
         try:
             first = self._reserve_one(authority, reservation_id=first_id, cost=cost_per_child_usd)
         except Exception:
@@ -210,11 +212,13 @@ class BudgetGuardDualAdmission:
             self._release_lease(lease)
 
     def settle_child(
-        self, lease: ChildBudgetLease, *, actual_cost_usd: float | None
+        self, lease: ChildBudgetLease, *, actual_cost_usd: float | None, usage_uncertain: bool = False
     ) -> SettleOutcome:
         if actual_cost_usd is not None and (
             not math.isfinite(actual_cost_usd) or actual_cost_usd < 0
         ):
+            actual_cost_usd = None
+        if usage_uncertain and not actual_cost_usd:
             actual_cost_usd = None
         try:
             if actual_cost_usd is None:
@@ -230,6 +234,7 @@ class BudgetGuardDualAdmission:
                 return "uncertain"
 
             amount = Decimal(str(round(actual_cost_usd, 6)))
+            residual = max(Decimal("0"), lease.reserved_cost - amount) if usage_uncertain else Decimal("0")
             if lease.shared:
                 authority = self._shared_authority()
                 try:
@@ -237,12 +242,25 @@ class BudgetGuardDualAdmission:
                 except Exception:
                     ok = False
                 if ok is True:
+                    if residual > 0:
+                        # Settle verifiable spend in the formal authority while retaining
+                        # the unverifiable tail conservatively via unledgered spend.
+                        budget_guard.record_unledgered_spend(float(residual))
+                        return "settled_with_residual"
                     return "settled"
                 authority.mark_uncertain(lease.token)
                 return "uncertain"
 
             if budget_guard.settle_request_budget(lease.token, actual_cost_usd):
+                if residual > 0:
+                    budget_guard.record_unledgered_spend(float(residual))
+                    return "settled_with_residual"
                 return "settled"
+            if residual > 0:
+                budget_guard.record_unledgered_spend(float(lease.reserved_cost))
+                if budget_guard.reservation_is_durable_shared(lease.token):
+                    budget_guard.mark_reservation_accounting_uncertain(lease.token)
+                    return "uncertain"
             budget_guard.release_request_budget(lease.token)
             return "released"
         except Exception:

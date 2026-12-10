@@ -806,6 +806,13 @@ def _harvest_stance_cost_events(client: OrchestratorClientLike, log: ExecutionLo
 
     `getattr` 防禦：測試用的假 client（如 FakeBedrockClient）可能沒有此屬性。
     """
+    if getattr(client, "last_stance_failed", False):
+        log.record(
+            "llm.usage_uncertain",
+            params={"outcome": "failed", "stage": "stance"},
+            summary="Online stance call failed without a usage receipt",
+        )
+        client.last_stance_failed = False
     cost_events = getattr(client, "cost_events", None)
     if not cost_events:
         return
@@ -1720,7 +1727,9 @@ def build_report(query: str, coin: str, qtype: QuestionType, brief: TrustedBrief
                 "prompt_injection_suspected": (
                     query_injection_suspected or claim_injection_suspected
                 ),
-                "step_elapsed_sec": _step3_elapsed},
+                "step_elapsed_sec": _step3_elapsed,
+                "llm_active": not _step3_offline,
+                "outcome": "failed" if narrative_service_failed else "completed"},
         summary=f"帶 claim_id 溯源行文；耗時 {_step3_elapsed}s；輸入 {len(brief.supporting)} 條主張",
     )
     if is_abstain:
@@ -2064,6 +2073,7 @@ def run_agent_pipeline(
             "model": client.config.model_id or "offline/regex-fallback",
             "step_elapsed_sec": _step1_elapsed,
             "llm_active": _is_llm_step1,
+            "usage_failed": bool(getattr(client, "last_claim_extraction_failed", False)),
             # 保留本次真正抽取出的 provenance ID，供驗證端 fail-closed 比對；
             # 線上 LLM 的 #llmN ID 無法由 deterministic extractor 重建。
             "claim_ids": [claim.id for claim in claims],
@@ -2222,6 +2232,7 @@ def run_agent_pipeline(
         _t4 = log._now()      # 先賦值,確保 except 路徑也能算耗時(不依賴 dir() 探測)
         _additions: list[str] = []
         _result_step4 = None
+        _step4_failed = False
         try:
             _result_step4 = model_provider.complete(
                 ModelRequest(system=_STEP4_SYSTEM, prompt=_review_prompt)
@@ -2246,7 +2257,8 @@ def run_agent_pipeline(
                     report.limits.extend(_additions)
         except Exception:
             _additions = []
-            # 呼叫未成功、無 usage 數字 → 不記成本
+            _step4_failed = True
+            # 呼叫未成功、無 usage 數字 → 不記成本，但標記 outcome=failed 供正式編排器辨識
         _step4_elapsed = round(log._now() - _t4, 2)
         log.record(
             "bedrock.complete",
@@ -2254,7 +2266,8 @@ def run_agent_pipeline(
                     "model": _completion_model_label(
                         client, model_provider, _result_step4.model if _result_step4 else ""
                     ),
-                    "step_elapsed_sec": _step4_elapsed},
+                    "step_elapsed_sec": _step4_elapsed,
+                    "outcome": "failed" if _step4_failed else "completed"},
             summary=f"Step4 限制複審；補充 {len(_additions)} 條；耗時 {_step4_elapsed}s",
         )
 

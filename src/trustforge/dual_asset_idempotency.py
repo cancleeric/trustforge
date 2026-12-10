@@ -19,6 +19,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -127,8 +128,13 @@ def _derive_identity(
 
 
 def _validate_lease(lease_seconds: float) -> float:
-    if not isinstance(lease_seconds, (int, float)) or lease_seconds <= 0:
-        raise ValueError("lease_seconds must be positive")
+    if (
+        isinstance(lease_seconds, bool)
+        or not isinstance(lease_seconds, (int, float))
+        or not math.isfinite(lease_seconds)
+        or lease_seconds <= 0
+    ):
+        raise ValueError("lease_seconds must be a positive finite number")
     return float(lease_seconds)
 
 
@@ -268,15 +274,20 @@ class JsonDualAssetIdempotencyStore:
         clock: Callable[[], float] = time.time,
         max_bytes: int = 16 * 1024 * 1024,
     ) -> None:
-        raw = Path(path)
-        raw.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if raw.parent.is_symlink():
-            raise DualAssetIdempotencyUnavailable("idempotency directory must not be a symlink")
-        self._path = Path(os.path.realpath(raw))
-        self._lock_path = self._path.with_name(self._path.name + ".lock")
+        if isinstance(max_bytes, bool) or max_bytes < 1024:
+            raise ValueError("max_bytes must be an integer >= 1024")
+        self._max_bytes = max_bytes
+        try:
+            raw = Path(path)
+            raw.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if raw.parent.is_symlink():
+                raise DualAssetIdempotencyUnavailable("idempotency directory must not be a symlink")
+            self._path = Path(os.path.realpath(raw))
+            self._lock_path = self._path.with_name(self._path.name + ".lock")
+        except OSError as exc:
+            raise DualAssetIdempotencyUnavailable("cannot initialize idempotency store path") from exc
         self._owner_id = owner_id or f"pid-{os.getpid()}-{uuid.uuid4().hex[:12]}"
         self._clock = clock
-        self._max_bytes = max_bytes
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -316,6 +327,8 @@ class JsonDualAssetIdempotencyStore:
 
     def _write(self, data: dict[str, Any]) -> None:
         encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(encoded) > self._max_bytes:
+            raise DualAssetIdempotencyUnavailable("idempotency store exceeds maximum byte size")
         try:
             write_atomic(self._path, encoded, immutable=False)
         except (OSError, SafePathError) as exc:

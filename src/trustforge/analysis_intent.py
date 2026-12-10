@@ -383,11 +383,14 @@ _COMPARISON_EN_RE = re.compile(
 )
 _COMPARISON_NEGATIONS = (
     "不要比", "別比", "别比", "不用比", "不需比", "無需比", "无需比", "毋須比", "毋须比",
-    "不要對", "不要对", "別對", "别对",
-    "do not compare", "don't compare", "dont compare", "no need to compare",
+    "不要對", "不要对", "別對", "别对", "請勿", "请勿", "禁止比", "禁止對", "禁止对",
+    "不可比", "不可對", "不可对", "不准比", "不准對", "不准对",
+    "do not compare", "don't compare", "dont compare", "no need to compare", "never",
 )
+_COMPARISON_ADVERB_RE = re.compile(r"比[較较](?:看好|偏好|適合|适合|喜歡|喜欢|傾向|倾向|像|接近)")
+_EXPLICIT_COMPARE_REQUEST_RE = re.compile(r"(?:請|请|幫我|帮我|請問|请问|please)\s*(?:對|对)?\s*比")
 _COMPARISON_META_RE = re.compile(
-    r"(?:為什麼|为什么|為何|为何)[^。？?]*比|(?:這句話|这句话|是什麼意思|是什么意思)"
+    r"(?:為什麼|为什么|為何|为何)[^。？?，,；;：:]*比|(?:這句話|这句话|是什麼意思|是什么意思)"
     r"|what does .*\bmean\b|why .*\bcompare\b"
 )
 _NEWS_TOKENS = ("新聞", "新闻", "news")
@@ -396,28 +399,31 @@ _MARKET_TARGET_TOKENS: dict[str, tuple[str, ...]] = {
     "price": (
         "價格", "价格", "幣價", "币价", "走勢", "走势", "漲跌", "涨跌", "市值",
         "技術面", "技术面", "基本面", "market cap", "valuation", "returns", "price",
+        "技術分析", "技术分析", "報價", "报价", "chart", "波動率", "波动率", "volatility",
+        "供應量", "供应量", "supply",
     ),
     "onchain": ("鏈上", "链上", "on-chain", "on chain", "onchain"),
-    "news": _NEWS_TOKENS,
-    "social": _SOCIAL_TOKENS,
-    "regulatory": ("監管", "监管", "regulatory"),
+    "news": (*_NEWS_TOKENS, "資訊", "资讯"),
+    "social": (*_SOCIAL_TOKENS, "討論熱度", "讨论热度", "輿論", "舆论"),
+    "regulatory": ("監管", "监管", "regulatory", "合規", "合规", "compliance"),
 }
 # Non-market-target modifiers that still disqualify the formal dual-asset plan.
 _DUAL_ASSET_EXCLUSION_TOKENS = (
     "操弄", "操縱", "操纵", "水軍", "水军", "造假", "manipulation",
     "時效", "时效", "新鮮", "新鲜", "資料年齡", "资料年龄", "freshness", "recency",
+    "風險", "风险", "risk",
 )
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_UNICODE_PUNCT_TABLE = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2013": "-", "\u2014": "-", "’": "'", "‘": "'"})
 
 
 def _normalize_question(question: str) -> str:
-    normalized = unicodedata.normalize("NFKC", question)
+    normalized = _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", question)).translate(_UNICODE_PUNCT_TABLE)
+    normalized = re.sub(r"\s+", " ", normalized)
     for pattern, replacement in (
-        (r"比\s*較", "比較"),
-        (r"比\s*较", "比较"),
-        (r"對\s*比", "對比"),
-        (r"对\s*比", "对比"),
-        (r"對\s*照", "對照"),
-        (r"对\s*照", "对照"),
+        (r"比\s*較", "比較"), (r"比\s*较", "比较"),
+        (r"對\s*比", "對比"), (r"对\s*比", "对比"),
+        (r"對\s*照", "對照"), (r"对\s*照", "对照"),
     ):
         normalized = re.sub(pattern, replacement, normalized)
     return normalized
@@ -430,9 +436,11 @@ def _has_comparison_request(lowered: str) -> bool:
 
 
 def _is_negated_or_meta_comparison(lowered: str) -> bool:
-    return any(token in lowered for token in _COMPARISON_NEGATIONS) or bool(
-        _COMPARISON_META_RE.search(lowered)
-    )
+    if any(token in lowered for token in _COMPARISON_NEGATIONS) or _COMPARISON_ADVERB_RE.search(lowered):
+        return True
+    if _EXPLICIT_COMPARE_REQUEST_RE.search(lowered):
+        return False
+    return _COMPARISON_META_RE.search(lowered) is not None
 
 
 def _is_dual_asset_comparison_request(question: str, lowered: str) -> bool:

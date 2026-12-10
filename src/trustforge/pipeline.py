@@ -57,6 +57,8 @@ class _ProviderClient:
             {"model_id": getattr(provider, "model_id", None)},
         )()
         self.last_claim_extraction_model_invoked = False
+        self.last_claim_extraction_failed = False
+        self.last_stance_failed = False
         # Provider-authoritative cost of the most recent complete() call
         # (e.g. AgentCore conservative bound or runtime cost_usd; #1446 R4-1).
         self.last_cost_usd: float | None = None
@@ -98,7 +100,13 @@ class _ProviderClient:
     def classify_stance(self, claim_a: str, claim_b: str) -> str:
         if self.stance_offline:
             return "neutral"
-        return self._provider.classify_stance(claim_a, claim_b)
+        try:
+            result = self._provider.classify_stance(claim_a, claim_b)
+            self.last_stance_failed = bool(getattr(self._provider, "last_stance_failed", False))
+            return result
+        except Exception:
+            self.last_stance_failed = True
+            raise
 
 
 def _client_from_llm_provider(provider: LLMProvider | None, *, offline: bool, stance_offline: bool):
