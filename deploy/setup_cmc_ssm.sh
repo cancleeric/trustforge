@@ -20,8 +20,6 @@ done
 # (`".." in name.split("/")`). The old substring check `*"/../"*` missed a
 # trailing `..` (e.g. /trustforge/production/..): IAM would provision a
 # parameter that Python then rejects at runtime → silent unavailable, no fetch.
-# (deploy/setup_whale_alert_ssm.sh has the same bug; tracked as a separate
-# follow-up, intentionally not changed in this PR.)
 _has_dotdot_segment=0
 IFS='/' read -ra _segments <<< "$PARAMETER"
 for _seg in "${_segments[@]}"; do

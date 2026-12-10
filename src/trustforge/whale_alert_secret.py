@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -16,6 +17,8 @@ from urllib.parse import urlencode
 
 from .ingestion.safe_fetch import fetch_url
 
+logger = logging.getLogger(__name__)
+
 _PARAMETER_ENV = "TRUSTFORGE_WHALE_ALERT_SSM_PARAMETER"
 _LOCAL_KEY_ENV = "WHALE_ALERT_API_KEY"
 _LOCAL_KEY_FILE_ENV = "TRUSTFORGE_WHALE_ALERT_API_KEY_FILE"
@@ -24,17 +27,25 @@ _PARAMETER_RE = re.compile(r"^/[A-Za-z0-9_.\-/]{1,255}$")
 _EPOCH_SUFFIX = "-epoch"
 # Shared revocation epoch (#1170): the admin and ingestion services are separate
 # processes, so an in-process invalidate_cache() cannot evict the scheduler's
-# copy. put_api_key()/clear_api_key() write a fresh high-entropy sibling epoch
-# parameter *before* overwriting/deleting the secret; every cache hit verifies
-# the shared epoch (WithDecryption=False) and every miss re-checks it after
-# reading the secret, failing closed rather than serving or re-caching a value
-# across a revocation boundary. The 15s TTL remains only as an upper bound for
-# legacy installs that have not yet created an epoch parameter.
+# copy. The sibling String parameter carries an explicit v1 state:
+#   v1:revoked:<nonce>           — tombstone written BEFORE delete/overwrite;
+#                                  readers never read the SSM secret in this state.
+#   v1:active:<Version>:<nonce>  — published AFTER put_parameter returns Version;
+#                                  readers reject any secret whose Version differs.
+# Legacy installs without an epoch parameter (ParameterNotFound) are read
+# through to SSM on every call (never warm-cached) until the first put/clear
+# creates an epoch. _CACHE_TTL_SECONDS only bounds v1:active warm-cache bursts.
 _CACHE_TTL_SECONDS = 15.0
+_EPOCH_PREFIX = "v1"
+_STATE_REVOKED = "revoked"
+_STATE_ACTIVE = "active"
 _USER_AGENT = "TrustForge/1.0 (WhaleAlert credential verification)"
 _VERIFY_URL = "https://api.whale-alert.io/v1/transactions"
 
 _lock = threading.Lock()
+# Serializes put_api_key()/clear_api_key() within this process. Lock order is
+# always _write_lock -> _lock; _lock never acquires _write_lock or calls AWS.
+_write_lock = threading.Lock()
 _cached_value: str | None = None
 _cached_epoch: str | None = None
 _cached_at = 0.0
@@ -113,29 +124,83 @@ def _error_code(exc: Exception) -> str | None:
     return error.get("Code") if isinstance(error, dict) else None
 
 
+def _log_epoch_access_denied(epoch_parameter: str, code: str) -> None:
+    """Single-line sanitized IAM diagnostic; never logs keys, URLs, or exc chains."""
+    logger.error(
+        "Whale Alert epoch IAM denied parameter=%s code=%s; "
+        "run deploy/setup_whale_alert_ssm.sh to update IAM",
+        epoch_parameter,
+        code,
+    )
+
+
+def _response_parameter(response: object) -> dict | None:
+    if not isinstance(response, dict):
+        return None
+    param = response.get("Parameter")
+    return param if isinstance(param, dict) else None
+
+
 def _read_shared_epoch(client, epoch_parameter: str) -> str | None:
     """Read the shared epoch without decryption; None means pre-epoch legacy install."""
     try:
         response = client.get_parameter(Name=epoch_parameter, WithDecryption=False)
     except Exception as exc:
-        if _error_code(exc) == "ParameterNotFound":
+        code = _error_code(exc)
+        if code == "ParameterNotFound":
             return None
+        if code in ("AccessDenied", "AccessDeniedException"):
+            _log_epoch_access_denied(epoch_parameter, code)
         raise
-    value = response.get("Parameter", {}).get("Value")
+    param = _response_parameter(response)
+    if param is None:
+        raise ValueError("invalid Whale Alert epoch response")
+    value = param.get("Value")
     if not isinstance(value, str) or not value.strip():
         raise ValueError("invalid Whale Alert epoch parameter")
     return value.strip()
 
 
-def _write_shared_epoch(client, parameter: str) -> str:
-    epoch = secrets.token_hex(16)
-    client.put_parameter(
-        Name=_epoch_parameter_name(parameter),
-        Value=epoch,
-        Type="String",
-        Overwrite=True,
+def _parse_epoch(epoch: str | None) -> tuple[str, int | None] | None:
+    """Parse v1 epoch into (state, secret_version); None means legacy no-epoch."""
+    if epoch is None:
+        return None
+    parts = epoch.split(":")
+    if parts[0] == _EPOCH_PREFIX and len(parts) in (3, 4) and parts[-1]:
+        if len(parts) == 3 and parts[1] == _STATE_REVOKED:
+            return _STATE_REVOKED, None
+        if (
+            len(parts) == 4
+            and parts[1] == _STATE_ACTIVE
+            and parts[2].isascii()
+            and parts[2].isdigit()
+        ):
+            version = int(parts[2])
+            if version > 0 and str(version) == parts[2]:
+                return _STATE_ACTIVE, version
+    raise ValueError("invalid Whale Alert epoch format")
+
+
+def _write_shared_epoch(client, parameter: str, epoch: str) -> None:
+    epoch_parameter = _epoch_parameter_name(parameter)
+    try:
+        client.put_parameter(
+            Name=epoch_parameter,
+            Value=epoch,
+            Type="String",
+            Overwrite=True,
+        )
+    except Exception as exc:
+        code = _error_code(exc)
+        if code in ("AccessDenied", "AccessDeniedException"):
+            _log_epoch_access_denied(epoch_parameter, code)
+        raise
+
+
+def _write_revoked_epoch(client, parameter: str) -> None:
+    _write_shared_epoch(
+        client, parameter, f"{_EPOCH_PREFIX}:{_STATE_REVOKED}:{secrets.token_hex(16)}"
     )
-    return epoch
 
 
 def _fallback_local_or_env() -> tuple[str | None, str]:
@@ -190,27 +255,60 @@ def resolve_api_key(
         cache_hit = (
             not force_refresh
             and cached_value is not None
+            and cached_epoch is not None
             and now - _cached_at < _CACHE_TTL_SECONDS
         )
 
-    client = _ssm_client()
+    try:
+        client = _ssm_client()
+    except Exception:
+        invalidate_cache()
+        return None, "unavailable"
+
     if cache_hit:
         try:
             shared_epoch = _read_shared_epoch(client, epoch_parameter)
+            parsed = _parse_epoch(shared_epoch)
         except Exception:
             invalidate_cache()
             return None, "unavailable"
-        if shared_epoch == cached_epoch:
+        with _lock:
+            still_current = (
+                generation == _cache_generation
+                and _cached_value == cached_value
+                and _cached_epoch == cached_epoch
+            )
+        if not still_current:
+            invalidate_cache()
+            return None, "unavailable"
+        if (
+            parsed is not None
+            and parsed[0] == _STATE_ACTIVE
+            and shared_epoch == cached_epoch
+        ):
             return cached_value, "ssm"
-        # Epoch changed (rotation or revocation) while a warm cache existed.
-        # Evict immediately and fail closed for this call instead of re-reading
-        # a secret that SSM delete/overwrite eventual consistency may still
-        # serve from before the epoch bump; the next call reads converged state.
+        # Revoked, rotated, or legacy/unversioned epoch: evict immediately and
+        # fail closed for this call rather than serving or re-reading a secret
+        # that SSM propagation may still return from before the transition.
         invalidate_cache()
         return None, "unavailable"
 
     try:
         before_epoch = _read_shared_epoch(client, epoch_parameter)
+        before_parsed = _parse_epoch(before_epoch)
+    except Exception:
+        invalidate_cache()
+        return None, "unavailable"
+
+    if before_parsed is not None and before_parsed[0] == _STATE_REVOKED:
+        # Tombstone (#1170 Adv-F1/F2): once revoked, NEVER read the SSM secret
+        # (which may still be visible during delete/overwrite propagation).
+        invalidate_cache()
+        if allow_env_fallback_on_missing_ssm:
+            return _fallback_local_or_env()
+        return None, "unavailable"
+
+    try:
         response = client.get_parameter(
             Name=parameter,
             WithDecryption=True,
@@ -229,29 +327,49 @@ def resolve_api_key(
         ):
             return _fallback_local_or_env()
         return None, "unavailable"
-    value = response.get("Parameter", {}).get("Value")
+    param = _response_parameter(response)
+    if param is None:
+        invalidate_cache()
+        return None, "unavailable"
+    value = param.get("Value")
     if not isinstance(value, str) or not value.strip():
         invalidate_cache()
         return None, "unconfigured"
     clean = value.strip()
 
+    if before_parsed is not None:
+        # Active v1 epoch is bound to the exact SSM Version returned by
+        # put_parameter(); an older Version means overwrite propagation lags.
+        version = param.get("Version")
+        if type(version) is not int or version != before_parsed[1]:
+            invalidate_cache()
+            return None, "unavailable"
+
     try:
         after_epoch = _read_shared_epoch(client, epoch_parameter)
+        after_parsed = _parse_epoch(after_epoch)
     except Exception:
         invalidate_cache()
         return None, "unavailable"
-    if after_epoch != before_epoch:
+    if after_epoch != before_epoch or after_parsed != before_parsed:
         # clear/put happened while reading the secret: never cache or return a
-        # value read across a revocation boundary. before_epoch is None on
-        # pre-epoch legacy installs; the first put/clear creates the epoch.
+        # value read across a revocation boundary.
         invalidate_cache()
         return None, "unavailable"
 
     with _lock:
-        if generation == _cache_generation:
+        if generation != _cache_generation:
+            return None, "unavailable"
+        if before_epoch is not None:
             _cached_value = clean
             _cached_epoch = before_epoch
             _cached_at = now
+        else:
+            # Legacy installs without an epoch parameter are never warm-cached,
+            # so a concurrent clear/epoch creation cannot be masked by None==None.
+            _cached_value = None
+            _cached_epoch = None
+            _cached_at = 0.0
     return clean, "ssm"
 
 
@@ -280,59 +398,74 @@ def status() -> SecretStatus:
 def put_api_key(value: str) -> SecretStatus:
     global _last_verified_at
     clean = _validate_secret(value)
-    invalidate_cache()
-    client = _ssm_client()
-    parameter = _parameter_name()
-    # Bump the shared epoch BEFORE overwriting the secret so other processes
-    # reject their old-epoch cache even if SSM overwrite propagation lags.
-    _write_shared_epoch(client, parameter)
-    client.put_parameter(
-        Name=parameter,
-        Value=clean,
-        Type="SecureString",
-        Overwrite=True,
-        Tier="Standard",
-    )
-    client.remove_tags_from_resource(
-        ResourceType="Parameter",
-        ResourceId=parameter,
-        TagKeys=["TrustForgeLastVerifiedAt"],
-    )
-    invalidate_cache()
-    resolved, source = resolve_api_key(
-        force_refresh=True, allow_env_fallback_on_missing_ssm=False
-    )
-    # 只有 SSM 真的回傳寫入值（source=="ssm" 且值一致）才算啟用成功；
-    # 否則（值 drift、或回落到 env 把同值當成功）一律 RuntimeError。
-    if source != "ssm" or resolved != clean:
+    with _write_lock:
         invalidate_cache()
-        raise RuntimeError("Whale Alert API key activation verification failed")
-    _last_verified_at = None
-    return SecretStatus(True, source, _last_verified_at)
+        client = _ssm_client()
+        parameter = _parameter_name()
+        # 1) Publish a revoked tombstone first so concurrent readers fail closed
+        #    instead of reading/caching the previous secret during overwrite.
+        _write_revoked_epoch(client, parameter)
+        put_response = client.put_parameter(
+            Name=parameter,
+            Value=clean,
+            Type="SecureString",
+            Overwrite=True,
+            Tier="Standard",
+        )
+        version = (
+            put_response.get("Version")
+            if isinstance(put_response, dict)
+            else None
+        )
+        if type(version) is not int or version <= 0:
+            invalidate_cache()
+            raise RuntimeError("Whale Alert API key activation verification failed")
+        # 2) Publish the active epoch bound to the exact SSM Version written.
+        _write_shared_epoch(
+            client,
+            parameter,
+            f"{_EPOCH_PREFIX}:{_STATE_ACTIVE}:{version}:{secrets.token_hex(16)}",
+        )
+        client.remove_tags_from_resource(
+            ResourceType="Parameter",
+            ResourceId=parameter,
+            TagKeys=["TrustForgeLastVerifiedAt"],
+        )
+        invalidate_cache()
+        resolved, source = resolve_api_key(
+            force_refresh=True, allow_env_fallback_on_missing_ssm=False
+        )
+        # 只有 SSM 真的回傳寫入值（source=="ssm" 且值一致）才算啟用成功；
+        # 否則（值/Version drift、或回落到 env 把同值當成功）一律 RuntimeError。
+        if source != "ssm" or resolved != clean:
+            invalidate_cache()
+            raise RuntimeError("Whale Alert API key activation verification failed")
+        _last_verified_at = None
+        return SecretStatus(True, source, _last_verified_at)
 
 
 def clear_api_key() -> SecretStatus:
     global _last_verified_at
-    invalidate_cache()
-    client = _ssm_client()
-    parameter = _parameter_name()
-    # Revoke first via a fresh shared epoch BEFORE deleting the secret: other
-    # processes must reject their cached key immediately even while SSM still
-    # serves the deleted value during its eventual-consistency window.
-    _write_shared_epoch(client, parameter)
-    try:
-        client.delete_parameter(Name=parameter)
-    except Exception as exc:
-        if _error_code(exc) != "ParameterNotFound":
-            raise
-    invalidate_cache()
-    _last_verified_at = None
-    # 不 reread SSM：SSM eventual consistency 可能在剛 delete 後仍回傳舊值。
-    # 直接由 env/file fallback 決定 post-clear 真實狀態（epoch 已輪替、
-    # SSM secret 已知刪除）：only-SSM→(None,"unconfigured")=撤銷成功；
-    # env/file 並存→如實揭露仍在現役，操作員須另行移除才完整撤銷。
-    value, source = _fallback_local_or_env()
-    return SecretStatus(bool(value), source, _last_verified_at)
+    with _write_lock:
+        invalidate_cache()
+        client = _ssm_client()
+        parameter = _parameter_name()
+        # Publish a revoked tombstone BEFORE deleting the secret: every process
+        # (warm, cold, or force_refresh) stops reading SSM immediately even
+        # while delete propagation still serves the old secret.
+        _write_revoked_epoch(client, parameter)
+        try:
+            client.delete_parameter(Name=parameter)
+        except Exception as exc:
+            if _error_code(exc) != "ParameterNotFound":
+                raise
+        invalidate_cache()
+        _last_verified_at = None
+        # 不 reread SSM：epoch 已是 v1:revoked tombstone，直接由 env/file
+        # fallback 決定 post-clear 真實狀態：only-SSM→(None,"unconfigured")=
+        # 撤銷成功；env/file 並存→如實揭露仍在現役，操作員須另行移除才完整撤銷。
+        value, source = _fallback_local_or_env()
+        return SecretStatus(bool(value), source, _last_verified_at)
 
 
 def verify_connection(

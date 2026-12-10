@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from contextlib import contextmanager
 from urllib.error import HTTPError
 
@@ -28,13 +29,18 @@ class FakeSSM:
     reads of a deleted parameter still return the pre-delete value.
     """
 
-    def __init__(self, *, stale_gets: int = 0) -> None:
+    def __init__(self, *, stale_gets: int = 0, overwrite_stale_gets: int = 0) -> None:
         self.parameters: dict[str, dict] = {}
         self.stale_gets = stale_gets
+        self.overwrite_stale_gets = overwrite_stale_gets
         self.stale_reads_remaining: dict[str, int] = {}
         self.deleted_parameters: dict[str, dict] = {}
+        self.stale_versions: dict[str, list[dict]] = {}
         self.fail_on: dict[str, str] = {}
+        self.malformed_get: dict[str, object] = {}
+        self.omit_put_version = False
         self.on_secret_read = None
+        self.on_epoch_read = None
         self.put_calls: list[dict] = []
         self.get_calls: list[dict] = []
 
@@ -59,11 +65,18 @@ class FakeSSM:
         self.get_calls.append(kwargs)
         if name in self.fail_on:
             raise _ssm_error(self.fail_on[name])
+        if name in self.malformed_get:
+            return self.malformed_get[name]
         param = self.parameters.get(name)
         if param is not None:
+            stale_versions = self.stale_versions.get(name)
+            if name == _TEST_PARAMETER and stale_versions:
+                return {"Parameter": dict(stale_versions.pop(0))}
             result = {"Parameter": dict(param)}
             if name == _TEST_PARAMETER and self.on_secret_read is not None:
                 self.on_secret_read()
+            if name == _TEST_EPOCH_PARAMETER and self.on_epoch_read is not None:
+                self.on_epoch_read()
             return result
         remaining = self.stale_reads_remaining.get(name, 0)
         if remaining > 0:
@@ -78,12 +91,24 @@ class FakeSSM:
             raise _ssm_error(self.fail_on[name])
         previous = self.parameters.get(name)
         version = previous["Version"] + 1 if previous else 1
+        if (
+            name == _TEST_PARAMETER
+            and previous is not None
+            and self.overwrite_stale_gets > 0
+        ):
+            self.stale_versions[name] = [
+                dict(previous) for _ in range(self.overwrite_stale_gets)
+            ]
         self.parameters[name] = {
             "Value": kwargs["Value"],
             "Type": kwargs["Type"],
             "Version": version,
         }
         self.stale_reads_remaining.pop(name, None)
+        self.deleted_parameters.pop(name, None)
+        if self.omit_put_version:
+            return {}
+        return {"Version": version}
 
     def delete_parameter(self, **kwargs):
         name = kwargs["Name"]
@@ -153,12 +178,15 @@ def test_write_is_secure_string_and_status_never_contains_plaintext(monkeypatch)
     secret = "test-whale-key-1234567890"
     result = whale_alert_secret.put_api_key(secret).as_dict()
 
-    assert len(fake.put_calls) == 2
-    epoch_call, secret_call = fake.put_calls
-    assert epoch_call["Name"] == "/trustforge/test/whale-alert-api-key-epoch"
-    assert epoch_call["Type"] == "String"
-    assert epoch_call["Overwrite"] is True
-    assert re.fullmatch(r"[0-9a-f]{32}", epoch_call["Value"])
+    assert len(fake.put_calls) == 3
+    revoke_call, secret_call, active_call = fake.put_calls
+    assert revoke_call == {
+        "Name": "/trustforge/test/whale-alert-api-key-epoch",
+        "Value": revoke_call["Value"],
+        "Type": "String",
+        "Overwrite": True,
+    }
+    assert re.fullmatch(r"v1:revoked:[0-9a-f]{32}", revoke_call["Value"])
     assert secret_call == {
         "Name": "/trustforge/test/whale-alert-api-key",
         "Value": secret,
@@ -166,6 +194,14 @@ def test_write_is_secure_string_and_status_never_contains_plaintext(monkeypatch)
         "Overwrite": True,
         "Tier": "Standard",
     }
+    assert active_call == {
+        "Name": "/trustforge/test/whale-alert-api-key-epoch",
+        "Value": active_call["Value"],
+        "Type": "String",
+        "Overwrite": True,
+    }
+    assert re.fullmatch(r"v1:active:1:[0-9a-f]{32}", active_call["Value"])
+    assert revoke_call["Value"] != active_call["Value"]
     assert fake.removed_tags == ["TrustForgeLastVerifiedAt"]
     assert result == {
         "configured": True,
@@ -311,7 +347,8 @@ def test_ssm_non_parameter_not_found_error_fails_closed(monkeypatch):
 
 
 def test_cached_ssm_key_is_rechecked_within_revocation_window(monkeypatch):
-    """Legacy installs without an epoch parameter stay bounded by the 15s TTL."""
+    """Legacy installs without an epoch parameter are never warm-cached (#1170
+    Adv-F1): every call reads SSM through, so deletion is observed immediately."""
     fake = FakeSSM()
     fake.value = "cached-whale-key-1234567890"
     now = [100.0]
@@ -325,10 +362,9 @@ def test_cached_ssm_key_is_rechecked_within_revocation_window(monkeypatch):
     whale_alert_secret.invalidate_cache()
 
     assert whale_alert_secret.resolve_api_key() == (fake.value, "ssm")
+    assert whale_alert_secret._cached_value is None
     fake.value = None  # another process/admin deleted the parameter
     now[0] += whale_alert_secret._CACHE_TTL_SECONDS - 0.01
-    assert whale_alert_secret.resolve_api_key()[0] is not None
-    now[0] += 0.02
     assert whale_alert_secret.resolve_api_key() == (None, "unconfigured")
     assert whale_alert_secret._CACHE_TTL_SECONDS <= 15.0
 
@@ -453,10 +489,12 @@ def test_epoch_parameter_name_is_deterministic_and_within_ssm_limit():
 
 def test_cross_process_clear_revokes_warm_cache_during_ssm_delete_lag(monkeypatch):
     """Process B 已快取 key（15s TTL 未過）→ Process A clear（SSM 仍回舊 secret）
-    → Process B 下一次 resolve 立即拒用舊 key，且不在同次呼叫重讀舊 secret 再快取。"""
-    fake = FakeSSM(stale_gets=3)
+    → Process B 第 1 次（暖驅逐）、第 2 次（冷讀）、新程序、force_refresh 皆不得
+    讀取或快取舊 key；後續 put_api_key 能恢復供料。"""
+    fake = FakeSSM(stale_gets=5)
     _use_fake_ssm(monkeypatch, fake)
     secret = "process-b-cached-whale-key-123456"
+    new_secret = "process-b-rotated-whale-key-654321"
     now = [100.0]
     monkeypatch.setattr(whale_alert_secret.time, "monotonic", lambda: now[0])
 
@@ -469,22 +507,39 @@ def test_cross_process_clear_revokes_warm_cache_during_ssm_delete_lag(monkeypatc
             status = whale_alert_secret.clear_api_key()
             assert status == whale_alert_secret.SecretStatus(False, "unconfigured", None)
 
-        # SSM delete 尚未傳播：此時若重讀 secret 仍會拿到舊 key。
-        assert fake.stale_reads_remaining[_TEST_PARAMETER] == 3
+        # SSM delete 尚未傳播：stale_reads_remaining 全程保持 5（完全不去讀 secret）。
+        assert fake.stale_reads_remaining[_TEST_PARAMETER] == 5
+        assert fake.parameters[_TEST_EPOCH_PARAMETER]["Value"].startswith("v1:revoked:")
         secret_gets_before = sum(
             1 for call in fake.get_calls if call["Name"] == _TEST_PARAMETER
         )
         now[0] += whale_alert_secret._CACHE_TTL_SECONDS - 0.01
         assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+        assert whale_alert_secret._cached_value is None
+        # 第 2 次（已驅逐後的冷讀）也不得復活舊 key。
+        assert whale_alert_secret.resolve_api_key() == (None, "unconfigured")
+        assert whale_alert_secret._cached_value is None
+        # force_refresh=True 同樣直接依 tombstone 拒用。
+        assert whale_alert_secret.resolve_api_key(force_refresh=True) == (
+            None,
+            "unconfigured",
+        )
+        now[0] += whale_alert_secret._CACHE_TTL_SECONDS * 2
+        assert whale_alert_secret.resolve_api_key() == (None, "unconfigured")
+        with _separate_process():  # 冷啟動新程序
+            assert whale_alert_secret.resolve_api_key() == (None, "unconfigured")
+            assert whale_alert_secret._cached_value is None
+
         secret_gets_after = sum(
             1 for call in fake.get_calls if call["Name"] == _TEST_PARAMETER
         )
         assert secret_gets_after == secret_gets_before
-        assert fake.stale_reads_remaining[_TEST_PARAMETER] == 3
-        assert whale_alert_secret._cached_value is None
+        assert fake.stale_reads_remaining[_TEST_PARAMETER] == 5
 
-        fake.stale_reads_remaining[_TEST_PARAMETER] = 0  # SSM delete 傳播完成
-        assert whale_alert_secret.resolve_api_key() == (None, "unconfigured")
+        # 後續輪替可恢復供料。
+        with _separate_process():
+            whale_alert_secret.put_api_key(new_secret)
+        assert whale_alert_secret.resolve_api_key() == (new_secret, "ssm")
 
 
 def test_cross_process_put_rotation_invalidates_old_process_cache(monkeypatch):
@@ -583,7 +638,7 @@ def test_local_invalidation_during_inflight_read_is_not_overwritten(monkeypatch)
         whale_alert_secret.invalidate_cache()
 
     fake.on_secret_read = local_reset
-    assert whale_alert_secret.resolve_api_key() == (secret, "ssm")
+    assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
     assert whale_alert_secret._cached_value is None
     assert whale_alert_secret._cached_epoch is None
 
@@ -591,8 +646,8 @@ def test_local_invalidation_during_inflight_read_is_not_overwritten(monkeypatch)
 def test_legacy_install_without_epoch_parameter_serves_and_revokes_on_first_clear(
     monkeypatch,
 ):
-    """既有安裝尚未建 epoch 參數但 secret 存在 → 正常供料且 warm cache 可用；
-    首次 clear 建立 epoch 後，即使 SSM 仍短暫回舊 secret 也立即拒用。"""
+    """既有安裝尚未建 epoch 參數但 secret 存在 → 正常供料但不寫暖快取；
+    首次 clear 建立 tombstone 後，即使 SSM 仍短暫回舊 secret 也立即拒用。"""
     fake = FakeSSM(stale_gets=2)
     _use_fake_ssm(monkeypatch, fake)
     secret = "legacy-ssm-whale-key-1234567890"
@@ -601,6 +656,7 @@ def test_legacy_install_without_epoch_parameter_serves_and_revokes_on_first_clea
     with _separate_process():  # Process B
         assert _TEST_EPOCH_PARAMETER not in fake.parameters
         assert whale_alert_secret.resolve_api_key() == (secret, "ssm")
+        assert whale_alert_secret._cached_value is None
         assert whale_alert_secret.resolve_api_key() == (secret, "ssm")
 
         with _separate_process():  # Process A clears for the first time
@@ -608,12 +664,11 @@ def test_legacy_install_without_epoch_parameter_serves_and_revokes_on_first_clea
             assert status == whale_alert_secret.SecretStatus(False, "unconfigured", None)
 
         assert _TEST_EPOCH_PARAMETER in fake.parameters
+        assert fake.parameters[_TEST_EPOCH_PARAMETER]["Value"].startswith("v1:revoked:")
         assert fake.stale_reads_remaining[_TEST_PARAMETER] == 2
-        assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
-        assert whale_alert_secret._cached_value is None
-
-        fake.stale_reads_remaining[_TEST_PARAMETER] = 0
         assert whale_alert_secret.resolve_api_key() == (None, "unconfigured")
+        assert whale_alert_secret._cached_value is None
+        assert fake.stale_reads_remaining[_TEST_PARAMETER] == 2
 
 
 def test_clear_api_key_aborts_before_delete_when_epoch_write_is_denied(monkeypatch):
@@ -653,3 +708,245 @@ def test_status_and_logs_never_expose_plaintext_key_across_epoch_lifecycle(
     for payload in (put_status, status, verified, clear_status):
         assert secret not in json.dumps(payload)
     assert secret not in caplog.text
+
+
+# ── #1170 雙審／對抗審修復回歸（Adv-F1～F4、CPO F1～F4）──────────────────
+
+
+def test_put_overwrite_propagation_lag_rejects_old_secret_version(monkeypatch):
+    """Epoch 已指向 v1:active:2，但 SSM secret 覆寫尚未傳播（仍回 Version 1）
+    → put 驗證與其他程序冷讀皆 fail-closed 且不快取舊版；傳播完成後才接受 Version 2。"""
+    fake = FakeSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    old_key = "version-one-whale-key-1234567890"
+    new_key = "version-two-whale-key-1234567890"
+    whale_alert_secret.put_api_key(old_key)
+    whale_alert_secret.invalidate_cache()
+
+    # 輪替後前 3 次 secret 讀取仍回 Version 1（put 自身驗證消耗第 1 次）。
+    fake.overwrite_stale_gets = 3
+    with pytest.raises(RuntimeError, match="activation verification failed"):
+        whale_alert_secret.put_api_key(new_key)
+
+    assert fake.parameters[_TEST_EPOCH_PARAMETER]["Value"].startswith("v1:active:2:")
+    assert len(fake.stale_versions[_TEST_PARAMETER]) == 2
+    assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+    assert whale_alert_secret._cached_value is None
+    assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+    assert whale_alert_secret._cached_value is None
+
+    # 覆寫傳播完成 → 讀到 Version 2 才恢復供料並綁定新 epoch。
+    assert whale_alert_secret.resolve_api_key() == (new_key, "ssm")
+    assert (
+        whale_alert_secret._cached_epoch
+        == fake.parameters[_TEST_EPOCH_PARAMETER]["Value"]
+    )
+
+
+def test_put_api_key_fails_closed_when_put_response_lacks_version(monkeypatch):
+    """put_parameter 未回傳有效 Version 時不得發布 v1:active epoch。"""
+    fake = FakeSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    fake.omit_put_version = True
+
+    with pytest.raises(RuntimeError, match="activation verification failed"):
+        whale_alert_secret.put_api_key("missing-version-whale-key-123456")
+
+    assert fake.parameters[_TEST_EPOCH_PARAMETER]["Value"].startswith("v1:revoked:")
+    assert whale_alert_secret.resolve_api_key() == (None, "unconfigured")
+
+
+def test_legacy_none_epoch_cache_entry_is_never_served_without_reread(monkeypatch):
+    """升級前殘留的 _cached_epoch=None 暖快取不得憑 None==None 發放；必須重讀 SSM。"""
+    fake = FakeSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    secret = "stale-legacy-cache-whale-key-123456"
+    fake.value = secret
+
+    # 模擬舊版進程遺留的 legacy 暖快取（epoch=None）。
+    whale_alert_secret._cached_value = secret
+    whale_alert_secret._cached_epoch = None
+    whale_alert_secret._cached_at = whale_alert_secret.time.monotonic()
+
+    fake.value = None  # secret 已在 SSM 被刪除
+    assert whale_alert_secret.resolve_api_key() == (None, "unconfigured")
+    assert whale_alert_secret._cached_value is None
+
+
+def test_deleted_epoch_parameter_evicts_warm_cache_and_disables_caching(monkeypatch):
+    """v1:active 暖快取期間 epoch 參數被刪 → 立即驅逐且不得發放舊快取；
+    後續回到無 epoch 的 legacy 逐次讀取模式，不寫暖快取。"""
+    fake = FakeSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    secret = "deleted-epoch-whale-key-1234567890"
+    whale_alert_secret.put_api_key(secret)
+    assert whale_alert_secret.resolve_api_key() == (secret, "ssm")
+
+    fake.parameters.pop(_TEST_EPOCH_PARAMETER)
+    assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+    assert whale_alert_secret._cached_value is None
+
+    assert whale_alert_secret.resolve_api_key() == (secret, "ssm")
+    assert whale_alert_secret._cached_value is None
+
+
+def test_concurrent_put_and_clear_are_serialized_by_write_lock(monkeypatch):
+    """ThreadingHTTPServer 下併發 set/clear：_write_lock 必須序列化整段寫入，
+    clear 不得在 put 寫入 secret 途中插入 delete 而讓 put 在 clear 後復活 secret。"""
+    class BlockingPutSSM(FakeSSM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block_writes = False
+            self.secret_write_started = threading.Event()
+            self.allow_secret_write = threading.Event()
+
+        def put_parameter(self, **kwargs):
+            if self.block_writes and kwargs["Name"] == _TEST_PARAMETER:
+                self.secret_write_started.set()
+                if not self.allow_secret_write.wait(timeout=5):
+                    raise RuntimeError("timed out waiting to release secret write")
+            return super().put_parameter(**kwargs)
+
+    fake = BlockingPutSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    whale_alert_secret.put_api_key("initial-whale-key-1234567890")
+    fake.block_writes = True
+
+    errors: list[Exception] = []
+    clear_finished = threading.Event()
+
+    def run_put() -> None:
+        try:
+            whale_alert_secret.put_api_key("rotated-whale-key-1234567890")
+        except Exception as exc:
+            errors.append(exc)
+
+    def run_clear() -> None:
+        try:
+            whale_alert_secret.clear_api_key()
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            clear_finished.set()
+
+    put_thread = threading.Thread(target=run_put)
+    put_thread.start()
+    assert fake.secret_write_started.wait(timeout=5)
+
+    clear_thread = threading.Thread(target=run_clear)
+    clear_thread.start()
+    # clear 必須阻塞在 _write_lock 上，不能在 put 寫入途中插入 delete_parameter。
+    assert not clear_finished.wait(timeout=0.05)
+    assert _TEST_PARAMETER in fake.parameters
+
+    fake.allow_secret_write.set()
+    put_thread.join(timeout=5)
+    clear_thread.join(timeout=5)
+    assert not put_thread.is_alive() and not clear_thread.is_alive()
+    assert errors == []
+
+    # clear 是最後取得 _write_lock 的寫入者 → secret 已刪除且 tombstone 生效。
+    assert _TEST_PARAMETER not in fake.parameters
+    assert fake.parameters[_TEST_EPOCH_PARAMETER]["Value"].startswith("v1:revoked:")
+    assert whale_alert_secret.resolve_api_key() == (None, "unconfigured")
+
+
+def test_warm_cache_rechecks_generation_after_epoch_read(monkeypatch):
+    """暖快取在 _read_shared_epoch 返回後、回傳前必須於 _lock 內複核 generation；
+    若 epoch 讀取期間本程序發生 invalidate_cache()/clear，不得照樣回傳舊快取。"""
+    fake = FakeSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    secret = "warm-recheck-whale-key-1234567890"
+    whale_alert_secret.put_api_key(secret)
+    assert whale_alert_secret.resolve_api_key() == (secret, "ssm")
+
+    def invalidate_during_epoch_read() -> None:
+        fake.on_epoch_read = None
+        whale_alert_secret.invalidate_cache()
+
+    fake.on_epoch_read = invalidate_during_epoch_read
+    assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+    assert whale_alert_secret._cached_value is None
+
+
+def test_ssm_client_init_failure_fails_closed_and_clears_cache(monkeypatch):
+    """_ssm_client() 建構失敗（憑證/endpoint 錯誤）必須 fail-closed 並清快取。"""
+    fake = FakeSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    secret = "client-init-whale-key-1234567890"
+    whale_alert_secret.put_api_key(secret)
+    assert whale_alert_secret.resolve_api_key() == (secret, "ssm")
+
+    def broken_client():
+        raise RuntimeError("credential resolution failed")
+
+    monkeypatch.setattr(whale_alert_secret, "_ssm_client", broken_client)
+    assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+    assert whale_alert_secret._cached_value is None
+    assert whale_alert_secret._cached_epoch is None
+
+
+@pytest.mark.parametrize(
+    "bad_response",
+    [None, [], "bad", {"Parameter": None}, {"Parameter": []}, {"Parameter": "bad"}],
+)
+def test_malformed_get_parameter_response_fails_closed_without_raising(
+    monkeypatch, bad_response
+):
+    """畸形 get_parameter 回應不得拋 AttributeError 穿透 WhaleAlertSource.fetch()。"""
+    fake = FakeSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    whale_alert_secret.put_api_key("malformed-test-whale-key-123456")
+
+    def forbidden_fetch(*args, **kwargs):
+        raise AssertionError("must not call Whale Alert without a valid key")
+
+    monkeypatch.setattr(whale_trades, "_fetch_url", forbidden_fetch)
+
+    fake.malformed_get[_TEST_EPOCH_PARAMETER] = bad_response
+    assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+    assert whale_alert_secret._cached_value is None
+    assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+    assert whale_trades.WhaleAlertSource().fetch("BTC") == []
+
+    del fake.malformed_get[_TEST_EPOCH_PARAMETER]
+    fake.malformed_get[_TEST_PARAMETER] = bad_response
+    assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+    assert whale_trades.WhaleAlertSource().fetch("BTC") == []
+
+
+@pytest.mark.parametrize("code", ["AccessDenied", "AccessDeniedException"])
+def test_epoch_access_denied_logs_sanitized_single_line_diagnostic(
+    monkeypatch, caplog, code
+):
+    """epoch 讀寫遇 AccessDenied 時輸出單行去敏 error（參數名 + code + 修復提示），
+    不記錄明文 key、URL 或 exception chain。"""
+    fake = FakeSSM()
+    _use_fake_ssm(monkeypatch, fake)
+    secret = "denied-log-whale-key-1234567890"
+    whale_alert_secret.put_api_key(secret)
+    assert whale_alert_secret.resolve_api_key() == (secret, "ssm")
+
+    with caplog.at_level(logging.ERROR):
+        fake.fail_on[_TEST_EPOCH_PARAMETER] = code
+        assert whale_alert_secret.resolve_api_key() == (None, "unavailable")
+        with pytest.raises(RuntimeError, match=code):
+            whale_alert_secret.clear_api_key()
+
+    records = [
+        r
+        for r in caplog.records
+        if r.name == whale_alert_secret.__name__ and r.levelno == logging.ERROR
+    ]
+    assert len(records) == 2
+    for record in records:
+        message = record.getMessage()
+        assert _TEST_EPOCH_PARAMETER in message
+        assert code in message
+        assert "deploy/setup_whale_alert_ssm.sh" in message
+        assert "\n" not in message
+        assert record.exc_info is None
+        assert record.exc_text is None
+    assert secret not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "http" not in caplog.text.lower()

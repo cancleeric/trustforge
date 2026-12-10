@@ -593,7 +593,7 @@ case "$ALL" in
     echo "running" ;;
   "ec2 describe-instances --region"*"Reservations[].Instances[].[InstanceId,State.Name]"*)
     case "$SCENARIO" in
-      update-in-place|scheduler-fail|update-in-place-token-prefix|update-in-place-cap)
+      update-in-place|scheduler-fail|update-in-place-token-prefix|update-in-place-cap|no-bootstrap-ok)
         printf 'i-0123456789abcdef0\trunning\n' ;;
       *)
         printf '' ;;
@@ -602,6 +602,18 @@ case "$ALL" in
     echo 1 ;;
   "ec2 describe-instances --region"*"PublicIpAddress"*)
     echo "203.0.113.10" ;;
+  "iam get-role-policy"*)
+    # #1170 CPO F2：BOOTSTRAP=0 前置檢查（read-only）。須排在 "iam get-role"* 之前。
+    if [ "$SCENARIO" = "no-bootstrap-iam-denied" ]; then
+      echo "AccessDenied" >&2
+      exit 254
+    fi
+    if [ "$SCENARIO" = "no-bootstrap-stale-iam" ]; then
+      printf '%s' '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ssm:GetParameter"],"Resource":"arn:aws:ssm:ap-southeast-2:123456789012:parameter/trustforge/production/whale-alert-api-key"}]}'
+    else
+      printf '%s' '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ssm:GetParameter","ssm:PutParameter","ssm:DeleteParameter","ssm:AddTagsToResource","ssm:RemoveTagsFromResource","ssm:ListTagsForResource"],"Resource":["arn:aws:ssm:ap-southeast-2:123456789012:parameter/trustforge/production/whale-alert-api-key","arn:aws:ssm:ap-southeast-2:123456789012:parameter/trustforge/production/whale-alert-api-key-epoch"]}]}'
+    fi
+    exit 0 ;;
   "iam get-role"*)
     # CISO hardening R2（#2b）：iam-role-missing 場景故意讓 get-role 回
     # not-found，逼 deploy_ec2.sh 走「建 IAM 角色」那個分支（含 Bedrock
@@ -1559,6 +1571,33 @@ for var in TRUSTFORGE_ADMIN_TOKEN TRUSTFORGE_LIVE_TOKEN TRUSTFORGE_BEDROCK_DAILY
     echo "  [PASS] deploy_ec2.sh 對 $var 無寫死預設值（\${VAR-} 純 env 傳遞）"
     PASS=$((PASS + 1))
   fi
+done
+
+echo
+echo "== 場景 13：#1170 CPO F2——TRUSTFORGE_BOOTSTRAP=0（release train）強制 Whale Alert IAM 前置檢查 =="
+if run_deploy "no-bootstrap-ok" TRUSTFORGE_BOOTSTRAP=0; then
+  echo "  [PASS] BOOTSTRAP=0 且 inline policy 已涵蓋 epoch ARN 時部署通過"
+  PASS=$((PASS + 1))
+else
+  echo "  [FAIL] BOOTSTRAP=0 合法 IAM 場景非零結束"
+  cat "$CAPTURE/stdout_no-bootstrap-ok.log"
+  FAIL=$((FAIL + 1))
+fi
+assert_file_contains "$CAPTURE/aws_calls_no-bootstrap-ok.log" "iam get-role-policy" \
+  "BOOTSTRAP=0 有執行 iam get-role-policy 前置檢查"
+
+for bad_scenario in no-bootstrap-stale-iam no-bootstrap-iam-denied; do
+  if run_deploy "$bad_scenario" TRUSTFORGE_BOOTSTRAP=0; then
+    echo "  [FAIL] ${bad_scenario}：IAM 未就緒仍回報部署成功（會靜默斷料）"
+    FAIL=$((FAIL + 1))
+  else
+    echo "  [PASS] ${bad_scenario}：BOOTSTRAP=0 在啟用新程式前非零中止"
+    PASS=$((PASS + 1))
+  fi
+  assert_file_contains "$CAPTURE/stdout_${bad_scenario}.log" "deploy/setup_whale_alert_ssm.sh" \
+    "${bad_scenario}：錯誤訊息明確提示手動執行 setup_whale_alert_ssm.sh"
+  assert_not_contains "$(cat "$CAPTURE/aws_calls_${bad_scenario}.log")" "s3 cp" \
+    "${bad_scenario}：在 artifact 上傳/啟用前即中止"
 done
 
 echo
