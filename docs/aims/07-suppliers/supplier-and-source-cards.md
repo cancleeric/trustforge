@@ -34,4 +34,4 @@ Supplier cards record the evidence TrustForge needs before external data, model,
 
 ## Assessment Disposition
 
-TrustForge's current disposition for supplier/source controls is `aligned draft` for repository workflow controls, `partial implementation` for runtime evidence and model-provider controls, and `delegated gap assessment` for licensed legal-text controls. No row is marked certified or compliant.
+TrustForge's current disposition for supplier/source controls is `aligned draft` for repository workflow controls, `partial implementation` for runtime evidence and model-provider controls, and `delegated gap assessment` for licensed legal-text controls. No row is certified; no row is compliant.

@@ -34,7 +34,7 @@ This document defines a draft AIMS risk method for TrustForge. It does not mean 
 | RISK-DATA | Data and evidence integrity | stale snapshot, low-trust source, source-kind imbalance, missing evidence URI | customers, analysis reviewer |
 | RISK-MODEL | Model and agent behavior | hallucination, unsupported synthesis, overconfident summary, authority leakage into prompt | customers, internal operators |
 | RISK-SEC | Security and credentials | secret exposure, stale credential cache, unauthorized admin action, scanner finding | HurricaneSoft, customers |
-| RISK-LEGAL | Legal and external claims | EU role misclassification, unsupported conformity/certification claim, proprietary text misuse | HurricaneSoft, customers, EU users |
+| RISK-LEGAL | Legal and external claims | EU role misclassification, prohibited: `conformity`/certification claim, proprietary text misuse | HurricaneSoft, customers, EU users |
 | RISK-OPS | Operations and release | failed job, broken release gate, unreplayable run artifact, rollback failure | HurricaneSoft |
 | RISK-SUP | Suppliers and third parties | Bedrock cost/provider change, data-provider outage, legal-source unavailability | HurricaneSoft, customers |
 
