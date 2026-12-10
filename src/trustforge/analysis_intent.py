@@ -379,18 +379,14 @@ def _has_comparison_request(lowered: str) -> bool:
 
 
 def _is_dual_asset_comparison_request(question: str, lowered: str) -> bool:
-    formal_analysis_phrases = (
-        "正式分析",
-        "分析結果",
-        "完整分析",
-        "formal analysis",
-        "official analysis",
-        "analysis result",
-        "analysis report",
-    )
-    return _has_comparison_request(lowered) and any(
-        phrase in lowered or phrase in question for phrase in formal_analysis_phrases
-    )
+    """Whether the question asks for a formal two-asset comparison (#1406).
+
+    Bare comparisons such as ``比較 BTC 與 ETH`` / ``Compare BTC and ETH`` are
+    formal dual-asset requests; callers still enforce two distinct assets and
+    reject news/social comparisons and explicit market verticals.
+    """
+    del question
+    return _has_comparison_request(lowered)
 
 
 def _extract_market_targets(lowered: str) -> tuple[str, ...]:
@@ -505,18 +501,17 @@ def compile_analysis_intent(
         )
         if intent.assets != canonical_assets:
             raise IntentValidationError("LLM parser cannot replace caller-authorized assets")
-        if _contains_dual_asset_plan(intent.operations) and not _is_dual_asset_comparison_request(
-            question, question.casefold()
-        ):
-            raise IntentValidationError(
-                "LLM dual asset comparison requires an explicit formal analysis request"
-            )
-        if _contains_dual_asset_plan(intent.operations) and _extract_market_targets(
-            question.casefold()
-        ):
-            raise IntentValidationError(
-                "LLM dual asset comparison cannot override an explicit market target"
-            )
+        if _contains_dual_asset_plan(intent.operations):
+            lowered = question.casefold()
+            if (
+                len(canonical_assets) != 2
+                or not _is_dual_asset_comparison_request(question, lowered)
+                or _extract_market_targets(lowered)
+                or ("新聞" in question and "社群" in question)
+            ):
+                raise IntentValidationError(
+                    "LLM dual asset comparison requires an eligible two-asset comparison request"
+                )
         return validate_intent(intent)
     except (IntentValidationError, KeyError, TypeError, ValueError):
         fallback = deterministic_compile(question, canonical_assets)
