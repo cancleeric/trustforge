@@ -1,17 +1,11 @@
 """Cross-process / restart-safe idempotency stores for dual-asset comparison (#1406).
 
-``JsonDualAssetIdempotencyStore`` is the default durable single-host authority:
-- Canonical ``realpath`` lock file opened with ``O_CREAT|O_RDWR|O_NOFOLLOW`` (0600)
-  inside a 0700 state directory.
-- Fail-closed reads: only a missing file yields an empty store; corrupted JSON,
-  symlinks, or I/O errors raise ``DualAssetIdempotencyUnavailable`` and are never
-  overwritten.
-- Atomic durable writes (temp file + file fsync + ``os.replace`` + directory fsync
-  via :mod:`trustforge.safe_fs`).
-- Fencing tokens, owner identity, lease TTL, heartbeat (``renew``), and a fresh
-  ``attempt_id`` per execution attempt so ``run_scope_id``/``claim_id`` are never
-  reused across runs.  Once ``mark_dispatched`` is recorded, ``abort`` cannot erase
-  the record.
+``JsonDualAssetIdempotencyStore`` (default single-host authority) uses a canonical
+``realpath`` ``O_NOFOLLOW`` 0600 lock in a 0700 directory, fail-closed reads (only a
+missing file is empty; corruption/symlinks/I/O errors raise and are never overwritten),
+atomic fsync writes via :mod:`trustforge.safe_fs`, write byte caps, and fencing tokens
+with lease TTL/heartbeat and a fresh ``attempt_id`` per attempt.  Once dispatched,
+``abort`` cannot erase the record.
 """
 
 from __future__ import annotations
@@ -117,13 +111,9 @@ def _derive_identity(
     child_a = f"daj_{hashlib.sha256(f'{seed}\0a'.encode()).hexdigest()[:24]}"
     child_b = f"daj_{hashlib.sha256(f'{seed}\0b'.encode()).hexdigest()[:24]}"
     return DualAssetIdentity(
-        scope_key=_scope_key(scope, idempotency_key),
-        parent_job_id=parent_job_id,
-        child_job_ids=(child_a, child_b),
-        request_digest=request_digest,
-        attempt_id=uuid.uuid4().hex,
-        fencing_token=fencing_token,
-        owner_id=owner_id,
+        scope_key=_scope_key(scope, idempotency_key), parent_job_id=parent_job_id,
+        child_job_ids=(child_a, child_b), request_digest=request_digest,
+        attempt_id=uuid.uuid4().hex, fencing_token=fencing_token, owner_id=owner_id,
     )
 
 
@@ -246,13 +236,10 @@ def _identity_from_entry(key: str, entry: dict[str, Any]) -> DualAssetIdentity:
         if type(token) is not int or token < 1:
             raise ValueError("invalid fencing token")
         return DualAssetIdentity(
-            scope_key=key,
-            parent_job_id=str(entry["parent_job_id"]),
+            scope_key=key, parent_job_id=str(entry["parent_job_id"]),
             child_job_ids=tuple(str(v) for v in entry["child_job_ids"]),
-            request_digest=str(entry["request_digest"]),
-            attempt_id=str(entry["attempt_id"]),
-            fencing_token=token,
-            owner_id=str(entry["owner_id"]),
+            request_digest=str(entry["request_digest"]), attempt_id=str(entry["attempt_id"]),
+            fencing_token=token, owner_id=str(entry["owner_id"]),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise DualAssetIdempotencyUnavailable("stored dual-asset identity is invalid") from exc

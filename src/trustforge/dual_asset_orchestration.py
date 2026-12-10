@@ -1,11 +1,9 @@
 """DB-free dual-asset formal comparison orchestration and evidence-bound synthesis (#1406).
 
-``validate_intent`` gates execution; a durable fencing/TTL idempotency store elects one
-owner per intent with a fresh ``attempt_id`` per run; both children are admitted
-atomically (:mod:`trustforge.dual_asset_budget`) and run with ``pre_reserved=True`` and
-``accounting_authority="formal"`` (single reservation and billing authority).  Synthesis
-is budget-gated and bound to terminal child claims; missing/failed/insufficient/uncertain
-children yield typed ``partial``/``failed`` coverage, never a fake complete comparison.
+``validate_intent`` gates execution; a durable fencing/TTL store elects one owner per
+intent with a fresh ``attempt_id``; both children are admitted atomically and run with
+``pre_reserved=True`` / ``accounting_authority="formal"``.  Budget-gated synthesis binds
+only to terminal child claims; incomplete/uncertain inputs yield typed partial/failed.
 """
 
 from __future__ import annotations
@@ -82,9 +80,7 @@ class SynthesisBudgetUnavailable(DualAssetOrchestrationError):
     """Paid synthesis LLM is closed by daily cap or budget admission."""
 
 
-# ---------------------------------------------------------------------------
-# Child runner port & default formal pipeline runner
-# ---------------------------------------------------------------------------
+# --- Child runner port & default formal pipeline runner ---
 
 
 @dataclass(frozen=True)
@@ -332,9 +328,7 @@ class PipelineChildRunner:
         )
 
 
-# ---------------------------------------------------------------------------
-# Evidence-bound synthesis (deterministic default + budget-gated LLM adapter)
-# ---------------------------------------------------------------------------
+# --- Evidence-bound synthesis (deterministic default + budget-gated LLM adapter) ---
 
 
 @dataclass(frozen=True)
@@ -433,10 +427,9 @@ class DeterministicSynthesisPort:
 class LLMSynthesisAdapter:
     """Budget-gated, input-bounded adapter for an untrusted text/JSON LLM callable.
 
-    - Checks ``daily_cap_exceeded()`` and reserves budget BEFORE any paid call.
-    - Bounds per-side claims and total prompt characters.
-    - Records ``llm.cost`` and appends a formal ledger receipt; missing usage or
-      failed persistence marks uncertain spend instead of releasing capacity.
+    Checks daily cap, priced model, and budget before calling; bounds prompt size;
+    records ``llm.cost`` + ledger receipt; missing/zero usage or failed persistence
+    retains uncertain capacity instead of releasing $0.
     """
 
     def __init__(
@@ -520,22 +513,28 @@ class LLMSynthesisAdapter:
                 raise SynthesisBudgetUnavailable("synthesis_usage_uncertain")
             if context.log is not None:
                 context.log.record_llm_cost(model_id, input_tokens, output_tokens, cost)
+            overrun = cost > conservative_cost
             persisted = append_run({
                 "ts": iso_utc(time.time()), "question_type": "comparison_synthesis",
                 "coin": f"{context.asset_a}-{context.asset_b}", "offline": False,
                 "calls": [{"model": model_id, "tokens_in": input_tokens, "tokens_out": output_tokens, "cost_usd": cost}],
-                "total_cost_usd": cost, "accounting_authority": "formal",
+                # Overrun receipts use non-formal authority so daily_nonformal_cost_usd()
+                # durably counts full actual spend across restarts (R4-PENDING-1).
+                "total_cost_usd": cost, "accounting_authority": "legacy" if overrun else "formal",
             })
-            if cost > conservative_cost:
-                # Overrun: keep the durable formal ledger receipt for actual cost, hold the
-                # full reservation uncertain, and record the excess against the daily cap.
-                budget_guard.record_unledgered_spend(round(cost - conservative_cost, 6))
-                budget_guard.mark_reservation_accounting_uncertain(reservation)
+            if overrun:
+                if persisted:
+                    self._release(reservation)
+                else:
+                    budget_guard.record_unledgered_spend(cost)
+                    budget_guard.mark_reservation_accounting_uncertain(reservation)
+                    if budget_guard.budget_reservation_backend() == "local" and not budget_guard.reservation_is_durable_shared(reservation):
+                        self._release(reservation)
                 if context.log is not None:
                     context.log.record(
                         "llm.accounting_uncertain",
                         params={"outcome": "failed", "reason": "synthesis_cost_overrun", "cost_usd": cost, "reserved_cost_usd": conservative_cost},
-                        summary="Synthesis cost exceeded reservation; retained capacity for reconciliation",
+                        summary="Synthesis cost exceeded reservation; recorded actual spend",
                     )
                 raise SynthesisBudgetUnavailable("synthesis_cost_overrun")
             if not persisted and cost > 0:
@@ -629,17 +628,13 @@ def _validate_citations(
 
 
 def bind_synthesis_proposal(
-    proposal: Mapping[str, Any],
-    *,
-    child_a: ChildAnalysisResult,
-    child_b: ChildAnalysisResult,
-    confidence: float | None = None,
+    proposal: Mapping[str, Any], *, child_a: ChildAnalysisResult,
+    child_b: ChildAnalysisResult, confidence: float | None = None,
 ) -> BoundSynthesis:
-    """Bind untrusted synthesis output strictly to terminal child A/B publications.
+    """Bind untrusted synthesis strictly to terminal child A/B publications.
 
-    Rejects cross-side duplicate claim IDs, cross-side citations, unknown claim IDs,
-    run-ID mismatches, non-terminal children, and uncited conclusions.  Authority
-    fields (connector/URL/secret/trust/confidence/eligibility) are never copied.
+    Rejects cross-side duplicate IDs/citations, unknown claims, run-ID mismatches,
+    non-terminal children, and uncited conclusions; never copies authority fields.
     """
     if not isinstance(proposal, Mapping):
         raise EvidenceBindingError("synthesis proposal must be a mapping")
@@ -749,9 +744,7 @@ def _synthesis_context(
     )
 
 
-# ---------------------------------------------------------------------------
-# Result contract with fail-closed replay re-validation
-# ---------------------------------------------------------------------------
+# --- Result contract with fail-closed replay re-validation ---
 
 
 @dataclass(frozen=True)
@@ -786,21 +779,14 @@ class DualAssetComparisonResult:
             if report is not None and not isinstance(report, Mapping):
                 report = dataclasses.asdict(report) if dataclasses.is_dataclass(report) else None
             return {
-                "child_job_id": child.child_job_id,
-                "side": child.side,
-                "asset": child.asset,
-                "status": child.status,
-                "run_id": child.run_id,
-                "execution_log_id": child.execution_log_id,
+                "child_job_id": child.child_job_id, "side": child.side, "asset": child.asset,
+                "status": child.status, "run_id": child.run_id, "execution_log_id": child.execution_log_id,
                 "claims": [dataclasses.asdict(claim) for claim in child.claims],
-                "conclusion": child.conclusion,
-                "reason": child.reason,
-                "actual_cost_usd": child.actual_cost_usd,
-                "confidence": child.confidence,
+                "conclusion": child.conclusion, "reason": child.reason,
+                "actual_cost_usd": child.actual_cost_usd, "confidence": child.confidence,
                 "report": dict(report) if isinstance(report, Mapping) else None,
                 "execution_log_events": list(child.execution_log_events),
-                "usage_uncertain": child.usage_uncertain,
-                "degraded_reason": child.degraded_reason,
+                "usage_uncertain": child.usage_uncertain, "degraded_reason": child.degraded_reason,
             }
 
         return {
@@ -930,9 +916,7 @@ class DualAssetComparisonResult:
         )
 
 
-# ---------------------------------------------------------------------------
-# Orchestrator
-# ---------------------------------------------------------------------------
+# --- Orchestrator ---
 
 
 def _coverage_results_map(
@@ -1254,34 +1238,22 @@ class DualAssetOrchestrator:
                 residual_uncertain = residual_uncertain or outcome == "settled_with_residual" or child.usage_uncertain
             except Exception as exc:
                 if lease.reservation_id in unsettled:
-                    self._admission.settle_child(
-                        lease,
-                        actual_cost_usd=child.actual_cost_usd if child is not None else None,
-                    )
+                    self._admission.settle_child(lease, actual_cost_usd=child.actual_cost_usd if child is not None else None)
                     unsettled.pop(lease.reservation_id, None)
                 parent_log.record(
                     "dual_asset.child.failed",
-                    params={
-                        "outcome": "failed", "side": side,
-                        "child_job_id": child_job_id, "reason": type(exc).__name__,
-                    },
+                    params={"outcome": "failed", "side": side, "child_job_id": child_job_id, "reason": type(exc).__name__},
                     summary=f"子分析 {side.upper()} 失敗、資產不符或記帳不確定",
                 )
                 child = ChildAnalysisResult(
-                    child_job_id=child_job_id,
-                    side=side,
-                    asset=asset,
-                    status="failed",
+                    child_job_id=child_job_id, side=side, asset=asset, status="failed",
                     reason=f"child_failed:{type(exc).__name__}",
                     execution_log_events=child.execution_log_events if child is not None else (),
                 )
             else:
                 parent_log.record(
                     "dual_asset.child.completed",
-                    params={
-                        "side": side, "child_job_id": child_job_id,
-                        "run_id": child.run_id, "status": child.status,
-                    },
+                    params={"side": side, "child_job_id": child_job_id, "run_id": child.run_id, "status": child.status},
                     summary=f"子分析 {side.upper()} 終態：{child.status}",
                 )
             children.append(child)
@@ -1304,23 +1276,18 @@ class DualAssetOrchestrator:
             # Typed terminal failure (never leave the idempotency key stuck in_progress).
             summary_failure_reason = "duplicate_cross_side_claim_ids"
             parent_log.record(
-                "dual_asset.synthesis.rejected",
-                params={"outcome": "failed", "reason": "duplicate_cross_side_claim_ids"},
+                "dual_asset.synthesis.rejected", params={"outcome": "failed", "reason": "duplicate_cross_side_claim_ids"},
                 summary="雙側子結果發布重複 claim_id，拒絕合成並記錄終態失敗",
             )
         elif residual_uncertain and both_answered:
             parent_log.record(
-                "dual_asset.synthesis.skipped",
-                params={"reason": "residual_usage_uncertain", "status": "insufficient_data"},
+                "dual_asset.synthesis.skipped", params={"reason": "residual_usage_uncertain", "status": "insufficient_data"},
                 summary="子分析存在不確定用量殘差，保留有效子報告但不宣稱完整比較",
             )
         elif both_answered:
             self._idempotency.renew(identity=identity, lease_seconds=self._lease_seconds)
             events_before = len(parent_log.events)
-            synthesis = self._run_synthesis(
-                parent_log, identity=identity, question=question,
-                child_a=child_a, child_b=child_b, limits=limits,
-            )
+            synthesis = self._run_synthesis(parent_log, identity=identity, question=question, child_a=child_a, child_b=child_b, limits=limits)
             if synthesis is None:
                 summary_failure_reason = "synthesis_evidence_binding_failed"
             elif any(
@@ -1331,8 +1298,7 @@ class DualAssetOrchestrator:
                 synthesis = None
         else:
             parent_log.record(
-                "dual_asset.synthesis.skipped",
-                params={"reason": "child_not_answered"},
+                "dual_asset.synthesis.skipped", params={"reason": "child_not_answered"},
                 summary="子結果未齊備，不產生完整比較宣稱",
             )
 

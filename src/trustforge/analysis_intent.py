@@ -385,7 +385,12 @@ _COMPARISON_NEGATIONS = (
     "不要比", "別比", "别比", "不用比", "不需比", "無需比", "无需比", "毋須比", "毋须比",
     "不要對", "不要对", "別對", "别对", "請勿", "请勿", "禁止比", "禁止對", "禁止对",
     "不可比", "不可對", "不可对", "不准比", "不准對", "不准对",
-    "do not compare", "don't compare", "dont compare", "no need to compare", "never",
+    "do not compare", "don't compare", "dont compare", "can't compare", "cant compare",
+    "no need to compare", "never",
+)
+_COMPARISON_NEGATION_RE = re.compile(
+    r"(?:請不要|请不要|不要|請勿|请勿|別|别|請別|请别|勿|不|不可|不准|禁止|不用|不需|無需|无需)"
+    r"\s*(?:比較|比较|比對|比对|對比|对比|對照|对照|compare)\b"
 )
 _COMPARISON_ADVERB_RE = re.compile(r"比[較较](?:看好|偏好|適合|适合|喜歡|喜欢|傾向|倾向|像|接近)")
 _EXPLICIT_COMPARE_REQUEST_RE = re.compile(r"(?:請|请|幫我|帮我|請問|请问|please)\s*(?:對|对)?\s*(?:比|對照|对照)")
@@ -436,7 +441,11 @@ def _has_comparison_request(lowered: str) -> bool:
 
 
 def _is_negated_or_meta_comparison(lowered: str) -> bool:
-    if any(token in lowered for token in _COMPARISON_NEGATIONS) or _COMPARISON_ADVERB_RE.search(lowered):
+    if (
+        any(token in lowered for token in _COMPARISON_NEGATIONS)
+        or _COMPARISON_NEGATION_RE.search(lowered)
+        or _COMPARISON_ADVERB_RE.search(lowered)
+    ):
         return True
     if _EXPLICIT_COMPARE_REQUEST_RE.search(lowered):
         return False

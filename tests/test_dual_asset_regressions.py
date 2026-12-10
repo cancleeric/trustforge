@@ -707,7 +707,7 @@ def test_default_path_replay_shape_claim_bounds_and_run_consistency(tmp_path, mo
 
 
 def test_compiler_unicode_normalization_and_r2_semantic_edges():
-    for ok_q in ("比\u200b較 BTC 與 ETH", "為什麼 BTC 與 ETH 會背離，請比較兩者", "比　較 BTC 與 ETH", "比\u2060較\u00ad BTC 與 ETH"):
+    for ok_q in ("比\u200b較 BTC 與 ETH", "為什麼 BTC 與 ETH 會背離，請比較兩者", "比　較 BTC 與 ETH", "比\u2060較\u00ad BTC 與 ETH", "不要錯過 BTC 與 ETH 的比較"):
         assert compile_analysis_intent(ok_q, ["BTC", "ETH"]).matched_official_template == "dual_asset_comparison"
     excluded = [
         "比較 BTC 與 ETH 技術分析", "比較 BTC 與 ETH 合規", "比較 BTC 與 ETH 資訊", "比較 BTC 與 ETH 討論熱度",
@@ -717,6 +717,8 @@ def test_compiler_unicode_normalization_and_r2_semantic_edges():
         "不可比較 BTC 與 ETH", "不准比較 BTC 與 ETH", "never compare BTC and ETH", "don’t compare BTC and ETH",
         "Compare BTC and ETH on\u2011chain", "我比較看好 BTC 與 ETH", "BTC 比較適合持有嗎", "比較偏好 ETH",
         "比較 BTC 與 ETH 鏈 上", "比較 BTC 與 ETH 法規", "比較 BTC 與 ETH 消息", "為什麼大家喜歡對照 BTC 與 ETH？",
+        "請不要 compare BTC and ETH", "不要 compare BTC and ETH", "別 compare BTC and ETH",
+        "不比較 BTC 與 ETH", "勿比較 BTC 與 ETH", "can't compare BTC and ETH",
     ]
     for q in excluded:
         assert compile_analysis_intent(q, ["BTC", "ETH"]).matched_official_template != "dual_asset_comparison", q
@@ -755,12 +757,14 @@ def test_sticky_stance_failure_survives_later_success_and_blocks_complete(tmp_pa
     assert res.status == "partial" and not res.is_complete
 
 
-# R3-PENDING-2: synthesis overrun durable cap accounting & legacy DynamoDB no-release
+# R3/R4-PENDING-2: synthesis overrun durable cap accounting & legacy DynamoDB no-release
 def test_synthesis_overrun_and_legacy_dynamo_settle_failure_never_release(monkeypatch):
+    from trustforge import ledger as ledger_mod
     monkeypatch.setattr(budget_guard, "narrative_model_priced", lambda: True)
-    unledgered, uncertain = [], []
+    unledgered, uncertain, released = [], [], []
     monkeypatch.setattr(budget_guard, "record_unledgered_spend", lambda amt: unledgered.append(round(amt, 6)))
     monkeypatch.setattr(budget_guard, "mark_reservation_accounting_uncertain", lambda tok: uncertain.append(tok))
+    monkeypatch.setattr(budget_guard, "release_request_budget", lambda tok, **kw: released.append(tok))
     def pricey(s, p):
         pricey.last_cost_usd = 0.20
         return json.dumps({"conclusion": "c", "findings": [{"statement": "s", "a_claim_ids": ["clm1:a"], "b_claim_ids": ["clm1:b"]}]})
@@ -768,14 +772,51 @@ def test_synthesis_overrun_and_legacy_dynamo_settle_failure_never_release(monkey
     adapter = LLMSynthesisAdapter(pricey, cap_exceeded=lambda: False, reserve_budget=lambda: 0.05, settle_budget=lambda t, c: False)
     res = _run(DualAssetOrchestrator(child_runner=_Runner(), admission=_Admission(), synthesizer=adapter))
     assert res.status == "partial" and not res.is_complete
-    assert unledgered == [0.15] and uncertain == [0.05] and any("超出預留上限" in n for n in res.limits)
+    assert released == [0.05] and unledgered == [] and uncertain == []
+    assert any("超出預留上限" in n for n in res.limits)
+    assert any(r.get("accounting_authority") == "legacy" and r["total_cost_usd"] == 0.20 for r in ledger_mod.get_ledger().read_all())
 
-    released = []
+    monkeypatch.setattr(ledger_mod, "append_run", lambda record, ledger=None: False)
+    released.clear()
+    res_fail = _run(DualAssetOrchestrator(child_runner=_Runner(), admission=_Admission(), synthesizer=adapter), key="ovf")
+    assert res_fail.status == "partial" and unledgered == [0.20] and uncertain == [0.05] and released == [0.05]
+
+    released.clear()
     monkeypatch.setattr(budget_guard, "budget_reservation_backend", lambda: "dynamodb")
     monkeypatch.setattr(budget_guard, "settle_request_budget", lambda t, c: False)
-    monkeypatch.setattr(budget_guard, "release_request_budget", lambda t, **kw: released.append(t))
     out = BudgetGuardDualAdmission(authority=None).settle_child(ChildBudgetLease("br-d", 0.1, False, Decimal("0.1")), actual_cost_usd=0.05, usage_uncertain=True)
     assert out == "uncertain" and released == []
+
+
+def test_synthesis_overrun_shared_sqlite_counts_exact_spend_across_restart(tmp_path, monkeypatch):
+    from trustforge import ledger as ledger_mod
+    db_path = tmp_path / "shared-r4.db"
+    monkeypatch.setenv("TRUSTFORGE_ENV", "test")
+    monkeypatch.setenv("TRUSTFORGE_FORMAL_BUDGET_SQLITE_PATH", str(db_path))
+    monkeypatch.setenv("TRUSTFORGE_COST_LEDGER_PATH", str(tmp_path / "r4-ledger.jsonl"))
+    monkeypatch.setenv("TRUSTFORGE_DISABLE_ADMIN_CONFIG", "1")
+    monkeypatch.setattr(budget_guard, "daily_cap_usd", lambda: 0.22)
+    monkeypatch.setattr(budget_guard, "request_max_cost_usd", lambda: 0.05)
+    monkeypatch.setattr(budget_guard, "narrative_model_priced", lambda: True)
+    def pricey(s, p):
+        pricey.last_cost_usd = 0.15
+        return json.dumps({"conclusion": "c", "findings": [{"statement": "s", "a_claim_ids": ["clm1:a"], "b_claim_ids": ["clm1:b"]}]})
+    pricey.last_cost_usd = None
+    auth = SqliteFormalBudgetAuthority(db_path, environment="test")
+    orch = DualAssetOrchestrator(
+        child_runner=_Runner(), cost_per_child_usd=0.04,
+        admission=BudgetGuardDualAdmission(authority=auth, cap_fn=lambda: 0.22, spent_fn=budget_guard.daily_nonformal_cost_usd),
+        synthesizer=LLMSynthesisAdapter(pricey, priced_check=lambda: True),
+    )
+    res = _run(orch, key="r4-overrun")
+    assert res.status == "partial" and budget_guard.daily_nonformal_cost_usd() == pytest.approx(0.15)
+    # Simulate restart: $0.02 formal child spend + $0.15 non-formal synthesis spend = $0.17 total.
+    restarted = SqliteFormalBudgetAuthority(db_path, environment="test")
+    spent = Decimal(str(budget_guard.daily_nonformal_cost_usd()))
+    assert spent == Decimal("0.15")
+    now = datetime.now(timezone.utc)
+    assert restarted.reserve(reservation_id="br_r4_ok", spent=spent, cost=Decimal("0.05"), cap=Decimal("0.22"), now=now) is not None
+    assert restarted.reserve(reservation_id="br_r4_over", spent=spent, cost=Decimal("0.06"), cap=Decimal("0.22"), now=now) is None
 
 
 # R3-PENDING-4: sample+Bedrock degrade & legitimate $0 stance-only cache hits

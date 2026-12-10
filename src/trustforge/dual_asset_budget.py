@@ -63,13 +63,10 @@ class DualAssetAdmissionPort(Protocol):
 class BudgetGuardDualAdmission:
     """Default admission adapter wired to TrustForge's existing budget authority.
 
-    - Reserves child A then child B; if B is denied, A is rolled back so neither
-      child runs and no partial spend occurs.
-    - If B's ``reserve`` raises after an unknown commit outcome, B's deterministic
-      reservation ID is marked uncertain for reconciliation before returning.
-    - ``actual_cost_usd=None`` never releases shared or legacy capacity.
-    - Legacy local reservations cannot express a custom upper bound larger than
-      ``request_max_cost_usd()``; such requests fail closed instead of under-reserving.
+    All-or-nothing A+B reservation (rolls back A if B is denied; reconciles unknown B
+    commits as uncertain).  ``actual_cost_usd=None`` never releases capacity; shared
+    partial residuals settle at the durable upper bound; legacy custom bounds above
+    ``request_max_cost_usd()`` fail closed.
     """
 
     def __init__(
