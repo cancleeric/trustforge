@@ -29,6 +29,15 @@ def _isolate_cost_ledger(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_dual_asset_idempotency(tmp_path, monkeypatch):
+    """#1406：預設雙資產冪等 store 為 durable JSON，測試一律隔離到 tmp_path。"""
+    monkeypatch.setenv(
+        "TRUSTFORGE_DUAL_ASSET_IDEMPOTENCY_PATH",
+        str(tmp_path / "dual_asset_idempotency.json"),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _isolate_bedrock_rps_limiter(tmp_path, monkeypatch):
     """Keep Bedrock host-local RPS lock state isolated per test."""
     from trustforge import bedrock

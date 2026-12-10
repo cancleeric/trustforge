@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Iterable, Mapping
 import re
+import unicodedata
 
 
 class IntentValidationError(ValueError):
@@ -373,36 +374,98 @@ def _dual_asset_comparison_intent(
     )
 
 
+_COMPARISON_CJK_WORDS = (
+    "比對", "比对", "比較", "比较", "對比", "对比", "對照", "对照",
+    "是否一致", "差異", "差异", "背離", "背离",
+)
+_COMPARISON_EN_RE = re.compile(
+    r"(?<![a-z0-9])(?:compare|compares|compared|comparison|versus|vs)(?![a-z0-9])"
+)
+_COMPARISON_NEGATIONS = (
+    "不要比", "別比", "别比", "不用比", "不需比", "無需比", "无需比", "毋須比", "毋须比",
+    "不要對", "不要对", "別對", "别对", "請勿", "请勿", "禁止比", "禁止對", "禁止对",
+    "不可比", "不可對", "不可对", "不准比", "不准對", "不准对",
+    "do not compare", "don't compare", "dont compare", "can't compare", "cant compare",
+    "no need to compare", "never",
+)
+_COMPARISON_NEGATION_RE = re.compile(
+    r"(?:請不要|请不要|不要|請勿|请勿|別|别|請別|请别|勿|不|不能|不想|無法|无法|難以|难以|不可|不准|禁止|不用|不需|無需|无需)"
+    r"\s*(?:(?:比較|比较|比對|比对|對比|对比|對照|对照)|compare\b)"
+)
+_COMPARISON_ADVERB_RE = re.compile(r"比[較较](?:看好|偏好|適合|适合|喜歡|喜欢|傾向|倾向|像|接近)")
+_EXPLICIT_COMPARE_REQUEST_RE = re.compile(r"(?:請|请|幫我|帮我|請問|请问|please)\s*(?:對|对)?\s*(?:比|對照|对照)")
+_COMPARISON_META_RE = re.compile(
+    r"(?:為什麼|为什么|為何|为何)[^。？?，,；;：:]*(?:比|對照|对照|對比|对比|差異|差异|背離|背离)"
+    r"|(?:這句話|这句话|是什麼意思|是什么意思)|what does .*\bmean\b|why .*\bcompare\b"
+)
+_NEWS_TOKENS = ("新聞", "新闻", "消息", "news")
+_SOCIAL_TOKENS = ("社群", "社交", "社区", "social", "sentiment", "情緒", "情绪", "輿情", "舆情")
+_MARKET_TARGET_TOKENS: dict[str, tuple[str, ...]] = {
+    "price": (
+        "價格", "价格", "幣價", "币价", "走勢", "走势", "漲跌", "涨跌", "市值",
+        "技術面", "技术面", "基本面", "market cap", "valuation", "returns", "price",
+        "技術分析", "技术分析", "報價", "报价", "chart", "波動率", "波动率", "volatility",
+        "供應量", "供应量", "supply",
+    ),
+    "onchain": ("鏈上", "链上", "on-chain", "on chain", "onchain"),
+    "news": (*_NEWS_TOKENS, "資訊", "资讯"),
+    "social": (*_SOCIAL_TOKENS, "討論熱度", "讨论热度", "輿論", "舆论"),
+    "regulatory": ("監管", "监管", "regulatory", "合規", "合规", "compliance", "法規", "法规"),
+}
+# Non-market-target modifiers that still disqualify the formal dual-asset plan.
+_DUAL_ASSET_EXCLUSION_TOKENS = (
+    "操弄", "操縱", "操纵", "水軍", "水军", "造假", "manipulation",
+    "時效", "时效", "新鮮", "新鲜", "資料年齡", "资料年龄", "freshness", "recency",
+    "風險", "风险", "risk",
+)
+_CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
+_UNICODE_PUNCT_TABLE = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2013": "-", "\u2014": "-", "’": "'", "‘": "'"})
+
+
+def _normalize_question(question: str) -> str:
+    stripped = "".join(ch for ch in unicodedata.normalize("NFKC", question) if unicodedata.category(ch) != "Cf")
+    normalized = _CJK_SPACE_RE.sub("", re.sub(r"\s+", " ", stripped.translate(_UNICODE_PUNCT_TABLE)))
+    for pattern, replacement in (
+        (r"比\s*較", "比較"), (r"比\s*较", "比较"),
+        (r"對\s*比", "對比"), (r"对\s*比", "对比"),
+        (r"對\s*照", "對照"), (r"对\s*照", "对照"),
+    ):
+        normalized = re.sub(pattern, replacement, normalized)
+    return normalized
+
+
 def _has_comparison_request(lowered: str) -> bool:
-    comparison_words = ("比對", "比較", "是否一致", "差異", "背離", "compare")
-    return any(word in lowered for word in comparison_words)
+    if any(word in lowered for word in _COMPARISON_CJK_WORDS):
+        return True
+    return _COMPARISON_EN_RE.search(lowered) is not None
+
+
+def _is_negated_or_meta_comparison(lowered: str) -> bool:
+    if (
+        any(token in lowered for token in _COMPARISON_NEGATIONS)
+        or _COMPARISON_NEGATION_RE.search(lowered)
+        or _COMPARISON_ADVERB_RE.search(lowered)
+    ):
+        return True
+    if _EXPLICIT_COMPARE_REQUEST_RE.search(lowered):
+        return False
+    return _COMPARISON_META_RE.search(lowered) is not None
 
 
 def _is_dual_asset_comparison_request(question: str, lowered: str) -> bool:
-    formal_analysis_phrases = (
-        "正式分析",
-        "分析結果",
-        "完整分析",
-        "formal analysis",
-        "official analysis",
-        "analysis result",
-        "analysis report",
-    )
-    return _has_comparison_request(lowered) and any(
-        phrase in lowered or phrase in question for phrase in formal_analysis_phrases
-    )
+    """Whether the question asks for an affirmative formal two-asset comparison (#1406)."""
+    del question
+    return _has_comparison_request(lowered) and not _is_negated_or_meta_comparison(lowered)
+
+
+def _has_dual_asset_exclusion(lowered: str) -> bool:
+    return any(token in lowered for token in _DUAL_ASSET_EXCLUSION_TOKENS)
 
 
 def _extract_market_targets(lowered: str) -> tuple[str, ...]:
     return tuple(
         target
-        for target, tokens in {
-            "price": ("價格", "price"),
-            "onchain": ("鏈上", "on-chain", "onchain"),
-            "news": ("新聞", "news"),
-            "social": ("社群", "social"),
-            "regulatory": ("監管", "regulatory"),
-        }.items()
+        for target, tokens in _MARKET_TARGET_TOKENS.items()
         if any(token in lowered for token in tokens)
     )
 
@@ -410,24 +473,26 @@ def _extract_market_targets(lowered: str) -> tuple[str, ...]:
 def deterministic_compile(question: str, assets: Iterable[str]) -> AnalysisIntent:
     """Fail-safe parser for known compositional structures; never calls an LLM."""
     canonical_assets = tuple(dict.fromkeys(asset.strip().upper() for asset in assets if asset.strip()))
-    lowered = question.casefold()
-    has_news = "新聞" in question or "news" in lowered
-    has_social = "社群" in question or "social" in lowered
+    normalized = _normalize_question(question)
+    lowered = normalized.casefold()
+    has_news = any(token in lowered for token in _NEWS_TOKENS)
+    has_social = any(token in lowered for token in _SOCIAL_TOKENS)
     has_comparison = _has_comparison_request(lowered)
     targets = _extract_market_targets(lowered)
     if (
         len(canonical_assets) == 2
         and has_comparison
-        and _is_dual_asset_comparison_request(question, lowered)
+        and _is_dual_asset_comparison_request(normalized, lowered)
         and not targets
+        and not _has_dual_asset_exclusion(lowered)
         and not (has_news and has_social)
     ):
         return validate_intent(
             _dual_asset_comparison_intent(canonical_assets, parse_mode="deterministic")
         )
-    if has_news and has_social and has_comparison:
-        freshness_words = ("時效", "新鮮", "最新", "資料年齡", "freshness", "recency")
-        manipulation_words = ("操弄", "操縱", "水軍", "造假", "manipulation")
+    if has_news and has_social and has_comparison and not _is_negated_or_meta_comparison(lowered):
+        freshness_words = ("時效", "时效", "新鮮", "新鲜", "最新", "資料年齡", "资料年龄", "freshness", "recency")
+        manipulation_words = ("操弄", "操縱", "操纵", "水軍", "水军", "造假", "manipulation")
         return validate_intent(
             _news_social_intent(
                 canonical_assets,
@@ -439,7 +504,7 @@ def deterministic_compile(question: str, assets: Iterable[str]) -> AnalysisInten
             )
         )
 
-    if any(word in question for word in ("假設", "觀點", "支持與反對", "維持盤整")):
+    if any(word in normalized for word in ("假設", "假设", "觀點", "观点", "支持與反對", "支持与反对", "維持盤整", "维持盘整")):
         intent = AnalysisIntent(
             assets=canonical_assets,
             operations=(
@@ -505,19 +570,21 @@ def compile_analysis_intent(
         )
         if intent.assets != canonical_assets:
             raise IntentValidationError("LLM parser cannot replace caller-authorized assets")
-        if _contains_dual_asset_plan(intent.operations) and not _is_dual_asset_comparison_request(
-            question, question.casefold()
-        ):
-            raise IntentValidationError(
-                "LLM dual asset comparison requires an explicit formal analysis request"
-            )
-        if _contains_dual_asset_plan(intent.operations) and _extract_market_targets(
-            question.casefold()
-        ):
-            raise IntentValidationError(
-                "LLM dual asset comparison cannot override an explicit market target"
-            )
+        if _contains_dual_asset_plan(intent.operations):
+            lowered = _normalize_question(question).casefold()
+            has_news = any(token in lowered for token in _NEWS_TOKENS)
+            has_social = any(token in lowered for token in _SOCIAL_TOKENS)
+            if (
+                len(canonical_assets) != 2
+                or not _is_dual_asset_comparison_request(question, lowered)
+                or _extract_market_targets(lowered)
+                or _has_dual_asset_exclusion(lowered)
+                or (has_news and has_social)
+            ):
+                raise IntentValidationError(
+                    "LLM dual asset comparison requires an eligible two-asset comparison request"
+                )
         return validate_intent(intent)
-    except (IntentValidationError, KeyError, TypeError, ValueError):
+    except (IntentValidationError, KeyError, TypeError, ValueError, OverflowError):
         fallback = deterministic_compile(question, canonical_assets)
         return AnalysisIntent(**{**fallback.__dict__, "parse_mode": "deterministic_fallback"})

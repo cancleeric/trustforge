@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .agent.orchestrator import run_agent_pipeline
 from .bedrock import LLMResult
@@ -57,6 +57,8 @@ class _ProviderClient:
             {"model_id": getattr(provider, "model_id", None)},
         )()
         self.last_claim_extraction_model_invoked = False
+        self.last_claim_extraction_failed = False
+        self.last_stance_failed = False
         # Provider-authoritative cost of the most recent complete() call
         # (e.g. AgentCore conservative bound or runtime cost_usd; #1446 R4-1).
         self.last_cost_usd: float | None = None
@@ -98,7 +100,15 @@ class _ProviderClient:
     def classify_stance(self, claim_a: str, claim_b: str) -> str:
         if self.stance_offline:
             return "neutral"
-        return self._provider.classify_stance(claim_a, claim_b)
+        try:
+            result = self._provider.classify_stance(claim_a, claim_b)
+            self.last_stance_failed = self.last_stance_failed or bool(
+                getattr(self._provider, "last_stance_failed", False)
+            )
+            return result
+        except Exception:
+            self.last_stance_failed = True
+            raise
 
 
 def _client_from_llm_provider(provider: LLMProvider | None, *, offline: bool, stance_offline: bool):
@@ -205,7 +215,13 @@ def run(coin: str, query: str, qtype: QuestionType,
         data_mode: str | None = None,
         llm_mode: str | None = None,
         force_stance_offline: bool = False,
-        run_scope_id: str = "") -> tuple[Report, list[Evidence], ExecutionLog]:
+        run_scope_id: str = "",
+        *,
+        pre_reserved: bool = False,
+        accounting_authority: str | None = None,
+        locale: str | None = None,
+        ledger_persistence_observer: Callable[[bool, float], None] | None = None,
+        ) -> tuple[Report, list[Evidence], ExecutionLog]:
     """跑完整管線：collect → 多步 agent 推理 → 報告。回傳 (report, evidence, log)。
 
     #960 run_scope_id：sentinel 預設空字串。pipeline.run 本身無 run id；web/cli 等
@@ -320,7 +336,7 @@ def run(coin: str, query: str, qtype: QuestionType,
     _wants_bedrock = (not _cap_hit) and (
         llm_mode == "bedrock" or (_online_stance_wanted and not force_stance_offline)
     )
-    if _wants_bedrock:
+    if _wants_bedrock and not pre_reserved:
         _reservation = try_reserve_request_budget()
         if _reservation is None:
             # 額度不足（被其他 in-flight 並行請求先預留走），或帳本讀取
@@ -377,9 +393,24 @@ def run(coin: str, query: str, qtype: QuestionType,
     # must retain capacity across cold starts.
     _durable_ledger_commit = False
     _online_admitted = not llm_offline or not stance_offline
+    if pre_reserved:
+        # Parent dual-asset orchestrator already holds an atomic pair reservation
+        # (#1406): do not re-reserve or self-squeeze the child offline.
+        log.record(
+            "pipeline.budget.pre_reserved",
+            params={
+                "online_admitted": _online_admitted,
+                "narrative_online": not llm_offline,
+                "stance_online": not stance_offline,
+                "accounting_authority": accounting_authority or "formal",
+            },
+            summary="Parent orchestrator owns budget reservation for this run",
+        )
 
     def _observe_ledger_persistence(persisted: bool, cost_usd: float) -> None:
         nonlocal _durable_ledger_commit
+        if ledger_persistence_observer is not None:
+            ledger_persistence_observer(persisted, cost_usd)
         if cost_usd > 0:
             _durable_ledger_commit = persisted
         else:
@@ -418,12 +449,20 @@ def run(coin: str, query: str, qtype: QuestionType,
             offline=llm_offline,
             stance_offline=stance_offline,
         )
+        # Forward #1406 kwargs only when explicitly requested so legacy callers
+        # and strict-signature test doubles keep the exact pre-#1406 call shape.
+        _agent_kwargs: dict[str, Any] = {}
+        if locale is not None:
+            _agent_kwargs["locale"] = locale
+        if accounting_authority is not None:
+            _agent_kwargs["ledger_extra"] = {"accounting_authority": accounting_authority}
         report, evidence = run_agent_pipeline(
             query, coin, qtype, docs,
             client=llm_client, log=log,
             ledger_persistence_observer=_observe_ledger_persistence,
             run_scope_id=run_scope_id,
             model_provider=providers.model,
+            **_agent_kwargs,
         )
         if "report" in _runtime_policies:
             _apply_report_policy(
@@ -433,7 +472,10 @@ def run(coin: str, query: str, qtype: QuestionType,
                 origin=_runtime_policy_origins.get("report"),
             )
     finally:
-        if (
+        if pre_reserved:
+            # Lease settlement/release belongs exclusively to the parent orchestrator.
+            pass
+        elif (
             _reservation is not None
             and not _durable_ledger_commit
             and budget_reservation_backend() == "dynamodb"

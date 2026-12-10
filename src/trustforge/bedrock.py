@@ -324,6 +324,10 @@ class BedrockClient:
         # Durable Claim Extraction provenance must distinguish an enabled model
         # from a call that actually returned from Bedrock.
         self.last_claim_extraction_model_invoked = False
+        # #1406: additive flags distinguishing a failed paid call (unknown usage)
+        # from an offline/regex fallback or a genuine neutral stance.
+        self.last_claim_extraction_failed = False
+        self.last_stance_failed = False
         # 成本記錄用：classify_stance 在 scoring.py 的 O(n²) 迴圈深處被呼叫，
         # 呼叫端（cached_stance_fn/score()）無法方便地帶入 ExecutionLog，故改由
         # classify_stance 每次真呼叫（cache-miss）成功後自行把成本事件累積在此，
@@ -459,12 +463,16 @@ class BedrockClient:
         預算配額硬化：兩者預設相同（見 `__init__`），只有 `pipeline.run()`
         在「敘事離線但 online-stance 開關生效」時才會讓兩者不同值。
         """
+        # Sticky within the current harvest window: once any online stance call
+        # fails without usage, keep the flag set until orchestrator harvest clears it.
         if self.stance_offline or not self.config.stance_model_id:
             return "neutral"
         try:
             return self._classify_stance_impl(a, b)
         except Exception:
-            # 任何失敗（憑證/逾時/回應格式不符）一律保守回 neutral，不 raise
+            # 任何失敗（憑證/逾時/回應格式不符）一律保守回 neutral，不 raise；
+            # 但標記用量不確定，供正式編排器保留預算而非誤當 $0。
+            self.last_stance_failed = True
             return "neutral"
 
     def classify_stance_strict(self, a: str, b: str) -> str:
@@ -663,6 +671,7 @@ class BedrockClient:
         from .trust.scoring import Claim, extract_claims  # noqa: PLC0415
 
         self.last_claim_extraction_model_invoked = False
+        self.last_claim_extraction_failed = False
         if self.offline or not self.config.model_id:
             # 離線降級：使用 regex 切句；claim_type/direction 保持預設值
             return extract_claims(docs)
@@ -717,7 +726,8 @@ class BedrockClient:
                 raise ValueError("no JSON array in response")
             items: list[dict] = json.loads(raw[start:end])
         except Exception:
-            # 解析失敗 → fallback regex，不崩潰
+            # 解析失敗 → fallback regex，不崩潰；若連 usage 收據都未取得則標記不確定。
+            self.last_claim_extraction_failed = not self.last_claim_extraction_model_invoked
             return extract_claims(docs)
 
         claims: list[Claim] = []
