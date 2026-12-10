@@ -102,9 +102,7 @@ def _check_iso(name: str, value: Any, *, allow_empty: bool = False) -> str:
     try:
         datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError as exc:
-        raise InvestigationReportError(
-            f"{name} must be a valid ISO-8601 UTC string (YYYY-MM-DDTHH:MM:SSZ), got {value!r}"
-        ) from exc
+        raise InvestigationReportError(f"{name} must be a valid ISO-8601 UTC string (YYYY-MM-DDTHH:MM:SSZ), got {value!r}") from exc
     return value
 
 
@@ -150,9 +148,7 @@ def _check_sequence(name: str, value: Any, item_type: type) -> tuple[Any, ...]:
         raise InvestigationReportError(f"{name} exceeds {_MAX_COLLECTION_ITEMS} items")
     for item in value:
         if not isinstance(item, item_type):
-            raise InvestigationReportError(
-                f"{name} entries must be {item_type.__name__}, got {type(item).__name__}"
-            )
+            raise InvestigationReportError(f"{name} entries must be {item_type.__name__}, got {type(item).__name__}")
     return tuple(value)
 
 
@@ -259,19 +255,15 @@ def _encode_canonical(value: Mapping[str, Any]) -> bytes:
 
 
 def _stance_for_roles(roles: Sequence[str]) -> str:
-    role_set = set(roles)
-    if role_set == {"corroborating"}:
-        return "supporting"
-    if role_set == {"contradicting"}:
-        return "contradicting"
-    return "unknown"
+    return {"corroborating": "supporting", "contradicting": "contradicting"}.get(
+        next(iter(roles)) if len(set(roles)) == 1 else "", "unknown"
+    )
 
 
 def _attempt_sort_key(a: AttemptSummary) -> tuple[Any, ...]:
     return (
-        _RUNG_RANK[a.rung], _OUTCOME_RANK[a.outcome], a.fixture_id, a.snapshot_id,
-        a.evidence_id, a.retrieval_method, a.http_status or 0, a.failure_reason,
-        a.detail, a.is_original_source,
+        _RUNG_RANK[a.rung], _OUTCOME_RANK[a.outcome], a.fixture_id, a.snapshot_id, a.evidence_id,
+        a.retrieval_method, a.http_status or 0, a.failure_reason, a.detail, a.is_original_source,
     )
 
 
@@ -322,11 +314,9 @@ class FailureSummary:
         _strict_fields(cls.__name__, data, cls.FIELDS)
         try:
             return cls(
-                rung=data["rung"], retrieval_method=data["retrieval_method"],
-                failure_reason=data["failure_reason"], availability=data["availability"],
-                fixture_id=data.get("fixture_id", ""), provider=data.get("provider", ""),
-                error_type=data.get("error_type", ""), http_status=data.get("http_status"),
-                detail=data.get("detail", ""),
+                rung=data["rung"], retrieval_method=data["retrieval_method"], failure_reason=data["failure_reason"],
+                availability=data["availability"], fixture_id=data.get("fixture_id", ""), provider=data.get("provider", ""),
+                error_type=data.get("error_type", ""), http_status=data.get("http_status"), detail=data.get("detail", ""),
             )
         except KeyError as exc:
             raise InvestigationReportError(f"FailureSummary missing field {exc}") from exc
@@ -427,11 +417,9 @@ class AttemptSummary:
                 retrieval_method=data["retrieval_method"], fixture_id=data.get("fixture_id", ""),
                 snapshot_id=data.get("snapshot_id", ""), evidence_id=data.get("evidence_id", ""),
                 evidence_level=data.get("evidence_level", ""), http_status=data.get("http_status"),
-                failure_reason=data.get("failure_reason", ""),
-                is_original_source=data.get("is_original_source", False),
+                failure_reason=data.get("failure_reason", ""), is_original_source=data.get("is_original_source", False),
                 detail=data.get("detail", ""), requested_url=data.get("requested_url", ""),
-                retrieved_at=data.get("retrieved_at", ""),
-                failures=tuple(FailureSummary.from_dict(f) for f in raw_failures),
+                retrieved_at=data.get("retrieved_at", ""), failures=tuple(FailureSummary.from_dict(f) for f in raw_failures),
             )
         except KeyError as exc:
             raise InvestigationReportError(f"AttemptSummary missing field {exc}") from exc
@@ -598,10 +586,8 @@ class EvidenceSummary:
                 evidence_id=data["evidence_id"], claim_id=data["claim_id"], level=data["level"],
                 level_description=data["level_description"], independence=data["independence"],
                 stance=data["stance"], is_linked=data["is_linked"], is_sourced=data["is_sourced"],
-                is_original_source=data["is_original_source"],
-                snapshot_ids=_str_seq_field(data, "snapshot_ids"),
-                group_ids=_str_seq_field(data, "group_ids"),
-                group_roles=_str_seq_field(data, "group_roles"),
+                is_original_source=data["is_original_source"], snapshot_ids=_str_seq_field(data, "snapshot_ids"),
+                group_ids=_str_seq_field(data, "group_ids"), group_roles=_str_seq_field(data, "group_roles"),
                 reproduced_from=data.get("reproduced_from", ""), note=data.get("note", ""),
                 attempts=_parse_list(data, "attempts", AttemptSummary.from_dict),
             )
@@ -663,8 +649,7 @@ class GroupSummary:
         try:
             group = cls(
                 group_id=data["group_id"], anchor_snapshot_id=data["anchor_snapshot_id"],
-                snapshot_ids=_str_seq_field(data, "snapshot_ids"),
-                canonical_urls=_str_seq_field(data, "canonical_urls"),
+                snapshot_ids=_str_seq_field(data, "snapshot_ids"), canonical_urls=_str_seq_field(data, "canonical_urls"),
                 member_kinds=_str_seq_field(data, "member_kinds"),
                 role=data.get("role", "unknown"), evidence_ids=_str_seq_field(data, "evidence_ids"),
             )
@@ -1004,9 +989,7 @@ class ClaimReport:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ClaimReport":
         _strict_fields(cls.__name__, data, cls.FIELDS)
-        raw_conclusion = data.get("conclusion")
-        raw_recovery = data.get("recovery")
-        raw_summary = data.get("group_summary")
+        raw_conclusion, raw_recovery, raw_summary = data.get("conclusion"), data.get("recovery"), data.get("group_summary")
         if not isinstance(raw_conclusion, Mapping):
             raise InvestigationReportError("conclusion must be a JSON object")
         if raw_recovery is not None and not isinstance(raw_recovery, Mapping):
@@ -1018,8 +1001,7 @@ class ClaimReport:
                 claim_id=data["claim_id"], text=data["text"], status=data["status"],
                 conclusion=ClaimConclusion.from_dict(raw_conclusion),
                 has_evidence=data["has_evidence"], has_sourced_evidence=data["has_sourced_evidence"],
-                evidence_level=data["evidence_level"],
-                evidence_ids=_str_seq_field(data, "evidence_ids"),
+                evidence_level=data["evidence_level"], evidence_ids=_str_seq_field(data, "evidence_ids"),
                 linked_evidence_ids=_str_seq_field(data, "linked_evidence_ids"),
                 supporting_evidence_ids=_str_seq_field(data, "supporting_evidence_ids"),
                 contradicting_evidence_ids=_str_seq_field(data, "contradicting_evidence_ids"),
@@ -1100,12 +1082,7 @@ class ReportSummary:
 
 @dataclass(frozen=True, slots=True)
 class InvestigationReportDocument:
-    """Assembled I5 Investigation Report (canonical JSON + fixed Markdown).
-
-    Claims, evidences, groups, relations, and unknowns are canonically ordered
-    so identical logical inputs produce byte-identical JSON regardless of input
-    collection order.  ``as_of`` is recorded verbatim from the caller.
-    """
+    """Assembled I5 report (canonical JSON + fixed Markdown), canonically ordered."""
 
     report_id: str
     investigation_id: str

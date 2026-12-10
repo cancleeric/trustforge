@@ -46,6 +46,7 @@ from trustforge.investigation_relations import (
     SourceDescriptor,
     SourceGroup,
     _anchor_tier,
+    _select_anchor,
     analyze_report,
     classify_relation,
 )
@@ -148,12 +149,10 @@ def _index_recovery(
         if recovery.request != report.request:
             raise InvestigationReportError("recovery batch request does not match report request")
         candidates = {r.claim.claim_id: r for r in recovery.results}
-        extra_snaps, extra_rels = recovery.snapshots, recovery.relations
     elif isinstance(recovery, ClaimRecoveryResult):
         if recovery.request is not None and recovery.request != report.request:
             raise InvestigationReportError("recovery result request does not match report request")
         candidates = {recovery.claim.claim_id: recovery}
-        extra_snaps, extra_rels = recovery.snapshots, recovery.relations
     else:
         raise InvestigationReportError("recovery must be a RecoveryBatchResult, ClaimRecoveryResult, or None")
 
@@ -164,13 +163,13 @@ def _index_recovery(
         if result.request is not None and result.request != report.request:
             raise InvestigationReportError(f"recovery result for claim {cid!r} has mismatched request")
         for ev in result.evidences:
-            if ev.evidence_id in ev_map and ev_map[ev.evidence_id] != ev:
+            if ev_map.get(ev.evidence_id, ev) != ev:
                 raise InvestigationReportError(f"recovery evidence {ev.evidence_id!r} disagrees with report")
-    for snap in extra_snaps:
-        if snap.snapshot_id in snap_map and snap_map[snap.snapshot_id] != snap:
+    for snap in recovery.snapshots:
+        if snap_map.get(snap.snapshot_id, snap) != snap:
             raise InvestigationReportError(f"recovery snapshot {snap.snapshot_id!r} disagrees with report")
-    for rel in extra_rels:
-        if rel.relation_id in rel_map and rel_map[rel.relation_id] != rel:
+    for rel in recovery.relations:
+        if rel_map.get(rel.relation_id, rel) != rel:
             raise InvestigationReportError(f"recovery relation {rel.relation_id!r} disagrees with report")
     return scoped
 
@@ -245,6 +244,56 @@ def bridge_recovery_relations(
 # ---------------------------------------------------------------------------
 
 
+def _expected_bare_roles(
+    groups: Sequence[SourceGroup],
+    group_of: Mapping[str, str],
+    relations: Sequence[SourceRelation],
+    anchor_gid: str,
+) -> dict[str, str]:
+    """Mirror I4 analyze_sources' bare-snapshot BFS and dispute resolution."""
+    adj: dict[str, set[str]] = {g.group_id: set() for g in groups}
+    contra: set[frozenset[str]] = set()
+    for r in relations:
+        gl, gr = group_of[r.from_snapshot], group_of[r.to_snapshot]
+        if gl == gr:
+            continue
+        if r.relation == "contradicts":
+            contra.add(frozenset((gl, gr)))
+        elif r.relation == "corroborates" and r.independence == "independent":
+            adj[gl].add(gr)
+            adj[gr].add(gl)
+    reachable, stack = {anchor_gid}, [anchor_gid]
+    while stack:
+        for nxt in adj[stack.pop()]:
+            if nxt not in reachable:
+                reachable.add(nxt)
+                stack.append(nxt)
+    candidates = reachable - {g for g in reachable if frozenset((g, anchor_gid)) in contra}
+    tainted = {g for pair in contra if pair <= candidates for g in pair}
+    corrob = candidates - tainted
+    spillover = {g for pair in contra if pair & corrob for g in pair} - corrob
+    roles = {
+        gid: "corroborating" if gid in corrob else "contradicting" if gid in tainted or gid in spillover else "unknown"
+        for gid in adj
+    }
+    return {g.group_id: roles[g.group_id] for g in groups}
+
+
+def _report_anchor_gid(
+    analysis: RelationAnalysis,
+    snaps: Mapping[str, SourceSnapshot],
+    relations: tuple[SourceRelation, ...],
+) -> str | None:
+    def _choice(g: SourceGroup) -> tuple[tuple[int, int, int], str, str, str, str]:
+        members: list[SourceDescriptor] = [_CachedDescriptor(snapshot=snaps[sid]) for sid in g.snapshot_ids]
+        a = _select_anchor(members, relations).snapshot
+        return (_anchor_tier(_CachedDescriptor(snapshot=a)), a.captured_at, a.snapshot_id, a.snapshot_id, g.group_id)
+
+    if not analysis.groups:
+        return None
+    return min(_choice(g) for g in analysis.groups)[4]
+
+
 def _validate_analysis_scope(
     analysis: RelationAnalysis,
     expected_sids: frozenset[str],
@@ -254,6 +303,7 @@ def _validate_analysis_scope(
     report_groups: Sequence[SourceGroup] = (),
     anchor_sid: str | None = None,
     expected: RelationAnalysis | None = None,
+    snapshot_map: Mapping[str, SourceSnapshot] | None = None,
 ) -> None:
     if not isinstance(analysis, RelationAnalysis):
         raise InvestigationReportError(f"{label} must be a RelationAnalysis")
@@ -263,11 +313,19 @@ def _validate_analysis_scope(
             f"{label} snapshot scope mismatch: covers {len(covered)} snapshots, expected {len(expected_sids)} "
             "(claim-scoped analyses must use analyze_report(report, claim_id=...))"
         )
-    effective = analysis.effective_relations()
-    for rel in effective:
+    group_of = {sid: g.group_id for g in analysis.groups for sid in g.snapshot_ids}
+    req_keys = {(r.from_snapshot, r.to_snapshot, r.relation, r.independence) for r in required_relations}
+    edge_keys: set[tuple[str, str, str, str]] = set()
+    for rel in analysis.effective_relations():
         if rel.from_snapshot not in expected_sids or rel.to_snapshot not in expected_sids:
             raise InvestigationReportError(f"{label} relation {rel.relation_id} has out-of-scope endpoint")
-    edge_keys = {(r.from_snapshot, r.to_snapshot, r.relation, r.independence) for r in effective}
+        key = (rel.from_snapshot, rel.to_snapshot, rel.relation, rel.independence)
+        edge_keys.add(key)
+        if rel.relation_id.startswith("auto-origin-"):
+            if rel.relation != "same_source_group" or rel.independence != "same_entity" or group_of[rel.from_snapshot] != group_of[rel.to_snapshot]:
+                raise InvestigationReportError(f"{label} invalid auto-origin relation {rel.relation_id}")
+        elif key not in req_keys:
+            raise InvestigationReportError(f"{label} stale or undeclared explicit relation {rel.relation_id}")
     for req in required_relations:
         if (req.from_snapshot, req.to_snapshot, req.relation, req.independence) not in edge_keys:
             raise InvestigationReportError(
@@ -290,23 +348,15 @@ def _validate_analysis_scope(
         ):
             raise InvestigationReportError(f"{label} groups/roles or classifications disagree with I4 analysis")
         return
-    # Bare-snapshot scope: corroborating groups form an independent set w.r.t.
-    # contradictions, and any group contradicting a corroborating group is contradicting.
-    role_of = {sid: g.role for g in analysis.groups for sid in g.snapshot_ids}
-    if anchor_sid is not None and role_of.get(anchor_sid) != "corroborating":
-        raise InvestigationReportError(f"{label} anchor group must be corroborating")
-    for rel in required_relations:
-        left, right = role_of[rel.from_snapshot], role_of[rel.to_snapshot]
-        if rel.relation == "contradicts" and (
-            (left == "corroborating" and right != "contradicting")
-            or (right == "corroborating" and left != "contradicting")
-        ):
-            raise InvestigationReportError(f"{label} contradicts edge {rel.relation_id} has inconsistent group roles")
-        if rel.relation == "corroborates" and rel.independence == "independent" and (
-            (left == "corroborating" and right == "unknown")
-            or (right == "corroborating" and left == "unknown")
-        ):
-            raise InvestigationReportError(f"{label} independent edge {rel.relation_id} cannot reach an unknown group")
+    if analysis.groups:
+        gid = (
+            group_of[anchor_sid] if anchor_sid is not None
+            else _report_anchor_gid(analysis, snapshot_map or {}, tuple(required_relations))
+        )
+        assert gid is not None
+        expected_roles = _expected_bare_roles(analysis.groups, group_of, required_relations, gid)
+        if {g.group_id: g.role for g in analysis.groups} != expected_roles:
+            raise InvestigationReportError(f"{label} group roles disagree with bare-snapshot I4 derivation")
 
 
 def _derive_conclusion(
@@ -328,49 +378,27 @@ def _derive_conclusion(
         if claim_status in {"corroborated", "verified", "refuted"}:
             raise InvestigationReportError(f"status {claim_status!r} requires linked sourced evidence (E1+)")
         if has_evidence:
-            return _conc(
-                "Unknown (no captured source)",
-                "Only E0 inference/unresolved markers or unlinked items exist; "
-                "no captured source backs an affirmative conclusion.",
-            )
+            return _conc("Unknown (no captured source)",
+                         "Only E0 inference/unresolved markers or unlinked items exist; no captured source backs an affirmative conclusion.")
         return _conc("Unknown (no evidence)", "No evidence has been collected for this claim; no conclusion is drawn.")
 
     if claim_status == "verified":
         if max_linked_level not in {"E3", "E4"} or contradicting_group_count != 0:
             raise InvestigationReportError("verified conclusion requires linked E3/E4 evidence and zero contradicting groups")
-        return _conc(
-            "Verified",
-            "Confirmed by linked E3/E4 evidence (primary/authoritative snapshot "
-            "or independently reproduced artifact) with no contradictory source groups.",
-        )
+        return _conc("Verified", "Confirmed by linked E3/E4 evidence (primary/authoritative snapshot or independently reproduced artifact) with no contradictory source groups.")
     if claim_status == "corroborated":
         if _LEVEL_RANK.get(max_linked_level, -1) < 2 or independent_group_count < 2 or contradicting_group_count != 0:
             raise InvestigationReportError(
                 "corroborated conclusion requires linked E2+, >=2 independent origin groups, "
-                f"and zero contradicting groups (got level={max_linked_level!r}, "
-                f"independent={independent_group_count}, contradicting={contradicting_group_count})"
+                f"and zero contradicting groups (got level={max_linked_level!r}, independent={independent_group_count}, contradicting={contradicting_group_count})"
             )
-        return _conc(
-            "Corroborated",
-            f"Supported by linked {max_linked_level} evidence across "
-            f"{independent_group_count} independent, non-contradicting source groups.",
-        )
+        return _conc("Corroborated", f"Supported by linked {max_linked_level} evidence across {independent_group_count} independent, non-contradicting source groups.")
     if claim_status == "refuted":
-        return _conc(
-            "Refuted",
-            f"Linked {max_linked_level} sourced evidence refutes the claim; "
-            "corroborating groups below corroborate that refutation against the anchor.",
-        )
+        return _conc("Refuted", f"Linked {max_linked_level} sourced evidence refutes the claim; corroborating groups below corroborate that refutation against the anchor.")
     if claim_status == "unresolved":
-        return _conc(
-            "Unresolved",
-            "No settled conclusion: cited source groups contradict each other or the source could not be recovered.",
-        )
-    return _conc(
-        "Insufficient evidence",
-        f"Highest linked evidence is {max_linked_level or 'none'}; independent "
-        "multi-source corroboration (E2) or primary/reproduced verification (E3/E4) has not been established.",
-    )
+        return _conc("Unresolved", "No settled conclusion: cited source groups contradict each other or the source could not be recovered.")
+    return _conc("Insufficient evidence",
+                 f"Highest linked evidence is {max_linked_level or 'none'}; independent multi-source corroboration (E2) or primary/reproduced verification (E3/E4) has not been established.")
 
 
 def _summarize_failures(failures: Sequence[FailureSummary]) -> str:
@@ -545,15 +573,12 @@ def build_investigation_report(
             continue
         if sid not in descriptor_by_sid:
             descriptor_by_sid[sid] = _as_cached(SourceDescriptor.from_fixture(fx))
-        else:
-            existing = descriptor_by_sid[sid]
-            for field_name, left, right in (
-                ("archived_at", existing.archived_at, fx.archived_at),
-                ("canonical_url", existing.canonical_url, fx.canonical_url),
-                ("category", existing.category, fx.category),
-            ):
-                if left and right and left != right:
-                    raise InvestigationReportError(f"descriptor and fixture disagree on {field_name} for {sid}")
+            continue
+        existing = descriptor_by_sid[sid]
+        for field_name in ("archived_at", "canonical_url", "category"):
+            left, right = getattr(existing, field_name), getattr(fx, field_name)
+            if left and right and left != right:
+                raise InvestigationReportError(f"descriptor and fixture disagree on {field_name} for {sid}")
 
     # Bridge I3 E2 independent groups before running/validating I4 analyses.
     report = bridge_recovery_relations(report, recovery, descriptors=descriptor_by_sid.values())
@@ -566,6 +591,7 @@ def build_investigation_report(
         _validate_analysis_scope(
             relations, all_sids, label="relations", required_relations=report.relations,
             expected=_analyze(report, descriptors=desc_values) if desc_values else None,
+            snapshot_map=report_snaps,
         )
         report_analysis = relations
     report_group_of = {sid: g.group_id for g in report_analysis.groups for sid in g.snapshot_ids}
@@ -588,19 +614,13 @@ def build_investigation_report(
         cited_sids = frozenset(sid for ev in owned for sid in ev.snapshot_ids)
         if cid in provided_claim_rels:
             claim_analysis = provided_claim_rels[cid]
-            anchor_sid = (
-                min(
-                    (report_snaps[sid] for sid in cited_sids),
-                    key=lambda s: (_anchor_tier(SourceDescriptor.from_snapshot(s)), s.captured_at, s.snapshot_id),
-                ).snapshot_id
-                if cited_sids and not desc_values else None
-            )
+            anchor_sid = min(
+                (report_snaps[sid] for sid in cited_sids),
+                key=lambda s: (_anchor_tier(SourceDescriptor.from_snapshot(s)), s.captured_at, s.snapshot_id),
+            ).snapshot_id if cited_sids and not desc_values else None
             _validate_analysis_scope(
                 claim_analysis, cited_sids, label=f"claim_relations[{cid!r}]",
-                required_relations=tuple(
-                    r for r in report.relations
-                    if r.from_snapshot in cited_sids and r.to_snapshot in cited_sids
-                ),
+                required_relations=tuple(r for r in report.relations if r.from_snapshot in cited_sids and r.to_snapshot in cited_sids),
                 report_groups=report_analysis.groups, anchor_sid=anchor_sid,
                 expected=_analyze(report, claim_id=cid, descriptors=desc_values) if desc_values else None,
             )

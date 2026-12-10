@@ -679,9 +679,7 @@ def test_i3_e2_without_corroborates_edge_is_bridged_for_i4() -> None:
 
     doc = build_report_from_recovery(batch, report_id=REPORT_ID, as_of=AS_OF, fixtures=bundle.fixtures)
     claim = _claims_by_id(doc)["c-corrob"]
-    assert claim.status == "corroborated"
-    assert claim.group_summary["independent_group_count"] == 2
-    assert claim.group_summary["contradicting_group_count"] == 0
+    assert (claim.status, claim.group_summary["independent_group_count"], claim.group_summary["contradicting_group_count"]) == ("corroborated", 2, 0)
     assert "across 2 independent, non-contradicting source groups." in claim.conclusion.detail
     assert any(r.relation_id.startswith("rel-i5-e2-") for r in doc.effective_relations)
 
@@ -690,10 +688,9 @@ def test_i3_e2_without_corroborates_edge_is_bridged_for_i4() -> None:
     descs = [SourceDescriptor.from_fixture(f) for f in bundle.fixtures if f.snapshot is not None]
     bridged = bridge_recovery_relations(raw_report, batch, descriptors=descs)
     pre = build_investigation_report(
-        bridged, as_of=AS_OF, recovery=batch,
+        bridged, as_of=AS_OF, recovery=batch, fixtures=bundle.fixtures,
         relations=analyze_report(bridged, descriptors=descs),
         claim_relations={"c-corrob": analyze_report(bridged, claim_id="c-corrob", descriptors=descs)},
-        fixtures=bundle.fixtures,
     )
     assert pre.to_canonical_bytes() == doc.to_canonical_bytes()
 
@@ -830,44 +827,33 @@ def test_recovery_request_snapshot_attempt_and_analysis_scope_cross_checks() -> 
         build_investigation_report(report, as_of=AS_OF, claim_relations={"c-contra": analyze_report(stale_report, claim_id="c-contra")})
     # Out-of-scope endpoint in a supplied report-wide analysis.
     full = analyze_report(report)
-    dangling = replace(full, relations=(*full.relations, SourceRelation(
-        relation_id="rel-out", from_snapshot="snap-live", to_snapshot="snap-outside", relation="contradicts",
-    )))
+    dangling = replace(full, relations=(*full.relations, SourceRelation("rel-out", "snap-live", "snap-outside", "contradicts")))
     with pytest.raises(InvestigationReportError, match="out-of-scope endpoint"):
         build_investigation_report(report, as_of=AS_OF, relations=dangling)
     # Partition mismatch: forged same-origin merge of c-corrob's two independent groups.
     raw_report = _golden_batch(_golden_bundle(with_corrob_edge=False)).to_report(report_id=REPORT_ID, generated_at=AS_OF)
     b_snap, c_snap = (next(s for s in raw_report.snapshots if s.snapshot_id == sid) for sid in ("snap-quote-b", "snap-quote-c"))
-    merged = analyze_sources(
-        (b_snap, c_snap),
-        (SourceRelation("rel-merge", "snap-quote-b", "snap-quote-c", "same_source_group"),),
-    )
+    merged = analyze_sources((b_snap, c_snap), (SourceRelation("auto-origin-merge", "snap-quote-b", "snap-quote-c", "same_source_group", "same_entity"),))
     with pytest.raises(InvestigationReportError, match="origin partition does not equal"):
         build_investigation_report(raw_report, as_of=AS_OF, claim_relations={"c-corrob": merged})
 
 
 def test_large_20x20_report_round_trips_and_same_rung_attempt_order_canonical() -> None:
     snaps = tuple(
-        SourceSnapshot(snapshot_id=f"s-{i:02d}", source_id=f"src-{i:02d}", uri=f"https://s{i}.fixture.invalid/x",
-                       captured_at="2026-10-02T09:00:00Z", content_hash=sha256_digest(str(i).encode()))
+        SourceSnapshot(f"s-{i:02d}", f"src-{i:02d}", f"https://s{i}.fixture.invalid/x", "2026-10-02T09:00:00Z", sha256_digest(str(i).encode()))
         for i in range(20)
     )
     rels = tuple(
-        SourceRelation(relation_id=f"rel-{i:02d}-{j:02d}", from_snapshot=f"s-{i:02d}", to_snapshot=f"s-{j:02d}",
-                       relation="corroborates", independence="independent")
+        SourceRelation(f"rel-{i:02d}-{j:02d}", f"s-{i:02d}", f"s-{j:02d}", "corroborates", "independent")
         for i in range(20) for j in range(i + 1, 20)
     )
     claims, evs = [], []
     for c in range(20):
         eids = tuple(f"ev-{c:02d}-{k:02d}" for k in range(20))
-        claims.append(Claim(claim_id=f"c-{c:02d}", investigation_id="inv-big", text=f"claim {c}", evidence_ids=eids))
-        evs.extend(Evidence(evidence_id=eid, claim_id=f"c-{c:02d}", level="E1", snapshot_ids=(f"s-{k:02d}",)) for k, eid in enumerate(eids))
-    rep = InvestigationReport(
-        report_id="rep-big", investigation_id="inv-big", request=_request(),
-        claims=tuple(claims), evidences=tuple(evs), snapshots=snaps, relations=rels, generated_at=AS_OF,
-    )
-    doc = build_investigation_report(rep, as_of=AS_OF)
-    payload = doc.to_canonical_bytes()
+        claims.append(Claim(f"c-{c:02d}", "inv-big", f"claim {c}", evidence_ids=eids))
+        evs.extend(Evidence(eid, f"c-{c:02d}", "E1", snapshot_ids=(f"s-{k:02d}",)) for k, eid in enumerate(eids))
+    rep = InvestigationReport("rep-big", "inv-big", _request(), tuple(claims), tuple(evs), snaps, rels, generated_at=AS_OF)
+    payload = build_investigation_report(rep, as_of=AS_OF).to_canonical_bytes()
     assert len(payload) > 500_000  # exceeds I1's 50k-node budget, well under 4 MiB
     assert InvestigationReportDocument.from_canonical_bytes(payload).to_canonical_bytes() == payload
 
@@ -884,17 +870,14 @@ def test_claim_relations_include_i4_derived_edges_auto_vs_precomputed() -> None:
     q_snap, _ = _snap("snap-q", "src-q", "secondary", "2026-10-02T10:00:00Z",
                       "verbatim quotation of at least twenty chars.", "https://q.fixture.invalid/a")
     report = InvestigationReport(
-        report_id="rep-dup", investigation_id="inv-dup", request=_request(),
-        claims=(Claim("c-dup", "inv-dup", "t", evidence_ids=("ev-dup",)),),
-        evidences=(Evidence("ev-dup", "c-dup", "E1", snapshot_ids=("snap-p", "snap-q")),),
-        snapshots=(p_snap, q_snap), generated_at=AS_OF,
+        "rep-dup", "inv-dup", _request(), (Claim("c-dup", "inv-dup", "t", evidence_ids=("ev-dup",)),),
+        (Evidence("ev-dup", "c-dup", "E1", snapshot_ids=("snap-p", "snap-q")),), (p_snap, q_snap), generated_at=AS_OF,
     )
     descs = (SourceDescriptor.from_snapshot(p_snap), SourceDescriptor.from_snapshot(q_snap))
     for active_descs in ((), descs):
         auto = build_investigation_report(report, as_of=AS_OF, descriptors=active_descs)
         pre = build_investigation_report(
-            report, as_of=AS_OF, descriptors=active_descs,
-            relations=analyze_report(report, descriptors=active_descs),
+            report, as_of=AS_OF, descriptors=active_descs, relations=analyze_report(report, descriptors=active_descs),
             claim_relations={"c-dup": analyze_report(report, claim_id="c-dup", descriptors=active_descs)},
         )
         assert auto.to_canonical_bytes() == pre.to_canonical_bytes()
@@ -911,15 +894,15 @@ def test_precomputed_analysis_role_tampering_rejected_with_and_without_descripto
         counts = {r: roles.count(r) for r in ("corroborating", "contradicting", "unknown")}
         return replace(
             analysis, groups=tuple(replace(g, role=roles[i]) for i, g in enumerate(analysis.groups)),
-            independent_group_count=counts["corroborating"],
-            contradicting_group_count=counts["contradicting"], unknown_group_count=counts["unknown"],
+            independent_group_count=counts["corroborating"], contradicting_group_count=counts["contradicting"],
+            unknown_group_count=counts["unknown"],
         )
 
     with_descs = analyze_report(report, claim_id="c-contra", descriptors=descs)
     with pytest.raises(InvestigationReportError, match="groups/roles or classifications disagree"):
         build_investigation_report(report, as_of=AS_OF, descriptors=descs, claim_relations={"c-contra": _forge(with_descs, "contradicting", "corroborating")})
     bare = analyze_report(report, claim_id="c-contra")
-    with pytest.raises(InvestigationReportError, match="contradicts edge .* inconsistent group roles"):
+    with pytest.raises(InvestigationReportError, match="group roles disagree with bare-snapshot I4 derivation"):
         build_investigation_report(report, as_of=AS_OF, claim_relations={"c-contra": _forge(bare, "unknown", "corroborating")})
     anchor_sid = next(g.anchor_snapshot_id for g in bare.groups if g.role == "corroborating")
     other_gid = next(g.group_id for g in bare.groups if g.role == "unknown")
@@ -930,7 +913,7 @@ def test_precomputed_analysis_role_tampering_rejected_with_and_without_descripto
             if g.anchor_snapshot_id == anchor_sid or g.group_id == other_gid else g for g in bare.groups
         ),
     )
-    with pytest.raises(InvestigationReportError, match="anchor group must be corroborating"):
+    with pytest.raises(InvestigationReportError, match="group roles disagree with bare-snapshot I4 derivation"):
         build_investigation_report(report, as_of=AS_OF, claim_relations={"c-contra": swapped})
 
 
@@ -961,3 +944,23 @@ def test_mixed_stance_evidence_listed_as_unknown_stance_and_unknown_item() -> No
     assert ev.group_roles == ("contradicting", "corroborating")
     assert ev.stance == "unknown" and "ev-mixed" in contra.unknown_evidence_ids
     assert "mixed_stance" in {u.reason for u in contra.unknowns}
+
+
+def test_stale_bare_precomputed_analysis_after_withdrawing_corroborates_rejected() -> None:
+    old_report = _golden_batch().to_report(report_id=REPORT_ID, generated_at=AS_OF)
+    stale_claim, stale_full = analyze_report(old_report, claim_id="c-corrob"), analyze_report(old_report)
+    new_report = replace(old_report, relations=tuple(r for r in old_report.relations if r.relation_id != "rel-qb-qc"))
+
+    with pytest.raises(InvestigationReportError):
+        build_investigation_report(new_report, as_of=AS_OF)
+    for kwargs in ({"claim_relations": {"c-corrob": stale_claim}}, {"relations": stale_full}):
+        with pytest.raises(InvestigationReportError, match="stale or undeclared explicit relation rel-qb-qc"):
+            build_investigation_report(new_report, as_of=AS_OF, **kwargs)  # type: ignore[arg-type]
+
+    stripped = replace(stale_claim, relations=tuple(r for r in stale_claim.relations if r.relation_id != "rel-qb-qc"))
+    with pytest.raises(InvestigationReportError, match="group roles disagree with bare-snapshot I4 derivation"):
+        build_investigation_report(new_report, as_of=AS_OF, claim_relations={"c-corrob": stripped})
+
+    auto = build_investigation_report(old_report, as_of=AS_OF)
+    pre = build_investigation_report(old_report, as_of=AS_OF, relations=stale_full, claim_relations={"c-corrob": stale_claim})
+    assert pre.to_canonical_bytes() == auto.to_canonical_bytes()
