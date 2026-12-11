@@ -379,25 +379,25 @@ class PgAdminConfigStore:
 
     def __init__(self, connect_factory=None):
         self._connect_factory = connect_factory
-        self._conn: Any = None
-        self._conn_lock = threading.Lock()
 
-    def _connection(self):
-        if self._conn is None:
-            with self._conn_lock:
-                if self._conn is None:
-                    if self._connect_factory is not None:
-                        self._conn = self._connect_factory()
-                    else:
-                        from .pg_connect import connect_from_env
+    def _connect(self):
+        """**每次操作新開連線**（比照 `PostgresLearningEventStore` 慣例）。
 
-                        self._conn = connect_from_env()
-        return self._conn
+        psycopg3 的 `with conn:` 離開時會 commit 後直接 close 連線，且
+        psycopg 連線不可跨執行緒共用（web 是 ThreadingHTTPServer）——
+        cached 連線會在首次操作後作廢，併發請求也會互相干擾。交由呼叫端
+        `with self._connect() as conn:` 逐操作開關。
+        """
+        if self._connect_factory is not None:
+            return self._connect_factory()
+        from .pg_connect import connect_from_env
+
+        return connect_from_env()
 
     def read_config_item(self, *, consistent: bool) -> dict[str, Any] | None:
         """單列讀取。PG MVCC 下永遠一致，`consistent` 僅為介面對齊
         （DynamoDB 的 ConsistentRead 概念）。"""
-        with self._connection() as conn:
+        with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(self._READ_SQL, (ADMIN_CONFIG_SOURCE,))
                 row = cur.fetchone()
@@ -412,7 +412,7 @@ class PgAdminConfigStore:
         version_to = item.get("version")
         payload = {k: v for k, v in item.items() if k != "version"}
         try:
-            with self._connection() as conn:  # with conn = 交易（成 commit、敗 rollback）
+            with self._connect() as conn:  # with conn = 交易（成 commit、敗 rollback）
                 with conn.cursor() as cur:
                     if expected_version == 0:
                         cur.execute(
@@ -435,6 +435,11 @@ class PgAdminConfigStore:
         changes = audit_item.get("changes_json")
         if not isinstance(changes, str):
             changes = json.dumps(changes if changes is not None else [], ensure_ascii=False)
+        user_agent = audit_item.get("user_agent")
+        if user_agent is not None:
+            # 對齊 migration CHECK（length <= 512）：storage 層防禦性截斷，
+            # 超長 UA 不讓整筆審計列被 DB 拒絕（設定已寫入成功的前提下）。
+            user_agent = str(user_agent)[:512]
         params = (
             audit_item.get("coin"),
             audit_item.get("ts"),
@@ -442,14 +447,14 @@ class PgAdminConfigStore:
             changes,
             audit_item.get("version_from"),
             audit_item.get("version_to"),
-            audit_item.get("user_agent"),
+            user_agent,
         )
-        with self._connection() as conn:
+        with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(self._AUDIT_INSERT_SQL, params)
 
     def list_audit_items(self, limit: int) -> list[dict[str, Any]]:
-        with self._connection() as conn:
+        with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(self._AUDIT_LIST_SQL, (limit,))
                 rows = cur.fetchall()
@@ -458,9 +463,14 @@ class PgAdminConfigStore:
             changes = r[3]
             if not isinstance(changes, str):
                 changes = json.dumps(changes if changes is not None else [], ensure_ascii=False)
+            ts_val = r[1]
+            if isinstance(ts_val, datetime):
+                # timestamptz 回傳 datetime；正規化回 ISO 字串與 DynamoDB
+                # 路徑（sk 文字同形）對等。
+                ts_val = ts_val.isoformat()
             items.append(
                 {
-                    "ts": r[1],
+                    "ts": ts_val,
                     "actor": r[2],
                     "changes_json": changes,
                     "version_from": r[4],
@@ -1146,10 +1156,9 @@ def put_config(
     try:
         resolved.append_audit(audit_item)
     except Exception as exc:
-        audit_warning = (
-            "設定已寫入成功，但審計紀錄寫入失敗（journal 已留痕）: "
-            f"{exc}"
-        )
+        # 不回傳原始 DB 例外文字（不暴露內部 table/constraint 名與查詢形狀），
+        # 細節只進 journal（CISO review 發現二）。
+        audit_warning = "設定已寫入成功，但審計紀錄寫入失敗（詳情見伺服器 journal）"
         _log.error("[admin_config] 審計 item 寫入失敗（設定本身已成功）: %s", exc)
 
     new_config = AdminConfig(
