@@ -9,7 +9,6 @@ surface.
 from __future__ import annotations
 
 import errno
-import fcntl
 import hashlib
 import hmac
 import json
@@ -18,6 +17,8 @@ import secrets
 import stat
 from pathlib import Path
 from typing import Any, Mapping
+
+from . import file_locks
 
 PROTECTED_LEDGER_DIRECTORY = Path("/var/lib/trustforge/security-ledger")
 LEDGER_FILENAME = "events.jsonl"
@@ -430,12 +431,12 @@ class AuthenticatedLedger:
         directory_fd = self._open_directory()
         fd = self._open_file(directory_fd)
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH)
+            file_locks.lock(fd, exclusive=False)
             records = self._decode_and_verify(fd)
             self._verify_head(directory_fd, records)
             return records
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            file_locks.unlock(fd)
             os.close(fd)
             os.close(directory_fd)
 
@@ -457,7 +458,7 @@ class AuthenticatedLedger:
         directory_fd = self._open_directory()
         fd = self._open_file(directory_fd)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            file_locks.lock(fd, exclusive=True)
             records = self._decode_and_verify(fd)
             actual_head = records[-1]["event_hash"] if records else GENESIS_HASH
             if expected_head is not None and not hmac.compare_digest(
@@ -499,6 +500,6 @@ class AuthenticatedLedger:
             os.fsync(directory_fd)
             return record
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            file_locks.unlock(fd)
             os.close(fd)
             os.close(directory_fd)

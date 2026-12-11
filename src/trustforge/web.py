@@ -575,7 +575,9 @@ COST_BUDGET_USD = os.getenv("COST_BUDGET_USD")
 # 「python 綁定 127.0.0.1（不對外，前面一定有 nginx）」這個拓樸下才安全
 # （見 `main()`：開啟本旗標會強制把監聽 host 收斂成 127.0.0.1，即使
 # `TRUSTFORGE_BIND_HOST` 設了別的值，避免有心人繞過 nginx 直接對 python
-# 打偽造 header 繞過限流）。
+# 打偽造 header 繞過限流）。唯一例外是無 nginx sidecar 的 Cloud Run 私有
+# API 服務：須同時明確設 `TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS=1` 且由
+# Cloud Run 注入 `K_SERVICE`，才允許在 `TRUST_PROXY=1` 下綁定 `0.0.0.0`。
 TRUST_PROXY = os.getenv("TRUSTFORGE_TRUST_PROXY", "").strip().lower() in (
     "1", "true", "yes", "on",
 )
@@ -9734,6 +9736,43 @@ class Handler(BaseHTTPRequestHandler):
                           "application/json; charset=utf-8", extra_headers={"Allow": "GET"})
 
 
+def _cloud_run_managed_ingress_enabled(environ=None) -> bool:
+    """#1565：顯式 opt-in（預設關）且確實處於 Cloud Run（`K_SERVICE` 非空）。
+
+    僅供無 nginx sidecar 的 Cloud Run 私有 API 服務使用；在本機、EC2 或任何
+    缺少 `K_SERVICE` 的環境設了旗標也無效，維持強制 127.0.0.1 的 fail-closed。
+    """
+    env = os.environ if environ is None else environ
+    return (
+        env.get("TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS", "").strip().lower()
+        in ("1", "true", "yes", "on")
+        and bool(env.get("K_SERVICE", "").strip())
+    )
+
+
+def _resolve_bind_host(*, trust_proxy: bool | None = None, environ=None) -> str:
+    if trust_proxy is None:
+        trust_proxy = TRUST_PROXY
+    env = os.environ if environ is None else environ
+    host = env.get("TRUSTFORGE_BIND_HOST", "0.0.0.0")
+    if trust_proxy and host != "127.0.0.1":
+        if _cloud_run_managed_ingress_enabled(env):
+            logging.info(
+                "Cloud Run managed ingress enabled (K_SERVICE=%s): "
+                "binding %s behind Cloud Run TLS termination",
+                env.get("K_SERVICE", "").strip(),
+                host,
+            )
+            return host
+        logging.warning(
+            "TRUSTFORGE_TRUST_PROXY=1 但 TRUSTFORGE_BIND_HOST=%s 非 127.0.0.1，"
+            "強制改綁 127.0.0.1（信任反代 header 只在 python 不對外時安全）",
+            host,
+        )
+        return "127.0.0.1"
+    return host
+
+
 def main():
     global _ENDPOINT_MANIFEST_BODY
     _ENDPOINT_MANIFEST_BODY = (
@@ -9775,14 +9814,7 @@ def main():
     # 值，也不允許 python 對外直接可連（否則有心人可繞過 nginx 直接對
     # python 打偽造的 X-Real-IP/X-Forwarded-For header，繞過限流）。
     # 預設（TRUST_PROXY 關）沿用舊行為 0.0.0.0，cutover 前不破現有直連部署。
-    host = os.getenv("TRUSTFORGE_BIND_HOST", "0.0.0.0")
-    if TRUST_PROXY and host != "127.0.0.1":
-        logging.warning(
-            "TRUSTFORGE_TRUST_PROXY=1 但 TRUSTFORGE_BIND_HOST=%s 非 127.0.0.1，"
-            "強制改綁 127.0.0.1（信任反代 header 只在 python 不對外時安全）",
-            host,
-        )
-        host = "127.0.0.1"
+    host = _resolve_bind_host()
     # issue #1（CISO High 第二部分）：live token 有設定，但 `TRUST_PROXY`
     # 未開——代表這個 process 沒有可信賴的方式知道自己是不是被 nginx TLS
     # 反代保護在前，可能是直連部署、完全沒有 TLS，live token 有明文 HTTP

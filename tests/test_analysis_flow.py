@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import time
 import sqlite3
-import fcntl
 import threading
 import importlib.util
 import sys
@@ -11,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from trustforge import budget_guard
+from trustforge import file_locks
 from trustforge import analysis_flow as analysis_flow_module
 from trustforge.analysis_flow import (
     AnalysisFlow,
@@ -482,10 +482,10 @@ def test_concurrent_manual_request_is_deduplicated_across_flow_instances(tmp_pat
     collect_started = threading.Event()
     contention_seen = threading.Event()
     release_collect = threading.Event()
-    real_flock = fcntl.flock
-    def observed_flock(fd, operation):
+    real_lock = file_locks.lock
+    def observed_lock(fd, *, exclusive=True, blocking=True):
         try:
-            return real_flock(fd, operation)
+            return real_lock(fd, exclusive=exclusive, blocking=blocking)
         except BlockingIOError:
             contention_seen.set()
             raise
@@ -498,7 +498,7 @@ def test_concurrent_manual_request_is_deduplicated_across_flow_instances(tmp_pat
         return _docs()
 
     monkeypatch.setattr("trustforge.analysis_flow.collect", collect)
-    monkeypatch.setattr("trustforge.analysis_flow.fcntl.flock", observed_flock)
+    monkeypatch.setattr("trustforge.analysis_flow.file_locks.lock", observed_lock)
     path = tmp_path / "flow.sqlite3"
     flows = [AnalysisFlow(path), AnalysisFlow(path)]
     question = "BTC 是否出現新的跨來源分歧？"

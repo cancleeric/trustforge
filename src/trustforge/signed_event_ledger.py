@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
-import grp
 import hashlib
 import json
 import os
@@ -21,12 +19,18 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from trustforge import file_locks
 from trustforge.authenticated_ledger import (
     GENESIS_HASH,
     LedgerError,
     LedgerLimitError,
     NonceAlreadyConsumed,
 )
+
+if os.name == "posix":
+    import grp
+else:  # pragma: no cover - native Windows has no POSIX group database
+    grp = None  # type: ignore[assignment]
 
 SCHEMA = "trustforge.signed-event-ledger/v2"
 HEAD_SCHEMA = "trustforge.signed-event-ledger-head/v2"
@@ -56,6 +60,12 @@ def _write_all(fd: int, data: bytes) -> None:
         if written <= 0:
             raise LedgerError("partial ledger write")
         view = view[written:]
+
+
+def _group_gid(group_name: str) -> int:
+    if grp is None:
+        raise LedgerError("POSIX group lookup is unavailable on this platform")
+    return grp.getgrnam(group_name).gr_gid
 
 
 class SignedEventLedger:
@@ -183,7 +193,7 @@ class SignedEventLedger:
         self.coordination_root.mkdir(mode=self.root_mode, parents=True, exist_ok=True)
         root_info = os.lstat(self.coordination_root)
         root_gid = (
-            grp.getgrnam(self.root_group).gr_gid
+            _group_gid(self.root_group)
             if self.root_group
             else root_info.st_gid
         )
@@ -211,7 +221,7 @@ class SignedEventLedger:
         self.directory.mkdir(mode=self.directory_mode, parents=True, exist_ok=True)
         info = os.lstat(self.directory)
         directory_gid = (
-            grp.getgrnam(self.directory_group).gr_gid
+            _group_gid(self.directory_group)
             if self.directory_group
             else info.st_gid
         )
@@ -272,7 +282,7 @@ class SignedEventLedger:
                 os.fchmod(fd, self.coordination_lock_mode)
             info = os.fstat(fd)
             expected_gid = (
-                grp.getgrnam(self.coordination_lock_group).gr_gid
+                _group_gid(self.coordination_lock_group)
                 if self.coordination_lock_group
                 else info.st_gid
             )
@@ -285,13 +295,13 @@ class SignedEventLedger:
                 or info.st_dev != parent_info.st_dev
             ):
                 raise LedgerError("coordination lock metadata is unsafe")
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            file_locks.lock(fd, exclusive=True)
             held[key] = {"depth": 1, "fd": fd}
             yield
         finally:
             state = held.pop(key, None)
             if state is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                file_locks.unlock(fd)
             os.close(fd)
 
     @property
@@ -303,7 +313,7 @@ class SignedEventLedger:
 
     def _set_created_file_group(self, fd: int) -> None:
         if self.directory_group:
-            os.fchown(fd, -1, grp.getgrnam(self.directory_group).gr_gid)
+            os.fchown(fd, -1, _group_gid(self.directory_group))
 
     def _write_bootstrap(self) -> None:
         assert self._private_key is not None
@@ -355,7 +365,7 @@ class SignedEventLedger:
             or info.st_uid != self.directory_owner_uid
             or info.st_gid
             != (
-                grp.getgrnam(self.directory_group).gr_gid
+                _group_gid(self.directory_group)
                 if self.directory_group
                 else info.st_gid
             )
@@ -472,7 +482,7 @@ class SignedEventLedger:
                     or info.st_uid != self.directory_owner_uid
                     or info.st_gid
                     != (
-                        grp.getgrnam(self.directory_group).gr_gid
+                        _group_gid(self.directory_group)
                         if self.directory_group
                         else info.st_gid
                     )
@@ -530,7 +540,7 @@ class SignedEventLedger:
         )
         info = os.fstat(fd)
         expected_gid = (
-            grp.getgrnam(self.directory_group).gr_gid
+            _group_gid(self.directory_group)
             if self.directory_group
             else info.st_gid
         )
@@ -575,7 +585,7 @@ class SignedEventLedger:
             or info.st_uid != self.directory_owner_uid
             or info.st_gid
             != (
-                grp.getgrnam(self.directory_group).gr_gid
+                _group_gid(self.directory_group)
                 if self.directory_group
                 else info.st_gid
             )
@@ -697,7 +707,7 @@ class SignedEventLedger:
             or info.st_uid != self.directory_owner_uid
             or info.st_gid
             != (
-                grp.getgrnam(self.directory_group).gr_gid
+                _group_gid(self.directory_group)
                 if self.directory_group
                 else info.st_gid
             )
@@ -792,12 +802,12 @@ class SignedEventLedger:
                 raise LedgerError("ledger events are missing")
             return []
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH)
+            file_locks.lock(fd, exclusive=False)
             records = self._decode(fd)
             self._verify_head(records)
             return records
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            file_locks.unlock(fd)
             os.close(fd)
             os.close(directory_fd)
 
@@ -827,7 +837,7 @@ class SignedEventLedger:
         directory_fd = self._open_directory()
         fd = self._open_file(directory_fd, "events.jsonl", create=True)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            file_locks.lock(fd, exclusive=True)
             records = self._decode(fd)
             actual_head = records[-1]["event_hash"] if records else GENESIS_HASH
             if expected_head is not None and expected_head != actual_head:
@@ -864,6 +874,6 @@ class SignedEventLedger:
             os.fsync(directory_fd)
             return record
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            file_locks.unlock(fd)
             os.close(fd)
             os.close(directory_fd)

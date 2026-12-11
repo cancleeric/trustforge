@@ -9,7 +9,6 @@ worker.  Interrupted packages are safely restarted from their immutable snapshot
 from __future__ import annotations
 
 import dataclasses
-import fcntl
 import hashlib
 import inspect
 import itertools
@@ -21,6 +20,7 @@ import queue
 import re
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from . import budget_guard
+from . import file_locks
 from .agent.narrative_locale import DEFAULT_LOCALE as DEFAULT_NARRATIVE_LOCALE
 from .agent.narrative_locale import normalize_locale
 from .agent.orchestrator import build_report
@@ -228,29 +229,68 @@ def _formal_projection_ids(
     return f"question-{question_digest[:20]}", job_id, f"result-{job_id}"
 
 
+def _open_windows_manual_lock(lock_dir: Path, digest: str) -> int:
+    """Open a manual dedup lock on Windows without dir_fd/O_NOFOLLOW.
+
+    Rejects symlinks/junctions/reparse points on the lock directory and its
+    ancestors, then verifies the opened descriptor identity and resolved path
+    after ``os.open`` to narrow the check-then-open race.
+    """
+    if file_locks.has_reparse_ancestor(lock_dir):
+        raise PermissionError("manual analysis lock directory must not be a reparse point")
+    parent_dir = lock_dir.parent.resolve(strict=True)
+    resolved_dir = lock_dir.resolve(strict=True)
+    if resolved_dir.parent != parent_dir:
+        raise PermissionError("manual analysis lock directory escapes its parent")
+    lock_path = lock_dir / f"{digest}.lock"
+    if file_locks.is_reparse_point(lock_path):
+        raise PermissionError("manual analysis lock file must not be a reparse point")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        opened = os.fstat(fd)
+        current = os.stat(lock_path, follow_symlinks=False)
+        if (
+            file_locks.is_reparse_point(lock_path)
+            or not stat.S_ISREG(opened.st_mode)
+            or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+            or lock_path.resolve(strict=True).parent != resolved_dir
+        ):
+            raise PermissionError("manual analysis lock file changed during open")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 @contextmanager
 def _manual_dedup_lock(db_path: Path, canonical_key: str):
     lock_dir = db_path.parent / ".manual-locks"
     lock_dir.mkdir(mode=0o700, exist_ok=True)
     digest = hashlib.sha256(canonical_key.encode()).hexdigest()
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    dir_fd = os.open(lock_dir, dir_flags)
     fd = -1
+    dir_fd = -1
+    acquired = False
     try:
-        directory = os.fstat(dir_fd)
-        if directory.st_uid != os.getuid():
-            raise PermissionError("manual analysis lock directory has an unexpected owner")
-        os.fchmod(dir_fd, 0o700)
-        file_flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
-        fd = os.open(f"{digest}.lock", file_flags, 0o600, dir_fd=dir_fd)
-        lock_file = os.fstat(fd)
-        if lock_file.st_uid != os.getuid():
-            raise PermissionError("manual analysis lock file has an unexpected owner")
-        os.fchmod(fd, 0o600)
+        if os.name == "posix":
+            dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            dir_fd = os.open(lock_dir, dir_flags)
+            directory = os.fstat(dir_fd)
+            if directory.st_uid != os.getuid():
+                raise PermissionError("manual analysis lock directory has an unexpected owner")
+            os.fchmod(dir_fd, 0o700)
+            file_flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = os.open(f"{digest}.lock", file_flags, 0o600, dir_fd=dir_fd)
+            lock_file = os.fstat(fd)
+            if lock_file.st_uid != os.getuid():
+                raise PermissionError("manual analysis lock file has an unexpected owner")
+            os.fchmod(fd, 0o600)
+        else:
+            fd = _open_windows_manual_lock(lock_dir, digest)
         deadline = time.monotonic() + MANUAL_LOCK_TIMEOUT_SEC
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_locks.lock(fd, exclusive=True, blocking=False)
+                acquired = True
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -260,10 +300,12 @@ def _manual_dedup_lock(db_path: Path, canonical_key: str):
     finally:
         if fd >= 0:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if acquired:
+                    file_locks.unlock(fd)
             finally:
                 os.close(fd)
-        os.close(dir_fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
 
 
 def _question_terms(value: str) -> set[str]:
@@ -4372,6 +4414,23 @@ class AnalysisFlow:
                 continue
             jobs.extend(self.enqueue_matrix(snapshot_id))
         return jobs
+
+    def drain_status(self) -> dict[str, int | float | None]:
+        """Return read-only unfinished work counts for a bounded one-shot drain."""
+        conn = self._conn()
+        pending_jobs = int(conn.execute(
+            "SELECT count(*) FROM analysis_jobs WHERE state IN ('queued','running')"
+        ).fetchone()[0])
+        retry_row = conn.execute(
+            "SELECT count(*), min(next_retry_at) FROM analysis_retry_queue"
+        ).fetchone()
+        return {
+            "pending_jobs": pending_jobs,
+            "retry_queued": int(retry_row[0] or 0),
+            "unfinished_tasks": sum(q.unfinished_tasks for q in self._queues.values()),
+            "live_timers": sum(1 for timer in self._timers if timer.is_alive()),
+            "next_retry_at": float(retry_row[1]) if retry_row[1] is not None else None,
+        }
 
     def join(self) -> None:
         for stage in STAGES: self._queues[stage].join()

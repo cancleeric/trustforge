@@ -10,7 +10,6 @@ with lease TTL/heartbeat and a fresh ``attempt_id`` per attempt.  Once dispatche
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import math
@@ -23,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Protocol, runtime_checkable
 
+from . import file_locks
 from .safe_fs import SafePathError, read_regular_file, write_atomic
 
 
@@ -290,13 +290,17 @@ class JsonDualAssetIdempotencyStore:
             )
         except OSError as exc:
             raise DualAssetIdempotencyUnavailable("cannot open idempotency lock") from exc
+        acquired = False
         try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            file_locks.lock(fd, exclusive=True)
+            acquired = True
             yield
         finally:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if acquired:
+                    file_locks.unlock(fd)
             finally:
                 os.close(fd)
 

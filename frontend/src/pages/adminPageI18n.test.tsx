@@ -5,7 +5,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { HermesI18nProvider, useHermesI18n } from '../hermes/hermesI18n'
 import AdminPage from './AdminPage'
 import type { AdminConfigData } from '../lib/types'
-import { getAdminConfig, putAdminConfig } from '../lib/endpoints'
+import {
+  getAdminConfig,
+  getCmcCredentialStatus,
+  getWhaleAlertCredentialStatus,
+  putAdminConfig,
+  updateCmcCredential,
+  updateWhaleAlertCredential,
+} from '../lib/endpoints'
 
 vi.mock('../lib/adminConsole', async () => {
   const actual = await vi.importActual<typeof import('../lib/adminConsole')>('../lib/adminConsole')
@@ -78,7 +85,54 @@ describe('AdminPage i18n', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(getAdminConfig).mockResolvedValue({ ok: true, data: makeBaseConfig() })
+    vi.mocked(getWhaleAlertCredentialStatus).mockResolvedValue({
+      ok: true,
+      data: { configured: false, source: 'unconfigured', last_verified_at: null },
+    })
+    vi.mocked(getCmcCredentialStatus).mockResolvedValue({
+      ok: true,
+      data: { configured: false, source: 'unconfigured', last_verified_at: null },
+    })
     document.cookie = 'trustforge_hermes_locale=; Max-Age=0'
+  })
+
+  it('renders postgres credential source and enables Test/Clear actions for Whale Alert and CMC', async () => {
+    vi.mocked(getWhaleAlertCredentialStatus).mockResolvedValue({
+      ok: true,
+      data: { configured: true, source: 'postgres', last_verified_at: null },
+    })
+    vi.mocked(getCmcCredentialStatus).mockResolvedValue({
+      ok: true,
+      data: { configured: true, source: 'postgres', last_verified_at: null },
+    })
+    vi.mocked(updateWhaleAlertCredential).mockResolvedValue({
+      ok: true,
+      data: { configured: true, source: 'postgres', last_verified_at: '2026-12-11T00:00:00Z' },
+    })
+    vi.mocked(updateCmcCredential).mockResolvedValue({
+      ok: true,
+      data: { configured: true, source: 'postgres', last_verified_at: '2026-12-11T00:00:00Z' },
+    })
+
+    render(<HermesI18nProvider><AdminPage /></HermesI18nProvider>)
+
+    await waitFor(() => expect(screen.getAllByText(/postgres/)).toHaveLength(2))
+    expect(screen.queryByText('parse_error')).not.toBeInTheDocument()
+    const testButtons = screen.getAllByRole('button', { name: '測試連線' })
+    const clearButtons = screen.getAllByRole('button', { name: '清除' })
+    expect(testButtons).toHaveLength(2)
+    for (const button of [...testButtons, ...clearButtons]) {
+      expect(button).toBeEnabled()
+    }
+
+    fireEvent.click(testButtons[0])
+    await waitFor(() =>
+      expect(updateWhaleAlertCredential).toHaveBeenCalledWith('test-token', 'test', ''),
+    )
+    fireEvent.click(testButtons[1])
+    await waitFor(() =>
+      expect(updateCmcCredential).toHaveBeenCalledWith('test-token', 'test', ''),
+    )
   })
 
   it('renders admin console strings in zh-TW then switches to English on the same DOM', async () => {

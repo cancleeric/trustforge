@@ -75,13 +75,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
 
+from .. import file_locks
 from ..data_contracts import DOCUMENT_SCHEMA_VERSION
 from .base import Document, Source
-
-try:
-    import fcntl
-except ModuleNotFoundError:  # pragma: no cover - exercised via Windows import tests.
-    fcntl = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # 路徑（JSON fallback backend 用）：可用 env 覆寫，預設放 out/（.gitignore 已
@@ -342,7 +338,7 @@ TRUST_SNAPSHOT_HISTORY_TTL_SECONDS = 90 * 24 * 60 * 60  # 90 天
 # `JsonlSchedulerRunLog._update_pointers_locked` 既有的 compare-and-set 慣例
 # （同一顆 repo 內已有先例，非本次新發明）：DynamoDB 用條件式 `PutItem`
 # （`ConditionExpression`）在伺服器端把「比較＋覆寫」合成單一原子操作；本地
-# JSON 用 `fcntl.flock` 包住整段「讀→比較→寫」臨界區，跨行程/跨執行緒序列化。
+# JSON 用 `file_locks` 包住整段「讀→比較→寫」臨界區，跨行程/跨執行緒序列化。
 
 
 def snapshot_history_date(fetched_at: float) -> str:
@@ -493,7 +489,7 @@ class CacheBackend(ABC):
         ⚠️ 這是**未優化/非原子的參考實作**（get → 比較 → set，中間有
         race window）——只給沒有專用原子 compare-and-set 能力的假想 backend
         當退路用。兩個實際 backend（`JsonCacheBackend`／`DynamoDBCache`）都
-        **必須 override** 成真正原子的操作（`fcntl.flock` 包住臨界區／
+        **必須 override** 成真正原子的操作（`file_locks` 包住臨界區／
         DynamoDB 條件式 `PutItem`），不可讓兩個重疊排程的讀-比較-寫序列
         彼此打斷（同 `scheduler_log.py` 兩個子類別各自 override `latest()`/
         `recent()` 的既有教訓）。"""
@@ -566,7 +562,7 @@ class JsonCacheBackend(CacheBackend):
     @property
     def _lock_path(self) -> Path:
         """跟 `self.path` 同目錄的鎖檔（比照 `scheduler_log.py
-        ::JsonlSchedulerRunLog._latest_lock_path` 慣例，`fcntl.flock` 用）。
+        ::JsonlSchedulerRunLog._latest_lock_path` 慣例，`file_locks` 用）。
 
         codex HIGH（PR #59 review 第二輪）：**所有**會整檔 read-modify-write
         `self.path` 的 mutation（`set()`／`set_if_newer()`，未來若加
@@ -584,29 +580,21 @@ class JsonCacheBackend(CacheBackend):
 
     @contextmanager
     def _locked_for_write(self):
-        """Serialize JSON read-modify-write on platforms with and without fcntl."""
+        """Serialize JSON read-modify-write across threads and processes."""
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._write_lock:
-            if fcntl is None:
+        with self._write_lock, open(self._lock_path, "a+", encoding="utf-8") as lock_file:
+            with file_locks.locked(lock_file, exclusive=True):
                 yield
-                return
-
-            with open(self._lock_path, "a+", encoding="utf-8") as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def _set_unlocked(
         self, key: str, docs: list[dict[str, Any]], fetched_at: float,
         ttl_seconds: float | None = None,  # noqa: ARG002 — 本地 backend 不需要，見介面 docstring
     ) -> None:
         """`set()` 的核心 read-modify-write 邏輯，**假設呼叫端已經持有
-        `_lock_path` 的 flock**——只給 `set()`/`set_if_newer()` 兩個公開方法
+        `_lock_path` 的檔案鎖**——只給 `set()`/`set_if_newer()` 兩個公開方法
         在各自的鎖臨界區內呼叫，避免 `set_if_newer()` 呼叫 `self.set()` 時
-        對同一把鎖再巢狀 `open()`/`flock()` 一次（語意上容易搞混，直接用
-        不拿鎖的內部版本更清楚，不依賴 flock 對同執行緒重入的細節）。"""
+        對同一把鎖再巢狀 `open()`/lock 一次（語意上容易搞混，直接用
+        不拿鎖的內部版本更清楚，不依賴鎖對同執行緒重入的細節）。"""
         # Copy-on-write: `_load()` may return the shared read snapshot.  Mutating it
         # before `os.replace()` succeeds would expose data that is not on disk yet.
         data = dict(self._load())
@@ -630,7 +618,7 @@ class JsonCacheBackend(CacheBackend):
         self, key: str, docs: list[dict[str, Any]], fetched_at: float,
         ttl_seconds: float | None = None,
     ) -> None:
-        """公開介面：**先拿 `_lock_path` 的 flock，再做 read-modify-write**
+        """公開介面：**先拿 `_lock_path` 的檔案鎖，再做 read-modify-write**
         （見 `_lock_path` docstring 的 lost-update 說明）——跟
         `set_if_newer()` 共用同一把鎖，兩者交錯呼叫時彼此序列化，任一方都
         不會拿著對方寫入前的舊資料整檔覆寫回去。"""

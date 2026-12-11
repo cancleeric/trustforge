@@ -21,6 +21,7 @@ mock 慣例；不引入 moto 或任何新測試依賴）。驗證：
 """
 from __future__ import annotations
 
+import builtins
 import importlib.util
 import json
 import os
@@ -167,7 +168,28 @@ def test_json_backend_survives_corrupt_file(tmp_path):
 
 
 def test_json_backend_works_without_fcntl(monkeypatch, tmp_path):
-    monkeypatch.setattr(cache_mod, "fcntl", None)
+    real_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        if name == "fcntl":
+            raise ModuleNotFoundError("No module named 'fcntl'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    lock_calls = []
+    real_lock = cache_mod.file_locks.lock
+    real_unlock = cache_mod.file_locks.unlock
+
+    def recording_lock(file_obj, **kwargs):
+        lock_calls.append("lock")
+        return real_lock(file_obj, **kwargs)
+
+    def recording_unlock(file_obj):
+        lock_calls.append("unlock")
+        return real_unlock(file_obj)
+
+    monkeypatch.setattr(cache_mod.file_locks, "lock", recording_lock)
+    monkeypatch.setattr(cache_mod.file_locks, "unlock", recording_unlock)
     backend = JsonCacheBackend(tmp_path / "cache.json")
 
     backend.set("k", [{"id": "1"}], fetched_at=1.0)
@@ -176,6 +198,7 @@ def test_json_backend_works_without_fcntl(monkeypatch, tmp_path):
     assert backend.set_if_newer("k", [{"id": "old"}], fetched_at=0.5) is False
     assert backend.set_if_newer("k", [{"id": "2"}], fetched_at=2.0) is True
     assert backend.get("k") == {"docs": [{"id": "2"}], "fetched_at": 2.0}
+    assert lock_calls == ["lock", "unlock", "lock", "unlock", "lock", "unlock"]
 
 
 def test_get_cache_backend_reads_env(monkeypatch, tmp_path):

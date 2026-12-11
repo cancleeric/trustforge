@@ -8,6 +8,7 @@ runtime identity contract. Used by the full-app postgres storage backends
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable
 
@@ -20,15 +21,21 @@ def _read_password(password_file: str) -> str:
 
 
 def connection_params_from_env(
-    *, dbname: str = "trustforge_db", user: str = "trustforge_app",
+    *,
+    dbname: str = "trustforge_db",
+    user: str = "trustforge_app",
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     """Build psycopg connect kwargs from the deployment env contract.
 
-    Raises RuntimeError if the required configuration is absent or invalid.
+    ``env`` defaults to ``os.environ`` (backward compatible); callers passing an
+    explicit mapping never fall back to ambient process variables. Raises
+    RuntimeError if the required configuration is absent or invalid.
     """
-    password_file = os.environ.get("TRUSTFORGE_DATABASE_PASSWORD_FILE", "")
-    host = os.environ.get("TRUSTFORGE_DATABASE_HOST", "")
-    port = os.environ.get("TRUSTFORGE_DATABASE_PORT", "5432")
+    source = os.environ if env is None else env
+    password_file = source.get("TRUSTFORGE_DATABASE_PASSWORD_FILE", "")
+    host = source.get("TRUSTFORGE_DATABASE_HOST", "")
+    port = source.get("TRUSTFORGE_DATABASE_PORT", "5432")
     if not password_file or not host:
         raise RuntimeError("PostgreSQL configuration is required")
     try:
