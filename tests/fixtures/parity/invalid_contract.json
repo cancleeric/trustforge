@@ -1,6 +1,6 @@
 {
   "case_id": "invalid_contract",
-  "commit": "6dbf60487c88d4f108776842539693db3fafab0b",
+  "commit": "ae7dbacb266ddbe0e3838ce9f0b39e567c093ba9",
   "description": "Invalid input — NaN pit_epoch should raise",
   "expected_kernel_output": null,
   "expected_legacy_brief": null,
@@ -15,7 +15,7 @@
           "meta": {},
           "source": "Reuters",
           "text": "BTC news",
-          "timestamp": 0.0,
+          "timestamp": 900.0,
           "url": ""
         },
         "id": "c1",

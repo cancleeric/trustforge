@@ -10,13 +10,29 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
+
+from agent_platform_kit.skill import SkillCatalog, SkillFamilySpec
 
 from .skill_changes import active_revision, default_log_path
 
 SKILL_FAMILIES = frozenset({"source", "analysis", "report", "evaluation", "improvement"})
 FORBIDDEN_FAMILIES = frozenset({"deploy", "core", "security", "cost"})
 FORBIDDEN_KEYS = frozenset({"trust_weights", "core", "time_boundary", "evidence_binding", "security", "cost", "deploy"})
+
+
+def _validate_family_artifact(value: Mapping[str, Any]) -> None:
+    if not isinstance(value.get("rules"), list) or not value["rules"]:
+        raise ValueError("skill artifact needs non-empty rules")
+    if set(value) & FORBIDDEN_KEYS:
+        raise ValueError("outer skills may not override deterministic core controls")
+
+
+# Application-owned family catalog injected into the generic kit registry (#1447).
+TRUSTFORGE_SKILL_CATALOG = SkillCatalog(
+    SkillFamilySpec(name=family, validator=_validate_family_artifact)
+    for family in sorted(SKILL_FAMILIES)
+)
 
 
 def _home() -> Path:
@@ -52,17 +68,11 @@ def validate_artifact(value: dict[str, Any]) -> None:
             f"family '{family}' is archived/forbidden and cannot be executed; "
             f"forbidden families: {sorted(FORBIDDEN_FAMILIES)}"
         )
-    if family not in SKILL_FAMILIES:
-        raise ValueError(f"unsupported skill family: {family!r}")
-    if not isinstance(value.get("rules"), list) or not value["rules"]:
-        raise ValueError("skill artifact needs non-empty rules")
-    if set(value) & FORBIDDEN_KEYS:
-        raise ValueError("outer skills may not override deterministic core controls")
+    TRUSTFORGE_SKILL_CATALOG.validate_artifact(value)
 
 
 def skill_id_for(family: str) -> str:
-    if family not in SKILL_FAMILIES:
-        raise ValueError(f"unsupported skill family: {family!r}")
+    TRUSTFORGE_SKILL_CATALOG.spec(family)
     return f"outer-{family}"
 
 

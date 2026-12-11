@@ -748,6 +748,18 @@ _PROJECTIONS = {
 _ADMIN_PROJECTION = ("hermes_autonomy_enabled", "version", "updated_at")
 
 
+def _admin_config_backend() -> str:
+    """#1577：與 `admin_config._default_store()` 相同的後端選擇常數。
+
+    刻意複製而非 import——hermes_audit 是低階證據蒐集器，不依賴儲存層
+    （避免循環依賴與稽核攻擊面擴大）；兩處皆只讀同一 env、同一 normalize。
+    """
+    return (
+        os.getenv("TRUSTFORGE_ADMIN_CONFIG_BACKEND", "dynamodb").strip().lower()
+        or "dynamodb"
+    )
+
+
 def _projection(names: tuple[str, ...]) -> tuple[str, dict[str, str]]:
     """Alias every projected attribute so DynamoDB reserved words never reach the wire.
 
@@ -939,6 +951,27 @@ class DynamoAuditReader:
         binding: TableBinding,
         requests_used: int,
     ) -> tuple[TableAudit, list[Mapping[str, Any]], EvidenceRef, str | None]:
+        # #1577：admin 設定後端切 PostgreSQL 時，DynamoDB 的 __admin_config__
+        # item 不再是 data-plane 真相（凍結在 cutover 前最後一筆，或根本不存在）。
+        # 簽名證據禁止把過期狀態當現狀背書（對抗審 P1，雙審 YES+YES CONFIRMED）：
+        # 明確 skip 並留 backend-mismatch warning——bundle 有聲降級，而非靜默
+        # 簽發「當下真相」的誤導性 attestation。warning 會觸發 collector-warning
+        # blocker，驗證端可見差異。
+        if binding.table_type == "admin-config" and _admin_config_backend() == "postgres":
+            warning = "admin-config-backend-mismatch"
+            ref = EvidenceRef(
+                "dynamodb-read-v1",
+                _utc_now(),
+                "admin-config-skipped-postgres-backend",
+                False,
+                sha256_digest({"warning": warning}),
+            )
+            return (
+                TableAudit(binding.table_type, AuditStatus.INSUFFICIENT_EVIDENCE, 0, 0, 0, False, ControlState.UNKNOWN),
+                [],
+                ref,
+                warning,
+            )
         budget = self._limits.read_budgets["dynamodb"]
         requests = requests_used
         ttl_status = ControlState.UNKNOWN

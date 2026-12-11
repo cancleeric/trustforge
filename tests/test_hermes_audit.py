@@ -1334,3 +1334,46 @@ def test_config_schema_drift_is_integrity_failure() -> None:
     clients, _, _ = _clients(snapshot=snapshot)
     bundle = run_audit(TARGET, clients)
     assert bundle.overall_status is AuditStatus.INTEGRITY_FAILURE
+
+
+def test_admin_config_evidence_skipped_with_warning_when_backend_is_postgres(
+    monkeypatch,
+) -> None:
+    """#1577 對抗審 P1（雙審 CONFIRMED）：postgres 後端時，admin-config 證據
+    明確 skip——DynamoDB 的 __admin_config__ 快照禁止被簽名 bundle 當成
+    當下 data-plane 真相背書。DynamoDB 完全不該被讀。"""
+    monkeypatch.setenv("TRUSTFORGE_ADMIN_CONFIG_BACKEND", "postgres")
+    database = FakeDynamo(admin_enabled=True)  # 凍結 item 存在也不許背書
+    clients, _, dynamo = _clients(dynamo=database)
+    bundle = run_audit(TARGET, clients, sleep=lambda _: None)
+    admin = next(
+        item for item in bundle.data_plane.table_audits
+        if item.table_type == "admin-config"
+    )
+    assert admin.status is AuditStatus.INSUFFICIENT_EVIDENCE
+    assert "admin-config-backend-mismatch" in bundle.warnings
+    assert "collector-warning" in bundle.blockers
+    assert not any(
+        kwargs["TableName"] == "trustforge-connector-cache" and op == "get_item"
+        for op, kwargs in dynamo.calls
+    )
+
+
+def test_admin_config_evidence_reads_dynamodb_when_backend_is_dynamodb(
+    monkeypatch,
+) -> None:
+    """對照組：預設 dynamodb 後端維持既有行為（讀 __admin_config__ 並 COMPLETE）。"""
+    monkeypatch.delenv("TRUSTFORGE_ADMIN_CONFIG_BACKEND", raising=False)
+    database = FakeDynamo(admin_enabled=True)
+    clients, _, dynamo = _clients(dynamo=database)
+    bundle = run_audit(TARGET, clients, sleep=lambda _: None)
+    admin = next(
+        item for item in bundle.data_plane.table_audits
+        if item.table_type == "admin-config"
+    )
+    assert admin.status is AuditStatus.COMPLETE
+    assert "admin-config-backend-mismatch" not in bundle.warnings
+    assert any(
+        kwargs["TableName"] == "trustforge-connector-cache" and op == "get_item"
+        for op, kwargs in dynamo.calls
+    )

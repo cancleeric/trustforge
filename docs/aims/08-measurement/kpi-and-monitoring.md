@@ -1,5 +1,8 @@
 # AIMS 量測與監測草案
 
+> **Status: superseded (2026-12-09, #1245).** Controlled copy: `docs/aims/08-measurement/kpi-and-monitoring-register.md (AIMS-MEASURE-KPI-001)`. This file is retained for history only; do not update or cite it as current.
+
+
 | 欄位 | 值 |
 |---|---|
 | 文件 ID | AIMS-MEASURE-001 |

@@ -33,8 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 from urllib.parse import urlparse
 
-import fcntl
-
+from trustforge import file_locks
 from trustforge.agent.shadow_contracts import (
     CONTRACT_VERSION,
     ShadowAggregate,
@@ -568,7 +567,7 @@ class ShadowEvidenceStore:
                 deadline = time.monotonic() + self.busy_timeout_ms / 1000
                 while True:
                     try:
-                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        file_locks.lock(descriptor, exclusive=True, blocking=False)
                         break
                     except BlockingIOError as exc:
                         if time.monotonic() >= deadline:
@@ -579,7 +578,7 @@ class ShadowEvidenceStore:
                 try:
                     yield
                 finally:
-                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                    file_locks.unlock(descriptor)
             except OSError as exc:
                 raise ShadowEvidenceStoreError("shadow database process lock failed") from exc
 

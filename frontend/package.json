@@ -1,7 +1,7 @@
 {
   "name": "frontend",
   "private": true,
-  "version": "0.27.53",
+  "version": "0.29.2",
   "engines": {
     "node": ">=20.12"
   },
@@ -11,7 +11,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "node --test scripts/gcp-server.test.mjs && NODE_ENV=development vitest run",
+    "test": "node --test scripts/gcp-server.test.mjs scripts/gcp-full-server.test.mjs && NODE_ENV=development vitest run",
     "setup:mobile-geometry": "playwright install chromium",
     "test:mobile-geometry": "node scripts/verify-mobile-geometry.mjs",
     "test:intrinsic-eye": "node scripts/verify-asset-intrinsic-eye.mjs",

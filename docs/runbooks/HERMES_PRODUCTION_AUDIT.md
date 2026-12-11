@@ -1,5 +1,8 @@
 # Hermes production audit runbook
 
+> ⛔ **RETIRED — AWS-ERA RUNBOOK (2026-12-09, #1488)**: This audit runbook targets the retired AWS EC2 / SSM / DynamoDB / systemd production (`hermes-cycle.service`). TrustForge no longer uses AWS and the old EC2 host is not a rollback target. **Do not run against current production.** Current GCP architecture: [`../architecture/PRODUCTION-ARCHITECTURE-GCP.md`](../architecture/PRODUCTION-ARCHITECTURE-GCP.md).
+
+
 ## Purpose and safety boundary
 
 `hermes_production_audit.py` is a bounded Phase 0 evidence collector. It is not

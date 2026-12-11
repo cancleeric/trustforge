@@ -126,3 +126,29 @@ Neutral and abstain outcomes retain realized diagnostics but are excluded from
 directional confidence calibration.
 This migration is required for Issue #507 and does not claim the Issue #508
 dataset-manifest milestone is complete.
+
+## Production scheduler boundary (Issue #1115)
+
+`trustforge.delayed_outcome_runner` and `scripts/run_delayed_outcomes.py` provide
+the one-shot GCP Cloud Run Job orchestration contract on top of the same #501
+time, cutoff, Decimal34, and seven-key identity rules. They are separate from
+the fixture-only ledger above:
+
+- Dual fail-closed flags (`TRUSTFORGE_THREE_TRACK_LEARNING_ENABLED` and
+  `TRUSTFORGE_DELAYED_OUTCOMES_ENABLED`) gate all work; disabled runs perform
+  zero DB or network I/O.
+- Production inputs enter only through `MarketDataAuthorityPort` (PIT-safe
+  venue calendar and split-adjusted official closes). Fixture/synthetic
+  registries, calendar IDs, and provider lineage are rejected, and an
+  unconfigured authority exits non-zero with `authority_unconfigured`.
+- `PostgresDelayedOutcomeStore` is DML-only against the CDO-provisioned
+  `trustforge.learning_events` table (`PRIMARY KEY (identity)`, `UNIQUE
+  (logical_key, revision)`). Unchanged observations are idempotent no-ops;
+  `as_first_known` labeled/unavailable revisions are terminal; `latest_official`
+  revisions advance monotonically with `supersedes_outcome_id`.
+- Transient authority/PostgreSQL errors use bounded exponential backoff with
+  jitter and a per-item wall-clock budget; per-item failures are isolated and
+  summarized with sanitized error codes only.
+- Deployment, IAM, CDO migration prerequisites, dry-run verification, and
+  rollback are documented in `docs/runbooks/DELAYED-OUTCOMES-GCP-JOB.md`.
+  Production provider/asset scope remains EMPTY until CEO/Eric approval.

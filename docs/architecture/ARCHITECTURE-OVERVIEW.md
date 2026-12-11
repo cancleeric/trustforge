@@ -1,5 +1,8 @@
 # TrustForge Architecture Overview
 
+> ⚠️ **Competition-era snapshot (`v0.17.2`)**: The embedded SVG/HTML diagrams still show retired AWS Lambda / Bedrock nodes as connected production paths. AWS was retired on 2026-12-09 (#1488). For the current GCP Cloud Run + Cloud SQL PostgreSQL production architecture, see [`PRODUCTION-ARCHITECTURE-GCP.md`](PRODUCTION-ARCHITECTURE-GCP.md).
+
+
 > Human-readable rendered page: [`architecture-overview.html`](architecture-overview.html)
 
 ![TrustForge architecture overview](ARCHITECTURE-OVERVIEW.svg)

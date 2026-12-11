@@ -10,10 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - production and supported local hosts are POSIX.
-    fcntl = None  # type: ignore[assignment]
+from . import file_locks
 
 
 def _home() -> Path:
@@ -32,9 +29,6 @@ def _canonical_log_path(path: Path) -> Path:
 @contextmanager
 def _locked_log(path: Path) -> Iterator[Path]:
     """Serialize governance writes with the deployment reconciler."""
-    if fcntl is None:
-        raise RuntimeError("skill change log locking requires POSIX fcntl support")
-
     requested = path.expanduser()
     while True:
         target = _canonical_log_path(requested)
@@ -50,7 +44,11 @@ def _locked_log(path: Path) -> Iterator[Path]:
             for lock_path in lock_paths:
                 lock_path.parent.mkdir(parents=True, exist_ok=True)
                 handle = lock_path.open("a+", encoding="utf-8")
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    file_locks.lock(handle, exclusive=True)
+                except BaseException:
+                    handle.close()
+                    raise
                 handles.append(handle)
 
             locked_target = _canonical_log_path(requested)
@@ -60,8 +58,10 @@ def _locked_log(path: Path) -> Iterator[Path]:
             return
         finally:
             for handle in reversed(handles):
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                handle.close()
+                try:
+                    file_locks.unlock(handle)
+                finally:
+                    handle.close()
 
 
 def _read(path: Path) -> list[dict[str, Any]]:

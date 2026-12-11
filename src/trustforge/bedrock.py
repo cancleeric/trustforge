@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import IO, TYPE_CHECKING, Any, Callable
 
 from .ledger import estimate_cost
 
@@ -141,6 +142,66 @@ _STANCE_FEWSHOT = [
 _BEDROCK_MIN_INTERVAL_SEC = float(os.getenv("TRUSTFORGE_BEDROCK_MIN_INTERVAL_SEC", "1.0"))
 
 
+def _windows_host_lock_dir(home: Path) -> Path:
+    """Validate and return the per-user Windows limiter lock directory."""
+    from .file_locks import has_reparse_ancestor
+
+    resolved_home = home.resolve(strict=True)
+    candidate = resolved_home / ".trustforge"
+    if has_reparse_ancestor(candidate):
+        raise RuntimeError("Bedrock limiter lock directory must not be a reparse point")
+    resolved = candidate.resolve(strict=False)
+    if resolved.parent != resolved_home or resolved.name != ".trustforge":
+        raise RuntimeError("Bedrock limiter lock directory escapes user profile")
+    return resolved
+
+
+def _default_host_lock_dir() -> Path:
+    """Return the host-local lock directory without importing portalocker on POSIX.
+
+    Windows uses the per-user profile (``~/.trustforge``) rather than shared
+    temp, which may fall back to the CWD or traverse writable junctions.
+    """
+    if os.name == "posix":
+        return Path("/tmp")
+    return _windows_host_lock_dir(Path.home())
+
+
+def _validate_windows_lock_path(lock_path: Path) -> Path:
+    """Pre-open check for a Windows limiter lock path; returns resolved parent.
+
+    The leaf lock file may not exist yet on a fresh profile, so only the parent
+    is resolved strictly; ``is_reparse_point`` checks any existing leaf via
+    ``lstat`` without requiring it to exist.
+    """
+    from .file_locks import has_reparse_ancestor, is_reparse_point
+
+    parent = lock_path.parent
+    if has_reparse_ancestor(parent) or is_reparse_point(lock_path):
+        raise RuntimeError("Bedrock limiter lock path must not be a reparse point")
+    resolved_parent = parent.resolve(strict=True)
+    if lock_path.resolve(strict=False).parent != resolved_parent:
+        raise RuntimeError("Bedrock limiter lock path escapes its lock directory")
+    return resolved_parent
+
+
+def _verify_windows_open_lock(
+    lock_file: IO, lock_path: Path, resolved_parent: Path
+) -> None:
+    """Post-open identity check once ``open('a+')`` has created the lock file."""
+    from .file_locks import is_reparse_point
+
+    opened = os.fstat(lock_file.fileno())
+    current = os.stat(lock_path, follow_symlinks=False)
+    if (
+        is_reparse_point(lock_path)
+        or not stat.S_ISREG(opened.st_mode)
+        or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+        or lock_path.resolve(strict=True).parent != resolved_parent
+    ):
+        raise RuntimeError("Bedrock limiter lock file changed during open")
+
+
 class BedrockRpsLimiter:
     """Cross-process minimum-interval limiter for Bedrock invoke paths."""
 
@@ -159,10 +220,14 @@ class BedrockRpsLimiter:
         self._lock = threading.Lock()
         self._last_call_at: float | None = None
         injected_clock = monotonic is not time.monotonic or sleep is not time.sleep
-        default_lock = (
-            f"/tmp/trustforge-bedrock-rps-test-{id(self)}.lock"
-            if injected_clock
-            else "/tmp/trustforge-bedrock-rps.lock"
+        lock_dir = _default_host_lock_dir()
+        default_lock = str(
+            lock_dir
+            / (
+                f"trustforge-bedrock-rps-test-{id(self)}.lock"
+                if injected_clock
+                else "trustforge-bedrock-rps.lock"
+            )
         )
         # Production always uses one canonical host-local path. ``lock_path`` is
         # constructor-only test injection; environment cannot split the gate.
@@ -196,36 +261,41 @@ class BedrockRpsLimiter:
             raise RuntimeError(
                 "Lambda Bedrock calls require a real shared distributed limiter"
             )
-        try:
-            import fcntl
-        except ModuleNotFoundError as exc:
-            raise RuntimeError(
-                "Bedrock calls require host-local flock support"
-            ) from exc
+        from . import file_locks  # 延遲匯入：未走 host-local 節流時不需載入鎖定後端
+
         with self._lock:
             self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            resolved_parent = (
+                _validate_windows_lock_path(self._lock_path)
+                if os.name == "nt"
+                else None
+            )
             with self._lock_path.open("a+", encoding="utf-8") as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                lock_file.seek(0)
-                raw = lock_file.read().strip()
-                try:
-                    last_call_at = float(raw) if raw else self._last_call_at
-                except ValueError as exc:
-                    raise RuntimeError("Bedrock limiter state is malformed") from exc
-                now = self._monotonic()
-                if last_call_at is not None and last_call_at > now:
-                    raise RuntimeError("Bedrock limiter timestamp is in the future")
-                wait = 0.0
-                if last_call_at is not None:
-                    wait = self.min_interval - (now - last_call_at)
-                if wait > 0:
-                    self._sleep(wait)
+                if resolved_parent is not None:
+                    _verify_windows_open_lock(
+                        lock_file, self._lock_path, resolved_parent
+                    )
+                with file_locks.locked(lock_file, exclusive=True):
+                    lock_file.seek(0)
+                    raw = lock_file.read().strip()
+                    try:
+                        last_call_at = float(raw) if raw else self._last_call_at
+                    except ValueError as exc:
+                        raise RuntimeError("Bedrock limiter state is malformed") from exc
                     now = self._monotonic()
-                self._last_call_at = now
-                lock_file.seek(0)
-                lock_file.truncate()
-                lock_file.write(f"{now:.9f}\n")
-                lock_file.flush()
+                    if last_call_at is not None and last_call_at > now:
+                        raise RuntimeError("Bedrock limiter timestamp is in the future")
+                    wait = 0.0
+                    if last_call_at is not None:
+                        wait = self.min_interval - (now - last_call_at)
+                    if wait > 0:
+                        self._sleep(wait)
+                        now = self._monotonic()
+                    self._last_call_at = now
+                    lock_file.seek(0)
+                    lock_file.truncate()
+                    lock_file.write(f"{now:.9f}\n")
+                    lock_file.flush()
 
 
 def _default_distributed_lock() -> Any | None:
@@ -324,6 +394,10 @@ class BedrockClient:
         # Durable Claim Extraction provenance must distinguish an enabled model
         # from a call that actually returned from Bedrock.
         self.last_claim_extraction_model_invoked = False
+        # #1406: additive flags distinguishing a failed paid call (unknown usage)
+        # from an offline/regex fallback or a genuine neutral stance.
+        self.last_claim_extraction_failed = False
+        self.last_stance_failed = False
         # 成本記錄用：classify_stance 在 scoring.py 的 O(n²) 迴圈深處被呼叫，
         # 呼叫端（cached_stance_fn/score()）無法方便地帶入 ExecutionLog，故改由
         # classify_stance 每次真呼叫（cache-miss）成功後自行把成本事件累積在此，
@@ -459,12 +533,16 @@ class BedrockClient:
         預算配額硬化：兩者預設相同（見 `__init__`），只有 `pipeline.run()`
         在「敘事離線但 online-stance 開關生效」時才會讓兩者不同值。
         """
+        # Sticky within the current harvest window: once any online stance call
+        # fails without usage, keep the flag set until orchestrator harvest clears it.
         if self.stance_offline or not self.config.stance_model_id:
             return "neutral"
         try:
             return self._classify_stance_impl(a, b)
         except Exception:
-            # 任何失敗（憑證/逾時/回應格式不符）一律保守回 neutral，不 raise
+            # 任何失敗（憑證/逾時/回應格式不符）一律保守回 neutral，不 raise；
+            # 但標記用量不確定，供正式編排器保留預算而非誤當 $0。
+            self.last_stance_failed = True
             return "neutral"
 
     def classify_stance_strict(self, a: str, b: str) -> str:
@@ -663,6 +741,7 @@ class BedrockClient:
         from .trust.scoring import Claim, extract_claims  # noqa: PLC0415
 
         self.last_claim_extraction_model_invoked = False
+        self.last_claim_extraction_failed = False
         if self.offline or not self.config.model_id:
             # 離線降級：使用 regex 切句；claim_type/direction 保持預設值
             return extract_claims(docs)
@@ -717,7 +796,8 @@ class BedrockClient:
                 raise ValueError("no JSON array in response")
             items: list[dict] = json.loads(raw[start:end])
         except Exception:
-            # 解析失敗 → fallback regex，不崩潰
+            # 解析失敗 → fallback regex，不崩潰；若連 usage 收據都未取得則標記不確定。
+            self.last_claim_extraction_failed = not self.last_claim_extraction_model_invoked
             return extract_claims(docs)
 
         claims: list[Claim] = []

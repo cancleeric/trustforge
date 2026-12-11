@@ -291,9 +291,12 @@ aws iam put-role-policy --role-name "$ROLE" --policy-name trustforge-inline \
     {\"Effect\":\"Deny\",\"Action\":\"kms:Decrypt\",\"Resource\":\"*\",\"Condition\":{\"ArnLike\":{\"kms:EncryptionContext:PARAMETER_ARN\":\"arn:aws:ssm:$REGION:$ACCT:parameter/trustforge/preview-admission/*\"},\"ArnNotEquals\":{\"kms:EncryptionContext:PARAMETER_ARN\":[\"$PREVIEW_CURRENT_PARAMETER_ARN\",\"$PREVIEW_PREVIOUS_PARAMETER_ARN\"]}}}
   ]}" >/dev/null
 
-REGION="$REGION" TRUSTFORGE_EC2_ROLE="$ROLE" \
+if ! REGION="$REGION" TRUSTFORGE_EC2_ROLE="$ROLE" \
   TRUSTFORGE_WHALE_ALERT_SSM_PARAMETER="$WHALE_ALERT_SSM_PARAMETER" \
-  ./deploy/setup_whale_alert_ssm.sh
+  ./deploy/setup_whale_alert_ssm.sh; then
+  echo "[ec2] ERROR: Whale Alert IAM reconcile failed; run deploy/setup_whale_alert_ssm.sh manually with IAM privileges" >&2
+  exit 1
+fi
 
 aws iam put-role-policy --role-name "$ROLE" --policy-name trustforge-cloudwatch \
   --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"cloudwatch:PutMetricData\",\"Resource\":\"*\"}]}" >/dev/null
@@ -341,12 +344,21 @@ if ! aws dynamodb describe-table --region "$REGION" --table-name "$BG_TABLE" >/d
 fi
 else
   echo "[ec2] skip bootstrap (TRUSTFORGE_BOOTSTRAP=${BOOTSTRAP})"
+  # #1170 (CPO F2): release train skips full IAM bootstrap; still verify the
+  # Whale Alert secret+epoch IAM policy before building/activating new code.
+  if ! REGION="$REGION" TRUSTFORGE_EC2_ROLE="$ROLE" \
+    TRUSTFORGE_WHALE_ALERT_SSM_PARAMETER="$WHALE_ALERT_SSM_PARAMETER" \
+    ./deploy/setup_whale_alert_ssm.sh --check-policy; then
+    echo "[ec2] ERROR: Whale Alert IAM preflight failed; run deploy/setup_whale_alert_ssm.sh with IAM privileges before deploying" >&2
+    exit 1
+  fi
 fi
 
 # 2) Build content-addressed artifact + manifest --------------------------------------
 echo "[ec2] building artifact..."
 B=$(mktemp -d); ZIP="$(pwd)/build/trustforge_app.zip"; mkdir -p build
 cp -r src/trustforge "$B/trustforge"; cp -r src/trustforge_core "$B/trustforge_core"
+cp -r src/agent_platform_kit "$B/agent_platform_kit"
 cp -r data "$B/data"; cp -r demo "$B/demo"
 cp -r scripts "$B/scripts"
 cp -r skills "$B/skills"
@@ -381,7 +393,7 @@ CONFIG_IDENTITY=$(echo "$CONFIG_SNAPSHOT" | python3 -c "import sys,json; print(j
 CONFIG_SNAPSHOT_JSON=$(echo "$CONFIG_SNAPSHOT" | python3 -c "import sys,json; print(json.load(sys.stdin)['payload'])")
 export CONFIG_SNAPSHOT_JSON
 
-( cd "$B" && zip -qr "$ZIP" trustforge trustforge_core data demo scripts skills deploy docs llms.txt -x '*/__pycache__/*' )
+( cd "$B" && zip -qr "$ZIP" trustforge trustforge_core agent_platform_kit data demo scripts skills deploy docs llms.txt -x '*/__pycache__/*' )
 ARTIFACT_DIGEST=$(sha256sum "$ZIP" | awk '{print $1}')
 ARTIFACT_PREFIX="artifacts/${ARTIFACT_DIGEST}/"
 MANIFEST_JSON=$(cd "$B" && "$PYTHON" -c "

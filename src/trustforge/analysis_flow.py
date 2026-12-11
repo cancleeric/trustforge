@@ -9,8 +9,8 @@ worker.  Interrupted packages are safely restarted from their immutable snapshot
 from __future__ import annotations
 
 import dataclasses
-import fcntl
 import hashlib
+import inspect
 import itertools
 import json
 import logging
@@ -20,6 +20,7 @@ import queue
 import re
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -31,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from . import budget_guard
+from . import file_locks
 from .agent.narrative_locale import DEFAULT_LOCALE as DEFAULT_NARRATIVE_LOCALE
 from .agent.narrative_locale import normalize_locale
 from .agent.orchestrator import build_report
@@ -57,8 +59,10 @@ from .formal_run_idempotency import (
 from .ingestion.base import collect
 from .ingestion.cache import doc_from_dict, doc_to_dict
 from .ledger import append_run
+from .ports import resolve_providers
+from .report_lineage import attach_report_lineage, extract_evidence_ids
 from .schema import COIN_POOL, QuestionType, iso_utc
-from .trust.scoring import build_stance_fn
+from .agent.claim_adapter import build_stance_fn
 
 STAGES = ("source_ingestion", "claim_extraction", "trust_reasoning", "evidence_assembly", "report_delivery")
 
@@ -225,29 +229,68 @@ def _formal_projection_ids(
     return f"question-{question_digest[:20]}", job_id, f"result-{job_id}"
 
 
+def _open_windows_manual_lock(lock_dir: Path, digest: str) -> int:
+    """Open a manual dedup lock on Windows without dir_fd/O_NOFOLLOW.
+
+    Rejects symlinks/junctions/reparse points on the lock directory and its
+    ancestors, then verifies the opened descriptor identity and resolved path
+    after ``os.open`` to narrow the check-then-open race.
+    """
+    if file_locks.has_reparse_ancestor(lock_dir):
+        raise PermissionError("manual analysis lock directory must not be a reparse point")
+    parent_dir = lock_dir.parent.resolve(strict=True)
+    resolved_dir = lock_dir.resolve(strict=True)
+    if resolved_dir.parent != parent_dir:
+        raise PermissionError("manual analysis lock directory escapes its parent")
+    lock_path = lock_dir / f"{digest}.lock"
+    if file_locks.is_reparse_point(lock_path):
+        raise PermissionError("manual analysis lock file must not be a reparse point")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        opened = os.fstat(fd)
+        current = os.stat(lock_path, follow_symlinks=False)
+        if (
+            file_locks.is_reparse_point(lock_path)
+            or not stat.S_ISREG(opened.st_mode)
+            or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+            or lock_path.resolve(strict=True).parent != resolved_dir
+        ):
+            raise PermissionError("manual analysis lock file changed during open")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 @contextmanager
 def _manual_dedup_lock(db_path: Path, canonical_key: str):
     lock_dir = db_path.parent / ".manual-locks"
     lock_dir.mkdir(mode=0o700, exist_ok=True)
     digest = hashlib.sha256(canonical_key.encode()).hexdigest()
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    dir_fd = os.open(lock_dir, dir_flags)
     fd = -1
+    dir_fd = -1
+    acquired = False
     try:
-        directory = os.fstat(dir_fd)
-        if directory.st_uid != os.getuid():
-            raise PermissionError("manual analysis lock directory has an unexpected owner")
-        os.fchmod(dir_fd, 0o700)
-        file_flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
-        fd = os.open(f"{digest}.lock", file_flags, 0o600, dir_fd=dir_fd)
-        lock_file = os.fstat(fd)
-        if lock_file.st_uid != os.getuid():
-            raise PermissionError("manual analysis lock file has an unexpected owner")
-        os.fchmod(fd, 0o600)
+        if os.name == "posix":
+            dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            dir_fd = os.open(lock_dir, dir_flags)
+            directory = os.fstat(dir_fd)
+            if directory.st_uid != os.getuid():
+                raise PermissionError("manual analysis lock directory has an unexpected owner")
+            os.fchmod(dir_fd, 0o700)
+            file_flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = os.open(f"{digest}.lock", file_flags, 0o600, dir_fd=dir_fd)
+            lock_file = os.fstat(fd)
+            if lock_file.st_uid != os.getuid():
+                raise PermissionError("manual analysis lock file has an unexpected owner")
+            os.fchmod(fd, 0o600)
+        else:
+            fd = _open_windows_manual_lock(lock_dir, digest)
         deadline = time.monotonic() + MANUAL_LOCK_TIMEOUT_SEC
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_locks.lock(fd, exclusive=True, blocking=False)
+                acquired = True
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -257,10 +300,12 @@ def _manual_dedup_lock(db_path: Path, canonical_key: str):
     finally:
         if fd >= 0:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if acquired:
+                    file_locks.unlock(fd)
             finally:
                 os.close(fd)
-        os.close(dir_fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
 
 
 def _question_terms(value: str) -> set[str]:
@@ -288,6 +333,65 @@ def _db_path(path: str | Path | None = None) -> Path:
             raise ValueError("TRUSTFORGE_SHARED_ANALYSIS_DB_PATH must be absolute")
         return candidate
     return Path(__file__).resolve().parents[2] / "out" / "trustforge.sqlite3"
+
+
+def _bedrock_client_factory(*, offline: bool, stance_offline: bool | None = None):
+    """Compatibility seam honoring ``analysis_flow.BedrockClient`` test patches."""
+    target = BedrockClient
+    try:
+        params = inspect.signature(target).parameters.values()
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        names = {p.name for p in params}
+    except (TypeError, ValueError):
+        accepts_kwargs, names = True, set()
+    kwargs: dict[str, Any] = {}
+    if accepts_kwargs or "offline" in names:
+        kwargs["offline"] = offline
+    if stance_offline is not None and (accepts_kwargs or "stance_offline" in names):
+        kwargs["stance_offline"] = stance_offline
+    return target(**kwargs)
+
+
+def _resolve_analysis_client(*, offline: bool):
+    """Resolve the stage client via ``resolve_providers()`` (#1447).
+
+    Preserves the exact Bedrock/offline/AgentCore client surface previously
+    constructed inline, without hard-constructing ``BedrockClient`` here.
+    """
+    from .pipeline import _ProviderClient
+    from .ports import BedrockLLMAdapter
+
+    providers = resolve_providers(
+        offline=offline,
+        default_llm="bedrock",
+        bedrock_client_factory=_bedrock_client_factory,
+    )
+    llm = providers.llm
+    if isinstance(llm, BedrockLLMAdapter):
+        client = llm.client
+        client.offline = offline
+        client.stance_offline = offline
+        return client
+    return _ProviderClient(llm, offline=offline, stance_offline=offline)
+
+
+def _claim_extraction_uses_llm() -> bool:
+    """Whether Step 1 claim extraction performs a real LLM call for this provider."""
+    if os.environ.get("TRUSTFORGE_AGENTCORE") == "1":
+        from .pipeline import _ProviderClient
+
+        return bool(getattr(_ProviderClient, "supports_llm_claim_extraction", False))
+    return True
+
+
+def _sync_client_offline(client: Any, *, offline: bool) -> Any:
+    """Set offline state without splitting a wrapper from its underlying provider."""
+    from .pipeline import _ProviderClient
+
+    if isinstance(client, _ProviderClient):
+        return _resolve_analysis_client(offline=offline)
+    client.offline = offline
+    return client
 
 
 @contextmanager
@@ -574,12 +678,36 @@ def _emit_three_track_learning_on_failure(
         )
 
 
+def _is_connection_level_error(exc: BaseException) -> bool:
+    """Whether a cached thread-local DB connection must be discarded."""
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if isinstance(sqlstate, str) and sqlstate.startswith("08"):
+        return True
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    if any(
+        cls.__module__.startswith("psycopg")
+        and cls.__name__ in {"OperationalError", "InterfaceError"}
+        for cls in type(exc).__mro__
+    ):
+        return sqlstate is None or (isinstance(sqlstate, str) and sqlstate.startswith("08"))
+    if isinstance(exc, sqlite3.OperationalError):
+        message = str(exc).lower()
+        return any(
+            token in message
+            for token in ("closed", "locked", "busy", "disk i/o", "unable to open", "connection")
+        )
+    return False
+
+
 class AnalysisFlow:
     def __init__(self, path: str | Path | None = None, *, workers_per_stage: int = 1,
                  readonly: bool = False, atomic_batch_store=None):
+        self.backend = os.getenv("ANALYSIS_BACKEND", "sqlite").strip().lower()
+        self._pg = self.backend == "postgres"
         self.path = _db_path(path)
         self.readonly = readonly
-        if not readonly:
+        if not readonly and not self._pg:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.workers_per_stage = max(1, workers_per_stage)
         self._local = threading.local()
@@ -597,19 +725,26 @@ class AnalysisFlow:
         self._timers: list[threading.Timer] = []
         self._adopted: set[str] = set()
         self._atomic_batch_store = atomic_batch_store
-        if not readonly:
+        if not readonly and not self._pg:
             # The additive migrations below use inspect-then-ALTER. Serialize
             # construction within this process so concurrent HTTP requests
             # cannot both act on the same stale table_info result.
+            # postgres：schema 由受控 migration 預建，跳過 runtime init。
             with _SCHEMA_INIT_LOCK:
                 self._init_schema()
 
     def _readonly_store_missing(self) -> bool:
         return self.readonly and not self.path.exists()
 
-    def _conn(self) -> sqlite3.Connection:
+    def _conn(self):
         conn = getattr(self._local, "conn", None)
         if conn is None:
+            if self._pg:
+                from .pg_shim import connect_analysis_flow
+                conn = connect_analysis_flow()
+                self._local.conn = conn
+                with self._connections_lock: self._connections.append(conn)
+                return conn
             target: str | Path = self.path
             kwargs: dict[str, Any] = {}
             if self.readonly:
@@ -623,6 +758,15 @@ class AnalysisFlow:
             try:
                 conn.execute(
                     f"PRAGMA busy_timeout={2000 if self.readonly else 10000}"
+                )
+                # 雙後端 SQL 以 postgres 拼法為準（#1517 將 MAX 改為 GREATEST）；
+                # sqlite 無內建 GREATEST，註冊等價純量函式（PG 語意：略過 NULL，
+                # 全 NULL 才回 NULL）讓同一條 SQL 在 sqlite 測試路徑也能執行。
+                conn.create_function(
+                    "GREATEST", -1,
+                    lambda *args: max(
+                        (a for a in args if a is not None), default=None
+                    ),
                 )
                 if not self.readonly:
                     # ThreadingHTTPServer may construct several flow instances
@@ -1018,7 +1162,7 @@ class AnalysisFlow:
         self._conn().execute("""
             INSERT INTO analysis_questions VALUES(?,?,?,?,?,?,?)
             ON CONFLICT(coin,mode,question) DO UPDATE SET
-                active=MAX(analysis_questions.active, excluded.active),
+                active=GREATEST(analysis_questions.active, excluded.active),
                 updated_at=excluded.updated_at
         """, (question_id, coin, mode, question, active, now, now))
         message_id = "message-" + hashlib.sha256(
@@ -1752,8 +1896,12 @@ class AnalysisFlow:
         ).fetchone()
         snapshot_json = json.dumps(dict(snapshot_row), sort_keys=True)
         self._conn().execute(
-            """INSERT OR REPLACE INTO analysis_atomic_projection_queue
-               VALUES(?,?,?,?,?,?,?)""",
+            """INSERT INTO analysis_atomic_projection_queue
+               VALUES(?,?,?,?,?,?,?)
+               ON CONFLICT (batch_id) DO UPDATE SET
+                 request_json=EXCLUDED.request_json, snapshot_json=EXCLUDED.snapshot_json,
+                 locale=EXCLUDED.locale, state=EXCLUDED.state,
+                 result_json=EXCLUDED.result_json, updated_at=EXCLUDED.updated_at""",
             (
                 batch_id, request_json, snapshot_json, locale,
                 "pending_authority", None, time.time(),
@@ -2222,7 +2370,7 @@ class AnalysisFlow:
             try:
                 narration_log = ExecutionLog(run_id=f"ma-{snapshot_id}")
                 with _bedrock_live_attempt(narration_log) as live:
-                    client = BedrockClient(offline=not live)
+                    client = _resolve_analysis_client(offline=not live)
                     narration = narrate_synthesis(report, client, narration_log)
             except Exception:
                 narration = narration_fallback(report)
@@ -2674,6 +2822,7 @@ class AnalysisFlow:
         repaired = {"workers": 0, "jobs": 0}
         repaired["atomic_projections"] = self._recover_atomic_projections()
         repaired["atomic_terminals"] = self._recover_atomic_terminals()
+        repaired["orphaned_jobs"] = self._recover_orphaned_jobs()
         for stage in STAGES:
             prefix = f"hermes-{stage}-"
             live = [thread for thread in self._threads if thread.name.startswith(prefix) and thread.is_alive()]
@@ -2705,10 +2854,53 @@ class AnalysisFlow:
                         (stage,),
                     ).fetchall()
                     repaired["jobs"] += self._restart_from_snapshot([row["job_id"] for row in orphaned])
+        repaired["jobs"] += repaired["orphaned_jobs"]
         if repaired["workers"] or repaired["jobs"]:
             logging.warning("Hermes runtime reconciled: %s", repaired)
         repaired["syntheses"] = self._recover_multi_angle_syntheses()
         return repaired
+
+    def _queued_job_ids(self) -> set[str]:
+        queued: set[str] = set()
+        for q in self._queues.values():
+            with q.mutex:
+                for _priority, _seq, pkg in list(q.queue):
+                    if isinstance(pkg, dict) and pkg.get("job_id"):
+                        queued.add(str(pkg["job_id"]))
+        return queued
+
+    def _recover_orphaned_jobs(self) -> int:
+        """Re-drive durable non-terminal jobs whose in-memory adoption vanished.
+
+        When a stage failure handler itself fails (e.g. retry-queue insert hits a
+        transient DB error), the worker discards ``_adopted`` without a live queue
+        entry. Restarting from the immutable snapshot avoids resuming a partial
+        package and preserves existing #885 atomic claim/slot idempotency. Jobs
+        owned by ``_adopted``, sitting in a stage queue, awaiting a future retry,
+        or already dead-lettered are never touched.
+        """
+        rows = self._conn().execute(
+            """SELECT job_id FROM analysis_jobs
+               WHERE state IN ('queued','running')
+                 AND job_id NOT IN (SELECT job_id FROM analysis_dead_letters)
+                 AND job_id NOT IN (
+                     SELECT job_id FROM analysis_retry_queue WHERE next_retry_at > ?
+                 )
+               ORDER BY priority ASC, created_at ASC""",
+            (time.time(),),
+        ).fetchall()
+        if not rows:
+            return 0
+        queued_ids = self._queued_job_ids()
+        orphaned = [
+            str(row["job_id"])
+            for row in rows
+            if str(row["job_id"]) not in self._adopted
+            and str(row["job_id"]) not in queued_ids
+        ]
+        if not orphaned:
+            return 0
+        return self._restart_from_snapshot(orphaned)
 
     def _recover_atomic_terminals(self) -> int:
         """Replay only locally durable completed results into batch authority."""
@@ -2882,8 +3074,10 @@ class AnalysisFlow:
             owner_token=owner_token, state=state,
         )
         self._conn().execute(
-            """INSERT OR REPLACE INTO analysis_atomic_terminal_failures
-               VALUES(?,?,?)""",
+            """INSERT INTO analysis_atomic_terminal_failures
+               VALUES(?,?,?)
+               ON CONFLICT (job_id) DO UPDATE SET
+                 terminal_state=EXCLUDED.terminal_state, finalized_at=EXCLUDED.finalized_at""",
             (job_id, state, time.time()),
         )
         authority.settle_batch(batch_id=row["batch_id"])
@@ -3055,14 +3249,14 @@ class AnalysisFlow:
             if retry < 3:
                 self._conn().execute("UPDATE analysis_jobs SET retry_count=? WHERE job_id=?", (retry, job_id))
                 self._conn().execute(
-                    "INSERT OR REPLACE INTO analysis_retry_queue VALUES(?,?,?,?,?)",
+                    "INSERT INTO analysis_retry_queue VALUES(?,?,?,?,?) ON CONFLICT (job_id, stage) DO UPDATE SET next_retry_at=EXCLUDED.next_retry_at, attempt=EXCLUDED.attempt, error=EXCLUDED.error",
                     (job_id, stage, time.time(), retry, error),
                 )
                 self._checkpoint(job_id, stage, "queued", error=error, retry=retry)
             else:
                 job = self._job(job_id)
                 self._conn().execute(
-                    "INSERT OR REPLACE INTO analysis_dead_letters VALUES(?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO analysis_dead_letters VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT (job_id) DO UPDATE SET stage=EXCLUDED.stage, coin=EXCLUDED.coin, mode=EXCLUDED.mode, question=EXCLUDED.question, snapshot_id=EXCLUDED.snapshot_id, attempts=EXCLUDED.attempts, error=EXCLUDED.error, failed_at=EXCLUDED.failed_at",
                     (job_id, stage, job["coin"], job["mode"], job["question"], job["snapshot_id"],
                      retry, error, time.time()),
                 )
@@ -3118,17 +3312,24 @@ class AnalysisFlow:
         while not self._stop.is_set():
             try: package = self._queues[stage].get(timeout=.2)
             except queue.Empty: continue
-            _, _, package = package
-            started = time.time(); job_id = package["job_id"]
-            self._checkpoint(job_id, stage, "running", started=started)
-            job = self._job(job_id)
-            self._append_lineage(
-                "stage_started", entity_type="stage_run", entity_id=f"{job_id}:{stage}",
-                snapshot_id=job["snapshot_id"], job_id=job_id, stage=stage,
-                parent_type="analysis_job", parent_id=job_id,
-                metadata={"mode": job["mode"], "question": job["question"]},
-            )
+            # Reset per-job locals on every iteration so a failure before _job()
+            # can never read an unbound variable or the previous job's row.
+            job_id: str | None = None
+            job = None
+            started = time.time()
             try:
+                _, _, package = package
+                job_id = package["job_id"]
+                self._checkpoint(job_id, stage, "running", started=started)
+                job = self._job(job_id)
+                if job is None:
+                    raise KeyError(job_id)
+                self._append_lineage(
+                    "stage_started", entity_type="stage_run", entity_id=f"{job_id}:{stage}",
+                    snapshot_id=job["snapshot_id"], job_id=job_id, stage=stage,
+                    parent_type="analysis_job", parent_id=job_id,
+                    metadata={"mode": job["mode"], "question": job["question"]},
+                )
                 package = getattr(self, f"_stage_{stage}")(package)
                 events = len(package.get("log").events) if package.get("log") else 0
                 duration = time.time() - started
@@ -3154,80 +3355,149 @@ class AnalysisFlow:
                     # state has landed; the helper never raises into us.
                     _emit_three_track_learning_on_success(self, job_id)
             except Exception as exc:
-                retry = int(package.get("retries", {}).get(stage, 0)) + 1
-                package.setdefault("retries", {})[stage] = retry
-                retryable = not isinstance(exc, (ValueError, TypeError, KeyError))
-                duration = time.time() - started
-                self._append_lineage(
-                    "stage_failed", entity_type="stage_attempt",
-                    entity_id=f"{job_id}:{stage}:{retry}", snapshot_id=job["snapshot_id"],
-                    job_id=job_id, stage=stage, parent_type="analysis_job", parent_id=job_id,
-                    metadata={"duration_sec": duration, "retry": retry,
-                              "retryable": retryable, "error_type": type(exc).__name__},
-                )
-                self._conn().execute(
-                    "INSERT INTO analysis_stage_attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (f"attempt-{uuid.uuid4().hex[:16]}", job_id, stage, retry, "failed", started,
-                     time.time(), duration, 1 if retryable else 0, str(exc)[:1000]),
-                )
-                if retryable and retry < 3:
-                    self._checkpoint(job_id, stage, "queued", started=started, duration=time.time()-started,
-                                     error=str(exc)[:1000], retry=retry)
-                    self._conn().execute("UPDATE analysis_jobs SET retry_count=retry_count+1 WHERE job_id=?", (job_id,))
-                    delay = min(30.0, float(2 ** (retry - 1)))
-                    next_retry_at = time.time() + delay
-                    self._conn().execute(
-                        "INSERT OR REPLACE INTO analysis_retry_queue VALUES(?,?,?,?,?)",
-                        (job_id, stage, next_retry_at, retry, str(exc)[:1000]),
+                self._reset_thread_connection(exc)
+                if job_id is None or not isinstance(package, dict):
+                    logging.getLogger(__name__).warning(
+                        "analysis_flow worker rejected malformed package stage=%s error_type=%s",
+                        stage, type(exc).__name__,
                     )
-                    # In-process retries retain intermediate objects. After a daemon
-                    # restart adopt_due_retries safely reconstructs from stage 1.
-                    retry_package = {
-                        **package,
-                        "retries": dict(package.get("retries", {})),
-                    }
-
-                    def release_in_process(
-                        retry_job_id: str = job_id,
-                        retry_stage: str = stage,
-                        retry_payload: dict = retry_package,
-                    ) -> None:
-                        cursor = self._conn().execute(
-                            "DELETE FROM analysis_retry_queue WHERE job_id=? AND stage=? AND next_retry_at<=?",
-                            (retry_job_id, retry_stage, time.time()),
-                        )
-                        if cursor.rowcount:
-                            self._put_package(retry_stage, retry_payload)
-                    timer = threading.Timer(delay, release_in_process)
-                    timer.daemon = True; timer.start()
-                    self._timers.append(timer)
                 else:
-                    self._checkpoint(job_id, stage, "failed", started=started, duration=time.time()-started,
-                                     error=str(exc)[:1000], retry=retry)
-                    job = self._job(job_id)
-                    self._conn().execute(
-                        "INSERT OR REPLACE INTO analysis_dead_letters VALUES(?,?,?,?,?,?,?,?,?)",
-                        (job_id, stage, job["coin"], job["mode"], job["question"], job["snapshot_id"],
-                         retry, str(exc)[:1000], time.time()),
-                    )
-                    self._adopted.discard(job_id)
                     try:
-                        terminal = "timeout" if isinstance(exc, TimeoutError) else "failed"
-                        self._finalize_atomic_failure(job_id, terminal)
-                    except Exception:
-                        logging.getLogger(__name__).warning(
-                            "atomic failure finalization deferred job_id=%s",
-                            job_id, exc_info=True,
+                        retry = int(package.get("retries", {}).get(stage, 0)) + 1
+                        package.setdefault("retries", {})[stage] = retry
+                        retryable = not isinstance(exc, (ValueError, TypeError, KeyError))
+                        duration = time.time() - started
+                        snapshot_id = self._safe_snapshot_id_for_job(job_id, job)
+                        if snapshot_id is not None:
+                            try:
+                                self._append_lineage(
+                                    "stage_failed", entity_type="stage_attempt",
+                                    entity_id=f"{job_id}:{stage}:{retry}", snapshot_id=snapshot_id,
+                                    job_id=job_id, stage=stage, parent_type="analysis_job", parent_id=job_id,
+                                    metadata={"duration_sec": duration, "retry": retry,
+                                              "retryable": retryable, "error_type": type(exc).__name__},
+                                )
+                            except Exception as lineage_exc:
+                                logging.getLogger(__name__).warning(
+                                    "analysis_flow stage_failed lineage deferred stage=%s error_type=%s",
+                                    stage, type(lineage_exc).__name__,
+                                )
+                        self._conn().execute(
+                            "INSERT INTO analysis_stage_attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (f"attempt-{uuid.uuid4().hex[:16]}", job_id, stage, retry, "failed", started,
+                             time.time(), duration, 1 if retryable else 0, str(exc)[:1000]),
                         )
-                    # Issue #570: three-track learning FAILURE hook.
-                    # Structurally Fail-soft — runs strictly after the
-                    # dead-letter row has landed; the helper never raises
-                    # into us.
-                    _emit_three_track_learning_on_failure(self, job_id, exc)
-            finally: self._queues[stage].task_done()
+                        if retryable and retry < 3:
+                            self._checkpoint(job_id, stage, "queued", started=started, duration=time.time()-started,
+                                             error=str(exc)[:1000], retry=retry)
+                            self._conn().execute("UPDATE analysis_jobs SET retry_count=retry_count+1 WHERE job_id=?", (job_id,))
+                            delay = min(30.0, float(2 ** (retry - 1)))
+                            next_retry_at = time.time() + delay
+                            self._conn().execute(
+                                "INSERT INTO analysis_retry_queue VALUES(?,?,?,?,?) ON CONFLICT (job_id, stage) DO UPDATE SET next_retry_at=EXCLUDED.next_retry_at, attempt=EXCLUDED.attempt, error=EXCLUDED.error",
+                                (job_id, stage, next_retry_at, retry, str(exc)[:1000]),
+                            )
+                            # In-process retries retain intermediate objects. After a daemon
+                            # restart adopt_due_retries safely reconstructs from stage 1.
+                            retry_package = {
+                                **package,
+                                "retries": dict(package.get("retries", {})),
+                            }
+
+                            def release_in_process(
+                                retry_job_id: str = job_id,
+                                retry_stage: str = stage,
+                                retry_payload: dict = retry_package,
+                            ) -> None:
+                                try:
+                                    cursor = self._conn().execute(
+                                        "DELETE FROM analysis_retry_queue WHERE job_id=? AND stage=? AND next_retry_at<=?",
+                                        (retry_job_id, retry_stage, time.time()),
+                                    )
+                                    if cursor.rowcount:
+                                        self._put_package(retry_stage, retry_payload)
+                                except Exception as timer_exc:
+                                    self._reset_thread_connection(timer_exc)
+                            timer = threading.Timer(delay, release_in_process)
+                            timer.daemon = True; timer.start()
+                            self._timers.append(timer)
+                        else:
+                            self._checkpoint(job_id, stage, "failed", started=started, duration=time.time()-started,
+                                             error=str(exc)[:1000], retry=retry)
+                            terminal_job = self._job(job_id)
+                            if terminal_job is None:
+                                raise KeyError(job_id)
+                            self._conn().execute(
+                                "INSERT INTO analysis_dead_letters VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT (job_id) DO UPDATE SET stage=EXCLUDED.stage, coin=EXCLUDED.coin, mode=EXCLUDED.mode, question=EXCLUDED.question, snapshot_id=EXCLUDED.snapshot_id, attempts=EXCLUDED.attempts, error=EXCLUDED.error, failed_at=EXCLUDED.failed_at",
+                                (job_id, stage, terminal_job["coin"], terminal_job["mode"], terminal_job["question"], terminal_job["snapshot_id"],
+                                 retry, str(exc)[:1000], time.time()),
+                            )
+                            self._adopted.discard(job_id)
+                            try:
+                                terminal = "timeout" if isinstance(exc, TimeoutError) else "failed"
+                                self._finalize_atomic_failure(job_id, terminal)
+                            except Exception:
+                                logging.getLogger(__name__).warning(
+                                    "atomic failure finalization deferred job_id=%s",
+                                    job_id, exc_info=True,
+                                )
+                            # Issue #570: three-track learning FAILURE hook.
+                            # Structurally Fail-soft — runs strictly after the
+                            # dead-letter row has landed; the helper never raises
+                            # into us.
+                            _emit_three_track_learning_on_failure(self, job_id, exc)
+                    except Exception as handler_exc:
+                        # Release in-memory adoption so adopt_pending()/_recover_orphaned_jobs()
+                        # can re-drive the durable row, and drop a broken cached connection.
+                        self._adopted.discard(job_id)
+                        self._reset_thread_connection(handler_exc)
+                        logging.getLogger(__name__).warning(
+                            "analysis_flow worker failure handling deferred stage=%s error_type=%s",
+                            stage, type(handler_exc).__name__,
+                        )
+            finally:
+                self._queues[stage].task_done()
 
     def _job(self, job_id: str) -> sqlite3.Row:
         return self._conn().execute("SELECT * FROM analysis_jobs WHERE job_id=?", (job_id,)).fetchone()
+
+    def _reset_thread_connection(self, exc: BaseException) -> None:
+        """Drop this thread's cached DB connection after a connection-level error."""
+        if not _is_connection_level_error(exc):
+            return
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            return
+        self._local.conn = None
+        if hasattr(conn, "_in_txn"):
+            conn._in_txn = False
+        try:
+            conn.close()
+        except Exception:
+            pass
+        with self._connections_lock:
+            if conn in self._connections:
+                self._connections.remove(conn)
+
+    def _safe_snapshot_id_for_job(self, job_id: str, job: Any = None) -> str | None:
+        """Return ``job_id``'s own snapshot_id, never a previous job's row.
+
+        Returns ``None`` when the job row is unavailable so callers never write
+        a mismatched snapshot_id into append-only lineage.
+        """
+        if job is not None:
+            try:
+                if job["job_id"] == job_id and job["snapshot_id"]:
+                    return str(job["snapshot_id"])
+            except (KeyError, IndexError, TypeError):
+                pass
+        try:
+            row = self._job(job_id)
+            if row is not None and row["snapshot_id"]:
+                return str(row["snapshot_id"])
+        except Exception:
+            pass
+        return None
 
     def _locale_for_job(self, job_id: str) -> str:
         """N11: `locale` was originally only ever carried on the in-process
@@ -3299,7 +3569,7 @@ class AnalysisFlow:
                 params={"tool_id": "bedrock-claim-extraction"},
                 summary="Bedrock blocked by Agent OS tool gate; forcing offline",
             )
-            client = BedrockClient(offline=True)
+            client = _resolve_analysis_client(offline=True)
             package["client"] = client
             package["claims"] = client.extract_claims_with_llm(
                 package["docs"], log=log, mode=job["mode"], question=job["question"]
@@ -3316,6 +3586,33 @@ class AnalysisFlow:
 
         batch_id = job.get("atomic_batch_id") if isinstance(job, dict) else job["atomic_batch_id"]
         batch_allocation = bool(batch_id)
+        package["batch_allocation"] = batch_allocation
+        uses_llm = _claim_extraction_uses_llm()
+        if not uses_llm and not batch_allocation:
+            # Non-atomic pure-regex claim extraction (e.g. AgentCore bridge):
+            # zero LLM calls, so skip live reservation entirely (#1447 F2).
+            # Atomic batches must fall through to claim their allocation and
+            # persist a $0 ``cancelled_offline`` receipt (#1447 N1).
+            client = _resolve_analysis_client(offline=True)
+            package["client"] = client
+            package["claims"] = client.extract_claims_with_llm(
+                package["docs"], log=log, mode=job["mode"], question=job["question"]
+            )
+            receipt = _claim_extraction_context_receipt(
+                mode=job["mode"], question=job["question"], model_invoked=False,
+            )
+            package["claim_extraction_context"] = receipt
+            log.record(
+                "bedrock.claim_extraction_context", params=receipt,
+                summary="Claim Extraction used deterministic regex; model was not invoked",
+            )
+            log.record(
+                "bedrock.complete",
+                params={"step": 1, "task": "claim_extraction", "llm_active": False},
+                summary=f"{len(package['claims'])} claims",
+            )
+            return package
+
         if batch_allocation:
             owner_token = package.setdefault(
                 "allocation_owner_token",
@@ -3381,6 +3678,7 @@ class AnalysisFlow:
         if batch_allocation:
             log._atomic_accounting_callback = record_claim_cost
         invocation_id = None
+        regex_offline_kwargs = {"force_offline": True} if not uses_llm else {}
         try:
             with _bedrock_live_attempt(
                 log, batch_allocation=batch_allocation,
@@ -3390,8 +3688,9 @@ class AnalysisFlow:
                     else job["formal_provider_operation_id"]
                 ) is not None,
                 on_accounted=self._formal_accounting_callback(job),
+                **regex_offline_kwargs,
             ) as live:
-                client = BedrockClient(offline=not live)
+                client = _resolve_analysis_client(offline=not live)
                 package["client"] = client
                 if live:
                     invocation_id = self._agos_begin_tool(
@@ -3554,11 +3853,18 @@ class AnalysisFlow:
                 params={"tool_id": narrative_tool_id},
                 summary="Narrative Bedrock blocked by Agent OS tool gate; forcing offline",
             )
-            client.offline = True
+            client = _sync_client_offline(client, offline=True)
+            package["client"] = client
             package["report"], package["evidence"] = _build_report()
-        elif client.offline and not batch_allocation:
+        elif (
+            client.offline
+            and not batch_allocation
+            and getattr(client, "supports_llm_claim_extraction", True)
+        ):
             # Step1 已判離線（未 live 資格 / 預留失敗）：Step3 narrative 不會
             # 憑空變成 live，維持離線、不需要再走一次閘。
+            # 例外：Step1 走純 regex（如 AgentCore bridge）時 `client.offline=True`
+            # 不代表 Step3 敘事無 live 額度，仍須進入下方獨立 live 閘判定 (#1447 F2)。
             package["report"], package["evidence"] = _build_report()
         else:
             # Step3（`build_report` 內的 narrative 呼叫，Bedrock #2）跟 Step1
@@ -3567,7 +3873,9 @@ class AnalysisFlow:
             # （避免這段等待期間才發生的「已達每日上限」被繞過）。
             if batch_allocation:
                 log._atomic_accounting_callback = record_narrative_cost
-                log._force_atomic_offline = client.offline
+                # Pure-regex Step 1 leaves client.offline=True without denying
+                # narrative admission; do not lock Step 3 offline for it (#1447 N1).
+                log._force_atomic_offline = client.offline and _claim_extraction_uses_llm()
             with _bedrock_live_attempt(
                 log, batch_allocation=batch_allocation,
                 formal_pre_reserved=(
@@ -3577,7 +3885,8 @@ class AnalysisFlow:
                 ) is not None,
                 on_accounted=self._formal_accounting_callback(job),
             ) as live:
-                client.offline = not live
+                client = _sync_client_offline(client, offline=not live)
+                package["client"] = client
                 invocation_id = (
                     self._agos_begin_tool(
                         package,
@@ -3641,10 +3950,19 @@ class AnalysisFlow:
                        ),
                    )}
         payload["report"]["memory_lineage"] = memory_counts
+        # #1426：持久化前蓋上血緣章——報告可回溯 run（job）、snapshot、
+        # scoring version 與 Evidence ids；商用發佈另以
+        # `report_lineage.require_report_lineage` 強制齊備。
+        attach_report_lineage(
+            payload["report"],
+            run_id=job["job_id"],
+            snapshot_id=job["snapshot_id"],
+            evidence_ids=extract_evidence_ids(evidence),
+        )
         now = time.time()
         self._conn().execute("BEGIN IMMEDIATE")
         try:
-            self._conn().execute("INSERT OR REPLACE INTO analysis_results VALUES(?,?,?,?,?,?,?,?)",
+            self._conn().execute("INSERT INTO analysis_results VALUES(?,?,?,?,?,?,?,?) ON CONFLICT (result_id) DO UPDATE SET job_id=EXCLUDED.job_id, snapshot_id=EXCLUDED.snapshot_id, coin=EXCLUDED.coin, mode=EXCLUDED.mode, question=EXCLUDED.question, payload_json=EXCLUDED.payload_json, published_at=EXCLUDED.published_at",
                                  (f"result-{job['job_id']}", job["job_id"], job["snapshot_id"], job["coin"], job["mode"], job["question"], json.dumps(payload, ensure_ascii=False), now))
             self._append_lineage(
                 "result_published", entity_type="analysis_result",
@@ -3669,7 +3987,7 @@ class AnalysisFlow:
             )
             answer = payload["report"].get("market_judgment") or "分析完成"
             self._conn().execute(
-                "INSERT OR REPLACE INTO analysis_conversation VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO analysis_conversation VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT (message_id) DO UPDATE SET coin=EXCLUDED.coin, mode=EXCLUDED.mode, role=EXCLUDED.role, content=EXCLUDED.content, question_id=EXCLUDED.question_id, job_id=EXCLUDED.job_id, snapshot_id=EXCLUDED.snapshot_id, created_at=EXCLUDED.created_at",
                 (f"message-{job['job_id']}", job["coin"], job["mode"], "hermes", answer,
                  None, job["job_id"], job["snapshot_id"], now),
             )
@@ -4001,7 +4319,9 @@ class AnalysisFlow:
             return {"agent": "hermes", "state": "continuous",
                     "stages": [{"id": stage, "queued": 0, "current": None, "next_retry_at": None} for stage in STAGES],
                     "queue": {"pending": 0, "capacity": QUEUE_CAPACITY, "backpressure": False},
-                    "dead_letter_count": 0, "updated_at": iso_utc(time.time())}
+                    "dead_letter_count": 0, "updated_at": iso_utc(time.time()),
+                    "retry_dlq": {"retry_queue": [], "dead_letters": [], "stage_durations": [],
+                                  "updated_at": iso_utc(time.time())}}
         stages = []
         for stage in STAGES:
             running = self._conn().execute("""SELECT j.coin,j.mode,j.question,j.snapshot_id,j.origin,j.priority,s.started_at,s.retry_count,s.error
@@ -4023,7 +4343,46 @@ class AnalysisFlow:
                 "queue": {"pending": pending, "capacity": QUEUE_CAPACITY,
                           "backpressure": pending >= QUEUE_CAPACITY,
                           "manual_pending": queued_manual},
-                "dead_letter_count": dead, "updated_at": iso_utc(time.time())}
+                "dead_letter_count": dead, "updated_at": iso_utc(time.time()),
+                "retry_dlq": self.retry_dlq_telemetry()}
+
+    def retry_dlq_telemetry(self, *, limit: int = 50) -> dict[str, Any]:
+        """Queue/retry/DLQ telemetry for commercial analysis packages (#1430).
+
+        Failed packages must stay observable instead of disappearing: this
+        exposes the durable retry queue and dead-letter store with
+        run/snapshot/mode/question dimensions, plus per-stage duration and
+        failure aggregates. Each section is bounded by ``limit``. Raw error
+        text is included here; the public API path redacts it through
+        ``_public_analysis_diagnostics``.
+        """
+        if self._readonly_store_missing():
+            return {"retry_queue": [], "dead_letters": [], "stage_durations": [],
+                    "updated_at": iso_utc(time.time())}
+        bound = max(1, min(limit, 200))
+        retry_rows = [dict(row) for row in self._conn().execute(
+            """SELECT r.job_id, r.stage, r.next_retry_at, r.attempt, r.error,
+                      j.coin, j.mode, j.question, j.snapshot_id, j.origin,
+                      j.state AS job_state
+               FROM analysis_retry_queue r JOIN analysis_jobs j USING(job_id)
+               ORDER BY r.next_retry_at LIMIT ?""", (bound,),
+        ).fetchall()]
+        dead_rows = [dict(row) for row in self._conn().execute(
+            """SELECT job_id, stage, coin, mode, question, snapshot_id,
+                      attempts, error, failed_at
+               FROM analysis_dead_letters
+               ORDER BY failed_at DESC LIMIT ?""", (bound,),
+        ).fetchall()]
+        durations = [dict(row) for row in self._conn().execute(
+            """SELECT stage, count(*) AS runs,
+                      avg(CASE WHEN duration_sec IS NOT NULL THEN duration_sec END) AS avg_duration_sec,
+                      max(CASE WHEN duration_sec IS NOT NULL THEN duration_sec END) AS max_duration_sec,
+                      sum(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failures,
+                      sum(retry_count) AS retries
+               FROM analysis_stage_runs GROUP BY stage ORDER BY stage""",
+        ).fetchall()]
+        return {"retry_queue": retry_rows, "dead_letters": dead_rows,
+                "stage_durations": durations, "updated_at": iso_utc(time.time())}
 
     def job_status(self, job_id: str) -> dict[str, Any] | None:
         """Return one durable job and its atomically published report, if ready."""
@@ -4198,8 +4557,42 @@ class AnalysisFlow:
             jobs.extend(self.enqueue_matrix(snapshot_id))
         return jobs
 
-    def join(self) -> None:
-        for stage in STAGES: self._queues[stage].join()
+    def drain_status(self) -> dict[str, int | float | None]:
+        """Return read-only unfinished work counts for a bounded one-shot drain."""
+        conn = self._conn()
+        pending_jobs = int(conn.execute(
+            "SELECT count(*) FROM analysis_jobs WHERE state IN ('queued','running')"
+        ).fetchone()[0])
+        retry_row = conn.execute(
+            "SELECT count(*), min(next_retry_at) FROM analysis_retry_queue"
+        ).fetchone()
+        return {
+            "pending_jobs": pending_jobs,
+            "retry_queued": int(retry_row[0] or 0),
+            "unfinished_tasks": sum(q.unfinished_tasks for q in self._queues.values()),
+            "live_timers": sum(1 for timer in self._timers if timer.is_alive()),
+            "next_retry_at": float(retry_row[1]) if retry_row[1] is not None else None,
+        }
+
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait for stage queues to drain; return ``False`` if ``timeout`` expires.
+
+        ``timeout=None`` preserves the original unbounded ``Queue.join()`` behavior.
+        """
+        if timeout is None:
+            for stage in STAGES: self._queues[stage].join()
+            return True
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            pending = [q for q in self._queues.values() if q.unfinished_tasks]
+            if not pending:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            with pending[0].all_tasks_done:
+                if pending[0].unfinished_tasks:
+                    pending[0].all_tasks_done.wait(timeout=min(0.1, remaining))
 
     def stop(self) -> None:
         self._stop.set()

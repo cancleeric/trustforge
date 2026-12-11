@@ -1,156 +1,43 @@
-"""Generic execution event log primitives.
+"""TrustForge execution event log compatibility & Hermes public projection.
 
-The public application can map these records to product-specific workflow
-graphs outside this module.  This layer only owns run/event/step structure,
-JSONL compatibility, and defensive secret redaction.
+Generic run/event/step records, JSONL serialization, and secret redaction live in
+``agent_platform_kit.events`` (re-exported here for backward compatibility).
+The Hermes workflow node mapping (``execlog.py``) and the curated public payload
+allowlist below remain in the application layer (#1447).
 """
 from __future__ import annotations
 
-import json
 import re
-from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Mapping
 
-
-REDACTED = "[REDACTED]"
-_SECRET_KEY_MARKERS = (
-    "api_key",
-    "apikey",
-    "auth",
-    "authorization",
-    "credential",
-    "password",
-    "secret",
-    "token",
+from agent_platform_kit.events import (
+    REDACTED,
+    SECRET_KEY_MARKERS,
+    EventProjector,
+    ExecutionEventLog,
+    ExecutionEventRecord,
+    ExecutionRunRecord,
+    ExecutionStepRecord,
+    record_to_dict,
+    redact_secrets,
+    serialize_legacy_jsonl,
 )
 
-
-@dataclass(frozen=True)
-class ExecutionStepRecord:
-    """Generic execution step metadata."""
-
-    step_id: str
-    label: str = ""
-    order: int = 0
-    status: str = "observed"
-
-
-@dataclass(frozen=True)
-class ExecutionEventRecord:
-    """One provider-neutral execution event."""
-
-    ts: str
-    elapsed_sec: float
-    tool: str
-    params: dict[str, Any] = field(default_factory=dict)
-    summary: str = ""
-    step: ExecutionStepRecord | None = None
-
-    def to_legacy_dict(self) -> dict[str, Any]:
-        """Return the existing execution_log.jsonl event shape."""
-
-        return {
-            "ts": self.ts,
-            "elapsed_sec": self.elapsed_sec,
-            "tool": self.tool,
-            "params": self.params,
-            "summary": self.summary,
-        }
-
-
-@dataclass(frozen=True)
-class ExecutionRunRecord:
-    """Generic execution run envelope."""
-
-    run_id: str
-    started_at: str
-    elapsed_sec: float
-    budget_sec: int
-    steps: list[ExecutionStepRecord] = field(default_factory=list)
-
-
-class ExecutionEventLog:
-    """In-memory generic event log with JSONL compatibility serializer."""
-
-    def __init__(self, run_id: str, started_at: str, budget_sec: int):
-        self.run_id = run_id
-        self.started_at = started_at
-        self.budget_sec = budget_sec
-        self.events: list[ExecutionEventRecord] = []
-
-    def append(
-        self,
-        *,
-        ts: str,
-        elapsed_sec: float,
-        tool: str,
-        params: dict[str, Any] | None = None,
-        summary: str = "",
-        step: ExecutionStepRecord | None = None,
-    ) -> ExecutionEventRecord:
-        event = ExecutionEventRecord(
-            ts=ts,
-            elapsed_sec=round(float(elapsed_sec), 2),
-            tool=tool,
-            params=redact_secrets(params or {}),
-            summary=summary,
-            step=step,
-        )
-        self.events.append(event)
-        return event
-
-    def to_jsonl(self) -> str:
-        return serialize_legacy_jsonl(self.events)
-
-    def manifest(self, *, elapsed_sec: float | None = None) -> ExecutionRunRecord:
-        elapsed = self.events[-1].elapsed_sec if elapsed_sec is None and self.events else 0.0
-        if elapsed_sec is not None:
-            elapsed = round(float(elapsed_sec), 2)
-        return ExecutionRunRecord(
-            run_id=self.run_id,
-            started_at=self.started_at,
-            elapsed_sec=elapsed,
-            budget_sec=self.budget_sec,
-            steps=[event.step for event in self.events if event.step is not None],
-        )
-
-
-def serialize_legacy_jsonl(events: list[ExecutionEventRecord]) -> str:
-    """Serialize events using the existing JSONL contract."""
-
-    return "\n".join(json.dumps(event.to_legacy_dict(), ensure_ascii=False) for event in events)
-
-
-def record_to_dict(record: ExecutionRunRecord) -> dict[str, Any]:
-    """Convert run envelope to a JSON-compatible dict."""
-
-    return asdict(record)
-
-
-def redact_secrets(value: Any) -> Any:
-    """Recursively redact obvious secrets from JSON-like structures."""
-
-    if isinstance(value, dict):
-        redacted: dict[str, Any] = {}
-        for key, item in value.items():
-            if _is_secret_key(str(key)):
-                redacted[key] = REDACTED
-            else:
-                redacted[key] = redact_secrets(item)
-        return redacted
-    if isinstance(value, list):
-        return [redact_secrets(item) for item in value]
-    if isinstance(value, tuple):
-        return [redact_secrets(item) for item in value]
-    return value
-
-
-def _is_secret_key(key: str) -> bool:
-    lowered = key.lower().replace("-", "_")
-    if lowered in _SECRET_KEY_MARKERS:
-        return True
-    parts = set(filter(None, re.split(r"[_\W]+", lowered)))
-    return any(marker in parts for marker in _SECRET_KEY_MARKERS)
+__all__ = [
+    "REDACTED",
+    "EventProjector",
+    "ExecutionEventLog",
+    "ExecutionEventRecord",
+    "ExecutionRunRecord",
+    "ExecutionStepRecord",
+    "HermesEventProjector",
+    "PUBLIC_EVENT_FIELDS",
+    "record_to_dict",
+    "redact_secrets",
+    "serialize_legacy_jsonl",
+    "to_public_event_dict",
+    "to_public_events",
+]
 
 
 # ── Public execution-log allowlist (deny-by-default) ───────────────────────
@@ -174,7 +61,7 @@ _PUBLIC_INGESTION_SOURCE_KEYS = frozenset(
 )
 
 
-def _public_params(event: dict) -> dict:
+def _public_params(event: Mapping[str, Any]) -> dict[str, Any]:
     """把 event 的 ``params`` 投影成**只含列舉公開子鍵**的 dict（deny-by-default）。
 
     - ``params.hermes``：**每個 event 都投影**——前端 HermesExecutionPanel 無條件讀
@@ -188,7 +75,7 @@ def _public_params(event: dict) -> dict:
     ``event.params.hermes`` 永遠安全可讀。
     """
     params = event.get("params")
-    hermes = params.get("hermes") if isinstance(params, dict) else None
+    hermes = params.get("hermes") if isinstance(params, Mapping) else None
     out: dict[str, Any] = {
         "hermes": {
             k: hermes[k]
@@ -196,7 +83,7 @@ def _public_params(event: dict) -> dict:
             if isinstance(hermes, dict) and k in hermes
         }
     }
-    if event.get("tool") == "ingestion.source" and isinstance(params, dict):
+    if event.get("tool") == "ingestion.source" and isinstance(params, Mapping):
         for k in _PUBLIC_INGESTION_SOURCE_KEYS:
             if k in params:
                 out[k] = params[k]
@@ -205,12 +92,12 @@ def _public_params(event: dict) -> dict:
 # Defense-in-depth：對投影後的 ``summary`` 字串做 value scrub，把 token-like 明顯
 # secret 形樣換成 [REDACTED]。**主防線是上方 allowlist（直接丟棄 params）；這組
 # pattern 只堵 ``summary`` 本身誤帶 secret 的邊角。**
-# colon-form ``key: value`` scrub 的 key 名集合：對齊 :data:`_SECRET_KEY_MARKERS`
+# colon-form ``key: value`` scrub 的 key 名集合：對齊 :data:`SECRET_KEY_MARKERS`
 # （api_key/apikey/auth/authorization/credential/password/secret/token 全數納入），
 # 並補 passwd/access_token/key 等常見短別名以與上方 URL query-param scrub 覆蓋面
 # 一致——避免 ``token: SECRET`` / ``auth: SECRET`` 等 colon 形樣原樣外露。
 _COLON_SECRET_KEY_ALT = "|".join(
-    _SECRET_KEY_MARKERS + ("passwd", "pw", "access_token", "key")
+    SECRET_KEY_MARKERS + ("passwd", "pw", "access_token", "key")
 )
 # Match the same marker semantics inside composite names that ``_is_secret_key``
 # recognises (for example ``client_secret`` and ``refresh-token``).  Components
@@ -233,7 +120,7 @@ _TOKEN_LIKE_PATTERNS = (
     # ``bearer <token>``
     re.compile(r"(bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE),
     # header / ``key: value``：authorization: ... / password: ... / token: ... ——
-    # key 名集合對齊 _SECRET_KEY_MARKERS（經 _COLON_SECRET_KEY_ALT 展開）。
+    # key 名集合對齊 SECRET_KEY_MARKERS（經 _COLON_SECRET_KEY_ALT 展開）。
     re.compile(
         rf"({_STRUCTURED_SECRET_KEY}:\s*)[^\s,;]+",
         re.IGNORECASE,
@@ -283,23 +170,30 @@ def _scrub_summary(summary: Any) -> Any:
     return summary
 
 
+class HermesEventProjector:
+    """Application-owned public projector for Hermes workflow execution events."""
+
+    def project(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        public = {key: event[key] for key in PUBLIC_EVENT_FIELDS if key in event}
+        if "summary" in public:
+            public["summary"] = _scrub_summary(public["summary"])
+        public["params"] = _public_params(event)
+        return redact_secrets(public)
+
+
+_DEFAULT_PROJECTOR = HermesEventProjector()
+
+
 def to_public_event_dict(event: dict) -> dict:
     """把單一原始 event 投影成**只含公開欄位**的 dict（deny-by-default）。
 
-    只投影 :data:`PUBLIC_EVENT_FIELDS` 中**存在**的鍵（缺的不補）；``params``
-    只透過 :func:`_public_params` 投影列舉的公開子鍵（hermes + ingestion.source
-    摘要），其餘 params 子鍵與任何未列舉欄位一律丟棄。``params`` 恆存在（至少含
-    ``hermes`` 子鍵，確保前端 ``event.params.hermes`` 永不 throw）。投影後對
-    ``summary`` 跑 :func:`_scrub_summary`，再對整份 dict 跑一次 :func:`redact_secrets`
-    作雙保險。
+    委派給 :class:`HermesEventProjector`：只投影 :data:`PUBLIC_EVENT_FIELDS`
+    中**存在**的鍵（缺的不補）；``params`` 只透過 :func:`_public_params` 投影列舉的
+    公開子鍵（hermes + ingestion.source 摘要），其餘一律丟棄。
     """
-    public = {key: event[key] for key in PUBLIC_EVENT_FIELDS if key in event}
-    if "summary" in public:
-        public["summary"] = _scrub_summary(public["summary"])
-    public["params"] = _public_params(event)
-    return redact_secrets(public)
+    return _DEFAULT_PROJECTOR.project(event)
 
 
 def to_public_events(events: list[dict]) -> list[dict]:
     """批量 :func:`to_public_event_dict`，供公開 payload 統一套用。"""
-    return [to_public_event_dict(event) for event in events]
+    return [_DEFAULT_PROJECTOR.project(event) for event in events]

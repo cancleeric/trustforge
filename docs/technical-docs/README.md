@@ -1,5 +1,7 @@
 # TrustForge 技術文件
 
+> ⚠️ **歷史快照提示（2026-12-11）**：本目錄多為競賽時期（AWS EC2／Bedrock）技術文件，下方「2026-08-01 current snapshot」指當日快照，**非現行 GCP 生產狀態**。AWS 已於 2026-12-09 停用（#1488）；現行架構請見 [`../architecture/PRODUCTION-ARCHITECTURE-GCP.md`](../architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
+
 來源：`TrustForge-devlog/docs/`。本目錄以 **Markdown** 作為主 repo 內的技術文件主格式，方便在 GitHub、code review、diff 與 `trustforge/README.md` 文件導覽中閱讀。
 
 另保留一份 HTML 靜態版於 [`html/`](html/)；需要展示原本 devlog 視覺版或離線開瀏覽器時，請看 [`html/index.html`](html/index.html)。

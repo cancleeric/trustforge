@@ -25,6 +25,8 @@ command -v aws >/dev/null || { echo "✗ 找不到 aws cli，請先安裝（見 
 echo "[deploy] 打包 zip…"
 BUILD="$(mktemp -d)"; ZIP="$(pwd)/build/trustforge_lambda.zip"; mkdir -p build
 cp -r src/trustforge "$BUILD/trustforge"
+cp -r src/trustforge_core "$BUILD/trustforge_core"
+cp -r src/agent_platform_kit "$BUILD/agent_platform_kit"
 cp -r data "$BUILD/data"
 cp -r demo "$BUILD/demo"
 PACKAGE_VER=$(python3 -c 'import runpy; print(runpy.run_path("scripts/release_version.py")["package_version"]())')
@@ -35,7 +37,7 @@ PACKAGE_VER=$(python3 -c 'import runpy; print(runpy.run_path("scripts/release_ve
 GIT_VER="v${PACKAGE_VER}"
 printf 'VERSION = "%s"\n' "$GIT_VER" > "$BUILD/trustforge/_version.py"
 echo "[lambda] 版號 = $GIT_VER"
-( cd "$BUILD" && zip -qr "$ZIP" trustforge data demo -x '*/__pycache__/*' )
+( cd "$BUILD" && zip -qr "$ZIP" trustforge trustforge_core agent_platform_kit data demo -x '*/__pycache__/*' )
 rm -rf "$BUILD"
 echo "[deploy] zip = $ZIP ($(du -h "$ZIP" | cut -f1))"
 

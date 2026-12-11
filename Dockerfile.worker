@@ -1,0 +1,33 @@
+# TrustForge 背景分析 worker（Hermes continuous analysis）— GCP Cloud Run 骨架。
+# 跑 scripts/run_analysis_flow.py --daemon：持續分析 5 幣、建每日信任快照、寫成本帳本。
+# 儲存：PostgreSQL（Cloud SQL，Eric 2026-12-09 定案）——需 CACHE_BACKEND=postgres（待實作）。
+#
+# ⚠️ Cloud Run service 模式需監聽 $PORT 才過 startup probe；本 daemon 本身不開 HTTP。
+#    部署時擇一：
+#      (a) 以 Cloud Run **Job** + Cloud Scheduler 週期觸發（建議，符合「批次任務優先 Job」政策）；或
+#      (b) service 模式加一個最小健康端點 sidecar/執行緒（見下方 HEALTH_WRAPPER 註解）。
+# Build from repository root: docker build -f Dockerfile.worker .
+FROM python:3.12-slim
+
+WORKDIR /app
+COPY pyproject.toml ./
+COPY src ./src
+COPY data ./data
+COPY demo ./demo
+COPY skills ./skills
+COPY scripts/run_analysis_flow.py ./scripts/run_analysis_flow.py
+COPY scripts/run_delayed_outcomes.py ./scripts/run_delayed_outcomes.py
+COPY scripts/run_delayed_outcomes_gcp.py ./scripts/run_delayed_outcomes_gcp.py
+COPY scripts/check_atomic_batch_pg_readiness.py ./scripts/check_atomic_batch_pg_readiness.py
+COPY scripts/verify_atomic_batch_pg_consistency.py ./scripts/verify_atomic_batch_pg_consistency.py
+RUN pip install --no-cache-dir -e . "psycopg[binary]==3.2.13"
+RUN useradd --system --create-home --home-dir /home/trustforge --shell /usr/sbin/nologin trustforge \
+    && chown -R trustforge:trustforge /app
+
+ENV PYTHONPATH=/app/src PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+# 離線示範模式（無 BEDROCK_MODEL_ID 時 $0）；真分析需 BEDROCK_MODEL_ID + AWS 憑證。
+ENV TRUSTFORGE_HOME=/app
+USER trustforge
+
+# 常駐分析 daemon。Cloud Run Job 模式直接跑；service 模式需另加健康端點（見檔頭）。
+CMD ["python", "scripts/run_analysis_flow.py", "--daemon"]

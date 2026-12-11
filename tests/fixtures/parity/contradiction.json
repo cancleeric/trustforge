@@ -1,10 +1,10 @@
 {
   "case_id": "contradiction",
-  "commit": "6dbf60487c88d4f108776842539693db3fafab0b",
+  "commit": "ae7dbacb266ddbe0e3838ce9f0b39e567c093ba9",
   "description": "Bullish and bearish claims mixed — some contradict via stance",
   "expected_kernel_output": {
     "abstain": false,
-    "confidence": 0.4631,
+    "confidence": 0.4893,
     "contrarian": [
       "c1",
       "c3"
@@ -21,52 +21,52 @@
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.9983967791713544,
           "reputation": 0.65
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.4
+        "trust": 0.47475951687570317
       },
       {
         "claim_id": "c2",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.9985569855219026,
           "reputation": 0.95
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.5499999999999999
+        "trust": 0.6247835478282854
       },
       {
         "claim_id": "c3",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.99871721757974,
           "reputation": 0.35
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.25
+        "trust": 0.32480758263696097
       },
       {
         "claim_id": "c4",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.9988774753489916,
           "reputation": 0.9
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.525
+        "trust": 0.5998316213023487
       }
     ],
     "supporting": [
@@ -74,37 +74,37 @@
       "c4"
     ],
     "supporting_count": 2,
-    "trust_score": 0.5375
+    "trust_score": 0.612307584565317
   },
   "expected_legacy_brief": {
-    "calibrated_confidence": 0.4631,
-    "confidence": 0.5375,
+    "calibrated_confidence": 0.4893,
+    "confidence": 0.612307584565317,
     "contrarian": [
       {
         "claim_id": "c1",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.9983967791713544,
           "reputation": 0.65
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.4
+        "trust": 0.47475951687570317
       },
       {
         "claim_id": "c3",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.99871721757974,
           "reputation": 0.35
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.25
+        "trust": 0.32480758263696097
       }
     ],
     "query": "BTC outlook",
@@ -114,26 +114,26 @@
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.9985569855219026,
           "reputation": 0.95
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.5499999999999999
+        "trust": 0.6247835478282854
       },
       {
         "claim_id": "c4",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.9988774753489916,
           "reputation": 0.9
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.525
+        "trust": 0.5998316213023487
       }
     ]
   },
@@ -148,7 +148,7 @@
           "meta": {},
           "source": "Reuters",
           "text": "BTC ETF inflows expanded",
-          "timestamp": 0.0,
+          "timestamp": 900.0,
           "url": ""
         },
         "id": "c1",
@@ -163,7 +163,7 @@
           "meta": {},
           "source": "Glassnode",
           "text": "BTC exchange reserves fell",
-          "timestamp": 0.0,
+          "timestamp": 910.0,
           "url": ""
         },
         "id": "c2",
@@ -178,7 +178,7 @@
           "meta": {},
           "source": "anon",
           "text": "guaranteed profit",
-          "timestamp": 0.0,
+          "timestamp": 920.0,
           "url": ""
         },
         "id": "c3",
@@ -193,7 +193,7 @@
           "meta": {},
           "source": "SEC",
           "text": "BTC faces regulatory crackdown",
-          "timestamp": 0.0,
+          "timestamp": 930.0,
           "url": ""
         },
         "id": "c4",

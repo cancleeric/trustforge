@@ -93,16 +93,27 @@ def synthesize_comparison_with_bedrock(
 
         # 記錄 execution event
         if log is not None:
+            call_params: dict[str, Any] = {
+                "attempt": attempt + 1,
+                "total_attempts": max_retries + 1,
+                "latency_sec": round(latency, 3),
+                "input_tokens": result.input_tokens,
+                "output_tokens": result.output_tokens,
+                "model_id": result.model_id,
+            }
+            # 保留 provider 權威成本（如 AgentCore 缺用量的保守上界或遠端自報
+            # cost_usd）；純 BedrockClient 無此屬性時不寫入，由呼叫端用
+            # estimate_cost 計算（#1446 PENDING-13 / R4-1）。
+            authoritative_cost = getattr(client, "last_cost_usd", None)
+            if authoritative_cost is None:
+                authoritative_cost = getattr(
+                    getattr(client, "last_usage", None), "cost_usd", None
+                )
+            if authoritative_cost is not None:
+                call_params["cost_usd"] = float(authoritative_cost)
             log.record(
                 "comparison.bedrock.call",
-                params={
-                    "attempt": attempt + 1,
-                    "total_attempts": max_retries + 1,
-                    "latency_sec": round(latency, 3),
-                    "input_tokens": result.input_tokens,
-                    "output_tokens": result.output_tokens,
-                    "model_id": result.model_id,
-                },
+                params=call_params,
                 summary=f"attempt {attempt + 1}/{max_retries + 1} latency={latency:.3f}s tokens={result.input_tokens}/{result.output_tokens}",
             )
 

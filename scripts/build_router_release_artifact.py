@@ -104,7 +104,9 @@ def main() -> int:
         if not package_match:
             raise SystemExit("cannot resolve trustforge package version")
         package_version = package_match.group(1)
-        for name in ("trustforge", "cryptography", "cffi"):
+        # portalocker backs trustforge.file_locks (#865), which is imported by
+        # the router runtime's ledger and activation-lock dependency chain.
+        for name in ("trustforge", "cryptography", "cffi", "portalocker"):
             candidates = sorted(
                 source_site.glob(name.replace("-", "_") + "-*.dist-info")
             )
@@ -114,6 +116,12 @@ def main() -> int:
                 )
                 shutil.copytree(
                     args.source_root / "src/trustforge_core", site / "trustforge_core"
+                )
+                # trustforge.ports / orchestrator import agent_platform_kit (#1446);
+                # bundle it with the same RECORD provenance coverage.
+                shutil.copytree(
+                    args.source_root / "src/agent_platform_kit",
+                    site / "agent_platform_kit",
                 )
                 dist = site / f"trustforge-{package_version}.dist-info"
                 dist.mkdir()
@@ -138,6 +146,7 @@ def main() -> int:
             roots = [site / name.replace("-", "_"), dist]
             if name == "trustforge":
                 roots.append(site / "trustforge_core")
+                roots.append(site / "agent_platform_kit")
             if name == "cffi":
                 roots.extend(site.glob("_cffi_backend*"))
             for root in roots:

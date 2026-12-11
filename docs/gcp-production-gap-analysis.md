@@ -1,5 +1,7 @@
 # TrustForge GCP 生產部署缺件分析
 
+> ⚠️ **範圍澄清（2026-12-09）**：本文描述的是「manual 人工評分子集」的階段性發布，**不是 TrustForge 正式產品**。正式產品是 Hermes Dashboard 完整應用（見 [`docs/PRODUCTION-TARGET.md`](PRODUCTION-TARGET.md)）。照本文部署＝部署 manual demo，非產品上線。
+
 盤點日期 2026-12-04。GCP 生產首輪限 Cloud Run 首建，以原生 HTTPS 驗收人工證據評分、結果持久化及 Web／CLI 查詢，API 維持私有。LLM、抓取、排程和背景分析維持關閉。AWS 存量盤點、既有業務資料搬遷與切換、正式網域 DNS／TLS 排入後續切換。 [產品母工單 #1475](https://github.com/cancleeric/trustforge/issues/1475)
 
 ## 已備妥

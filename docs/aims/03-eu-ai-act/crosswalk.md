@@ -6,6 +6,8 @@
 >
 > Status: Draft — awaiting licensed EN 18286 text — non-effective
 >
+> Owner: Compliance Counsel (role; named assignment pending CEO)
+>
 > Parent tracking issue: #1264; this PR-A slice: #1265
 >
 > Actor-boundary follow-up: #1286 / F1

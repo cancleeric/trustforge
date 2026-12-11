@@ -1,0 +1,51 @@
+// @vitest-environment jsdom
+
+// #1433 AC3：跨 rail 不得重複/衝突渲染同一信任分數——#1432 的修法
+// （scoreInRail）在此釘死：右軌可見時星系圖不得再渲染分數 readout，
+// 右軌收合（窄視埠）時星系圖必須保留分數，行動版不成為零分數頁面。
+import { render } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
+import CurrencyGalaxy from './CurrencyGalaxy'
+import { buildGalaxyModel } from '../lib/hermesData'
+import { HermesI18nProvider } from './hermesI18n'
+
+function renderGalaxy(scoreInRail: boolean) {
+  const model = buildGalaxyModel(null)
+  return render(
+    <HermesI18nProvider>
+      <CurrencyGalaxy
+        model={model}
+        selectedId={model.coins[0].id}
+        hoveredId={null}
+        focusPulse={false}
+        onSelect={vi.fn()}
+        onHover={vi.fn()}
+        scoreInRail={scoreInRail}
+      />
+    </HermesI18nProvider>,
+  )
+}
+
+function scoreTokenCount(container: HTMLElement): number {
+  // 分數 readout 的形態是「<score>/100」或 telemetry 列的「信任分數 <score>/100」；
+  // 用 /100 結尾的文字節點計數，不受語系 label 影響。
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
+  let count = 0
+  let node
+  while ((node = walker.nextNode())) {
+    if (/\/\s*100/.test(node.textContent ?? '')) count += 1
+  }
+  return count
+}
+
+describe('CurrencyGalaxy score dedup across rails (#1433 AC3)', () => {
+  it('renders no score readout when the right rail owns the score (scoreInRail)', () => {
+    const { container } = renderGalaxy(true)
+    expect(scoreTokenCount(container)).toBe(0)
+  })
+
+  it('keeps the score readout when the rail is collapsed (mobile stays scored)', () => {
+    const { container } = renderGalaxy(false)
+    expect(scoreTokenCount(container)).toBeGreaterThan(0)
+  })
+})

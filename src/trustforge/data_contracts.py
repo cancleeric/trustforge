@@ -498,6 +498,17 @@ def contract_schemas() -> dict[str, dict[str, Any]]:
                 "confidence": {"type": "number"}, "limits": {"type": "array"},
                 "could_flip": {"type": "array"}, "contrarian": {"type": "array"},
                 "generated_at": {"type": "string"}, "direction": {"type": "string"},
+                # #1426 lineage dark fields（optional；never required——additive，
+                # 舊 payload 一律仍驗證通過）。商用報告由
+                # `report_lineage.require_report_lineage` 額外強制四項齊備。
+                "run_id": {"type": "string"},
+                "snapshot_id": {"type": "string"},
+                "scoring_version": {"type": "string"},
+                "evidence_ids": {"type": "array", "items": {"type": "string"}},
+                # 持久化時由 analysis_flow._stage_report_delivery 蓋上的
+                # Agent OS memory 計數（既存行為；補記於 contract 使儲存
+                # payload 與 schema 一致）。
+                "memory_lineage": {"type": ["object", "null"]},
                 "cross_source_signal": {"type": ["object", "null"]},
                 "source_kind_distribution": {
                     "type": ["object", "null"],

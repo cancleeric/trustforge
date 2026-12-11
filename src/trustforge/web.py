@@ -76,8 +76,10 @@ from .schema import COIN_POOL, QuestionType, comparison_to_markdown
 from .brand_logos import coin_logo_html, source_display_name, source_logo_html
 from .budget_guard import (
     DEFAULT_BEDROCK_DAILY_USD_CAP,
+    agentcore_model_id,
     daily_cap_exceeded,
     daily_cap_usd_resolved,
+    model_is_priced,
     narrative_model_priced,
     online_stance_requested,
     warn_if_bedrock_model_unpriced,
@@ -451,7 +453,16 @@ def _bedrock_allowed_resolved(cfg=None) -> tuple[bool, str]:
 
     `cfg`：admin GET handler 已持有剛做完 ConsistentRead 的 config 時傳入
     復用，避免重複讀；一般呼叫端不帶（走 TTL 快取）。"""
-    if not os.getenv("BEDROCK_MODEL_ID"):
+    if os.getenv("TRUSTFORGE_AGENTCORE") == "1":
+        # AgentCore live 閘與 pipeline `narrative_model_priced()` 對齊（#1446）：
+        # 需要 Runtime ARN + 已計價的 TRUSTFORGE_AGENTCORE_MODEL_ID，不再被
+        # 未設定的 BEDROCK_MODEL_ID 誤擋；缺任一項同樣 fail-closed。
+        if not (
+            os.getenv("TRUSTFORGE_AGENTCORE_RUNTIME_ARN", "").strip()
+            and model_is_priced(agentcore_model_id())
+        ):
+            return False, "env"
+    elif not os.getenv("BEDROCK_MODEL_ID"):
         return False, "env"
     cfg = _resolve_cfg(cfg)
     if cfg is _ADMIN_CFG_READ_ERROR:
@@ -564,7 +575,9 @@ COST_BUDGET_USD = os.getenv("COST_BUDGET_USD")
 # 「python 綁定 127.0.0.1（不對外，前面一定有 nginx）」這個拓樸下才安全
 # （見 `main()`：開啟本旗標會強制把監聽 host 收斂成 127.0.0.1，即使
 # `TRUSTFORGE_BIND_HOST` 設了別的值，避免有心人繞過 nginx 直接對 python
-# 打偽造 header 繞過限流）。
+# 打偽造 header 繞過限流）。唯一例外是無 nginx sidecar 的 Cloud Run 私有
+# API 服務：須同時明確設 `TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS=1` 且由
+# Cloud Run 注入 `K_SERVICE`，才允許在 `TRUST_PROXY=1` 下綁定 `0.0.0.0`。
 TRUST_PROXY = os.getenv("TRUSTFORGE_TRUST_PROXY", "").strip().lower() in (
     "1", "true", "yes", "on",
 )
@@ -4426,8 +4439,20 @@ def _render_error_card(title: str, detail: str, *, retry_href: str | None = None
 # ---------------------------------------------------------------------------
 
 
+def _json_default(o):
+    """json.dumps default handler：postgres NUMERIC→Decimal、date/datetime 等
+    非原生型別轉為可序列化形式（sqlite 回 float，postgres 回 Decimal，port 後需此）。"""
+    import datetime as _dt
+    from decimal import Decimal as _Decimal
+    if isinstance(o, _Decimal):
+        return float(o)
+    if isinstance(o, (_dt.datetime, _dt.date)):
+        return o.isoformat()
+    raise TypeError(f"Object of type {o.__class__.__name__} is not JSON serializable")
+
+
 def _json_envelope_ok(data) -> str:
-    return json.dumps({"ok": True, "data": data}, ensure_ascii=False)
+    return json.dumps({"ok": True, "data": data}, ensure_ascii=False, default=_json_default)
 
 
 def _json_envelope_err(code: str, message: str) -> str:
@@ -7618,6 +7643,7 @@ def _handle_api_status(client_ip: str = "") -> tuple[int, str]:
         return 429, _json_envelope_err("rate_limited", str(exc))
 
     from .ingestion.cache import get_freshness_snapshot
+    from .connector_status import connector_credential_statuses
 
     try:
         cache_backend = _status_cache_backend()
@@ -7666,6 +7692,12 @@ def _handle_api_status(client_ip: str = "") -> tuple[int, str]:
             # 讓監控端不需要 grep server log 也能看到「dedup 正在悄悄
             # 降級」——見 `_dedup_prep_failure_health`/`_record_dedup_prep_failure`。
             "dedup": _dedup_prep_failure_health(),
+            # #1429 credential boundary：缺 key／被停用的連接器以狀態呈現
+            # （credential-gated/blocked/archive-required），不再偽裝成
+            # ready 或空成功。純 env 存在性檢查（無網路、無 secret 值／
+            # 路徑——只曝露 env 變數「名稱」與布林），見
+            # connector_status.py 模組 docstring 的安全邊界說明。
+            "connectors": connector_credential_statuses(),
             # AI 友善第三輪：純附加指引欄位，指向本 API 的 OpenAPI spec 與
             # agent 一頁指南，不影響既有讀取端（多一個鍵，不改既有鍵）。
             "docs": {"openapi": "/api/openapi.yaml", "llms_txt": "/llms.txt"},
@@ -9704,6 +9736,43 @@ class Handler(BaseHTTPRequestHandler):
                           "application/json; charset=utf-8", extra_headers={"Allow": "GET"})
 
 
+def _cloud_run_managed_ingress_enabled(environ=None) -> bool:
+    """#1565：顯式 opt-in（預設關）且確實處於 Cloud Run（`K_SERVICE` 非空）。
+
+    僅供無 nginx sidecar 的 Cloud Run 私有 API 服務使用；在本機、EC2 或任何
+    缺少 `K_SERVICE` 的環境設了旗標也無效，維持強制 127.0.0.1 的 fail-closed。
+    """
+    env = os.environ if environ is None else environ
+    return (
+        env.get("TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS", "").strip().lower()
+        in ("1", "true", "yes", "on")
+        and bool(env.get("K_SERVICE", "").strip())
+    )
+
+
+def _resolve_bind_host(*, trust_proxy: bool | None = None, environ=None) -> str:
+    if trust_proxy is None:
+        trust_proxy = TRUST_PROXY
+    env = os.environ if environ is None else environ
+    host = env.get("TRUSTFORGE_BIND_HOST", "0.0.0.0")
+    if trust_proxy and host != "127.0.0.1":
+        if _cloud_run_managed_ingress_enabled(env):
+            logging.info(
+                "Cloud Run managed ingress enabled (K_SERVICE=%s): "
+                "binding %s behind Cloud Run TLS termination",
+                env.get("K_SERVICE", "").strip(),
+                host,
+            )
+            return host
+        logging.warning(
+            "TRUSTFORGE_TRUST_PROXY=1 但 TRUSTFORGE_BIND_HOST=%s 非 127.0.0.1，"
+            "強制改綁 127.0.0.1（信任反代 header 只在 python 不對外時安全）",
+            host,
+        )
+        return "127.0.0.1"
+    return host
+
+
 def main():
     global _ENDPOINT_MANIFEST_BODY
     _ENDPOINT_MANIFEST_BODY = (
@@ -9745,14 +9814,7 @@ def main():
     # 值，也不允許 python 對外直接可連（否則有心人可繞過 nginx 直接對
     # python 打偽造的 X-Real-IP/X-Forwarded-For header，繞過限流）。
     # 預設（TRUST_PROXY 關）沿用舊行為 0.0.0.0，cutover 前不破現有直連部署。
-    host = os.getenv("TRUSTFORGE_BIND_HOST", "0.0.0.0")
-    if TRUST_PROXY and host != "127.0.0.1":
-        logging.warning(
-            "TRUSTFORGE_TRUST_PROXY=1 但 TRUSTFORGE_BIND_HOST=%s 非 127.0.0.1，"
-            "強制改綁 127.0.0.1（信任反代 header 只在 python 不對外時安全）",
-            host,
-        )
-        host = "127.0.0.1"
+    host = _resolve_bind_host()
     # issue #1（CISO High 第二部分）：live token 有設定，但 `TRUST_PROXY`
     # 未開——代表這個 process 沒有可信賴的方式知道自己是不是被 nginx TLS
     # 反代保護在前，可能是直連部署、完全沒有 TLS，live token 有明文 HTTP

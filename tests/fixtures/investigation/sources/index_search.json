@@ -1,0 +1,11 @@
+{
+  "query": "Aurora Protocol v2.4 upgrade",
+  "results": [
+    {
+      "url": "https://aurora.fixture.invalid/announcements/2026-09-25-upgrade",
+      "title": "Aurora Protocol v2.4 Upgrade Notice",
+      "snippet": "Node operators must upgrade to aurora-node v2.4.0 before activation...",
+      "indexed_at": "2026-09-25T10:30:00Z"
+    }
+  ]
+}

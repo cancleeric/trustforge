@@ -1,10 +1,10 @@
 {
   "case_id": "direction",
-  "commit": "6dbf60487c88d4f108776842539693db3fafab0b",
+  "commit": "ae7dbacb266ddbe0e3838ce9f0b39e567c093ba9",
   "description": "Direction inference — bullish majority",
   "expected_kernel_output": {
     "abstain": true,
-    "confidence": 0.191,
+    "confidence": 0.2374,
     "contrarian": [
       "c1"
     ],
@@ -21,93 +21,93 @@
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.9983967791713544,
           "reputation": 0.65
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.4
+        "trust": 0.47475951687570317
       },
       {
         "claim_id": "c2",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.9985569855219026,
           "reputation": 0.95
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.5499999999999999
+        "trust": 0.6247835478282854
       },
       {
         "claim_id": "c3",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.99871721757974,
           "reputation": 0.95
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.5499999999999999
+        "trust": 0.624807582636961
       }
     ],
     "supporting": [
-      "c2",
-      "c3"
+      "c3",
+      "c2"
     ],
     "supporting_count": 2,
-    "trust_score": 0.5499999999999999
+    "trust_score": 0.6247955652326231
   },
   "expected_legacy_brief": {
-    "calibrated_confidence": 0.191,
-    "confidence": 0.5499999999999999,
+    "calibrated_confidence": 0.2374,
+    "confidence": 0.6247955652326231,
     "contrarian": [
       {
         "claim_id": "c1",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.9983967791713544,
           "reputation": 0.65
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.4
+        "trust": 0.47475951687570317
       }
     ],
     "query": "BTC outlook",
     "supporting": [
       {
-        "claim_id": "c2",
-        "components": {
-          "corroboration": 0.0,
-          "manipulation": 0.0,
-          "recency": 0.5,
-          "reputation": 0.95
-        },
-        "info_flags": [],
-        "manip_flags": [],
-        "reputation_trace": null,
-        "trust": 0.5499999999999999
-      },
-      {
         "claim_id": "c3",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 0.99871721757974,
           "reputation": 0.95
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.5499999999999999
+        "trust": 0.624807582636961
+      },
+      {
+        "claim_id": "c2",
+        "components": {
+          "corroboration": 0.0,
+          "manipulation": 0.0,
+          "recency": 0.9985569855219026,
+          "reputation": 0.95
+        },
+        "info_flags": [],
+        "manip_flags": [],
+        "reputation_trace": null,
+        "trust": 0.6247835478282854
       }
     ]
   },
@@ -122,7 +122,7 @@
           "meta": {},
           "source": "Reuters",
           "text": "BTC ETF flows positive",
-          "timestamp": 0.0,
+          "timestamp": 900.0,
           "url": ""
         },
         "id": "c1",
@@ -137,7 +137,7 @@
           "meta": {},
           "source": "Glassnode",
           "text": "BTC reserves drop",
-          "timestamp": 0.0,
+          "timestamp": 910.0,
           "url": ""
         },
         "id": "c2",
@@ -152,7 +152,7 @@
           "meta": {},
           "source": "Glassnode",
           "text": "BTC miner selling pressure",
-          "timestamp": 0.0,
+          "timestamp": 920.0,
           "url": ""
         },
         "id": "c3",

@@ -1,13 +1,13 @@
 {
   "case_id": "pit_boundary",
-  "commit": "6dbf60487c88d4f108776842539693db3fafab0b",
-  "description": "Point-in-time recency at boundary — old vs fresh timestamps",
+  "commit": "ae7dbacb266ddbe0e3838ce9f0b39e567c093ba9",
+  "description": "Point-in-time recency at 12h half-life boundary — 12h-old (0.5) vs fresh (1.0)",
   "expected_kernel_output": {
     "abstain": true,
     "confidence": 0.0,
     "contrarian": [
-      "c1",
-      "c2"
+      "c2",
+      "c1"
     ],
     "decision_state": "abstain",
     "direction": "不明",
@@ -35,13 +35,13 @@
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 1.0,
           "reputation": 0.65
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.4
+        "trust": 0.475
       }
     ],
     "supporting": [],
@@ -53,20 +53,20 @@
     "confidence": 0.0,
     "contrarian": [
       {
-        "claim_id": "c1",
+        "claim_id": "c2",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
-          "recency": 0.5,
+          "recency": 1.0,
           "reputation": 0.65
         },
         "info_flags": [],
         "manip_flags": [],
         "reputation_trace": null,
-        "trust": 0.4
+        "trust": 0.475
       },
       {
-        "claim_id": "c2",
+        "claim_id": "c1",
         "components": {
           "corroboration": 0.0,
           "manipulation": 0.0,
@@ -93,7 +93,7 @@
           "meta": {},
           "source": "Reuters",
           "text": "BTC old news",
-          "timestamp": 0.0,
+          "timestamp": -42200.0,
           "url": ""
         },
         "id": "c1",
@@ -108,7 +108,7 @@
           "meta": {},
           "source": "Reuters",
           "text": "BTC fresh news",
-          "timestamp": 0.0,
+          "timestamp": 1000.0,
           "url": ""
         },
         "id": "c2",

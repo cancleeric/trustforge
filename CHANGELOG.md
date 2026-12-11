@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.29.2 — 2026-12-12
+
+- release: automatic version preparation.
+
+## v0.29.1 — 2026-12-11
+
+- release: automatic version preparation.
+
+## v0.29.0 — 2026-12-09
+
+Commercial MVP 七項＋AIMS 五項＋GCP 網域切換路徑：
+- commercial evidence hash 執行期驗證（#1428）、run lineage 蓋章＋商用 profile（#1426）、snapshot isolation 回歸（#1427）、connector credential 四態上 /api/status（#1429）、retry/DLQ telemetry（#1430）、dashboard 信任分數單一權威（#1432）、前端 transition tests（#1433）
+- AIMS：首份 approved-effective 文件（#1242）、風險三實例＋分級帶（#1244）、tabletop 執行＋重現腳本（#1243）、CAPA 真案閉環＋獨立審查（#1245）、SoA 整合＋一致性檢查腳本（#1246）
+- GCP：正式網域切換腳本＋離線演練（#1494）；develop 回歸修復（GREATEST sqlite、package-ownership）
+
+## v0.28.0 — 2026-12-09
+
+- release: automatic version preparation.
+
 ## v0.27.53 — 2026-12-08
 
 - release: automatic version preparation.
