@@ -44,7 +44,10 @@ Public surface
 * :func:`emit_for_failed_job` — FAILURE hook.
 
 Both emit helpers accept the owning :class:`AnalysisFlow` only to read its
-SQLite connection and on-disk path; they never mutate it.
+analysis connection and (on the local file backend) on-disk path; they never
+mutate it.  Event persistence uses Cloud SQL PostgreSQL when
+``ANALYSIS_BACKEND=postgres`` or ``TRUSTFORGE_LEARNING_EVENT_BACKEND=postgres``
+(#1114), and defaults to the local ``FileLearningEventStore`` otherwise.
 """
 from __future__ import annotations
 
@@ -336,13 +339,25 @@ def _fetch_dead_letter_row(conn: sqlite3.Connection, job_id: str) -> dict[str, A
 
 
 def _build_store(flow: "AnalysisFlow"):
-    """Construct the canonical FileLearningEventStore next to the analysis DB.
+    """Construct the learning-event store for the configured backend (#1114).
 
-    Path layout mirrors the existing :func:`default_learning_event_directory`
-    convention but anchors to this flow's on-disk database so a test or
-    multi-instance deployment never crosses flows.
+    ``ANALYSIS_BACKEND=postgres`` (or an explicit
+    ``TRUSTFORGE_LEARNING_EVENT_BACKEND=postgres``) selects the DML-only
+    Cloud SQL ``PostgresLearningEventStore`` so one-shot Cloud Run Jobs never
+    lose events on ephemeral container storage; ``flow.path`` is not touched
+    on that path.  Unset/``sqlite`` (or explicit ``file``/``sqlite`` override)
+    preserves the original :class:`FileLearningEventStore` anchored next to
+    this flow's on-disk database so tests and local runs never cross flows.
     """
     from pathlib import Path
+
+    from .pg_learning_event_store import (
+        PostgresLearningEventStore,
+        resolve_learning_event_backend,
+    )
+
+    if resolve_learning_event_backend() == "postgres":
+        return PostgresLearningEventStore.from_env()
 
     from .learning_event_store import FileLearningEventStore
 
