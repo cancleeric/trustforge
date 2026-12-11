@@ -156,10 +156,10 @@ def _resolve_as_of(raw: str | None, clock: Callable[[], datetime]) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def _default_connect_factory() -> Callable[[], Any]:
+def _default_connect_factory(env: Mapping[str, str] | None = None) -> Callable[[], Any]:
     from trustforge.pg_connect import make_connect
 
-    return make_connect()
+    return make_connect(env=env)
 
 
 def main(
@@ -237,7 +237,12 @@ def main(
 
     if store is None:
         try:
-            connect = (connect_factory or _default_connect_factory)()
+            factory = (
+                connect_factory
+                if connect_factory is not None
+                else lambda: _default_connect_factory(env)
+            )
+            connect = factory()
             store = PostgresDelayedOutcomeStore(connect)
         except Exception:
             summary = _precondition_summary(
