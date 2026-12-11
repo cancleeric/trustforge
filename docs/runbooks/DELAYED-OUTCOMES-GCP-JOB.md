@@ -38,7 +38,7 @@ Cloud Scheduler（UTC cron，建議每小時）
    - `as_first_known`：一旦 `labeled` 或過 72h cutoff 轉缺價 `unavailable` 即為終態（`already_terminal`），後續 provider 修訂不改寫；`CALENDAR_GAP` 不視為永久終態（先給 72h 寬限，且日曆補齊後仍可結案）。
    - `latest_official`：官方收盤修訂（含已準時 labeled 後 >72h 的正式追溯修訂，如拆股回溯調整）或晚到資料（D8）到貨時，新增 `outcome_version + 1` 並設 `supersedes_outcome_id = 前一版 outcome_id`；`outcome_version` 從 1 開始嚴格單調遞增（上限 100 版／邏輯鍵）。
    - 晚到資料（`available_at > matures_at + 72h`）不得直接產生 v1 `labeled`，必須先有 `unavailable(LATE_AFTER_CUTOFF)` 前版才能建立 labeled successor。
-   - **候選公平排程（EDF＋輪轉分頁分桶）**：`list_predictions` 先以最早未觀測 horizon 的到期下界（`available_time + 1d/7d/14d`）**最早到期優先（EDF）**選取已到期單（每筆最遲 72h 內轉 `labeled`／`unavailable` 自動退出佇列，杜絕雙向飢餓）；剩餘名額再用 **24 個小時雜湊分桶＋輪轉 `OFFSET ((visit * limit) % bucket_total)`** 輪詢（預設監測窗口 45 天），即使單桶筆數大於 `limit` 也能逐輪推進直至全量覆蓋。anti-join 走 `idx_learning_events_outcome_source`（含 `source_event_identity`、`market_data_variant`、`contract_version`、`horizon`）。
+   - **候選公平排程（EDF＋輪轉分頁分桶）**：`list_predictions` 以 **EDF** 選取已到期單：未觀測／`pending` horizon 以到期下界（`available_time + 1d/7d/14d`）排程，可恢復的 `unavailable(CALENDAR_GAP/LATE_AFTER_CUTOFF)` 於記錄 **1 小時後**重回每小時 EDF 佇列（排序上未觀測到期單優先於純恢復單，杜絕雙向飢餓）；已 `labeled`（`latest_official` 修訂監測）與暫未到期單則以剩餘名額走 **24 個小時雜湊分桶＋輪轉 `OFFSET ((visit * remaining) % bucket_total)`**（步進與頁大小一致，預設監測窗口 45 天），單桶筆數大於 `limit` 也能逐輪推進直至全量覆蓋。anti-join／LATERAL 走 `idx_learning_events_outcome_source`（含 `source_event_identity`、`market_data_variant`、`contract_version`、`horizon`）。
 5. **資料庫層防分叉與跨 `as_of` 收斂**：`INSERT ... ON CONFLICT DO NOTHING` 搭配 `PRIMARY KEY (identity)` 與 `UNIQUE (logical_key, revision)`。兩個 Job 以不同牆鐘 `as_of` 產生同一 `outcome_id` 時，`labeled_at`／`available_time` 等執行時戳差異會在衝突後按 `(logical_key, revision)` 重讀勝出事件並驗證語意等價，收斂為 `idempotent`；若為不同語意內容（如 `latest_official` 新行情），則拋出暫時性衝突，於重試時重讀 `current_outcome` 後 supersede 或收斂，**不需檔案鎖**。
 6. **不可冒充生產权威**：runner 會以 NFKC＋`casefold()` 正規化檢查，拒絕 `FixtureAuthorityRegistry`（含子類）及 `authority_id`、`calendar_id`、`provider`／`dataset_version`／`methodology_version` 含 `fixture`／`synthetic`／`mock`／`dummy`／`fake`／`sandbox`／`stub`／`sample` 的來源，也拒絕 `split-v1`／`split_v1` 等變體；並核對 `MarketDataSnapshot.authority_id == authority.authority_id`。
 7. **校準下游銜接**：`delayed_outcome_labeler.validate_canonical_delayed_outcome(..., trusted_market_data_authority=...)` 與 `calibration_dataset.build_confidence_calibration_dataset(..., trusted_market_data_authority=...)` 保留原 fixture 路徑不變，新增向後相容的生產权威驗證分支（向权威重取 PIT 日曆與價格快照並做逐位元 canonical 重算比對）。
@@ -108,12 +108,11 @@ stdout 只輸出一行 JSON summary；日誌僅含 `analysis_digest`（SHA-256 �
 ⚠️ **Secret 掛載路徑二擇一（授權前提不同）**：`gcloud run jobs` v2 **不支援**以 `/` 開頭的 key 掛載 secret volume（會拋 `ConfigurationError`）；`/var/run/hauth-app/dsn` 是由集團 **hAuth 部署控制面**掛載的。
 
 - **路徑 A（首選，正式上線）— 經 hAuth 受控部署**：由 Eric 授權走 hAuth release workflow，將 `trustforge_app`（純密碼）掛載至 `/var/run/hauth-app/dsn`，並設定 `TRUSTFORGE_DATABASE_PASSWORD_FILE=/var/run/hauth-app/dsn`（密碼不進容器 env）。
-- **路徑 B（僅限手動 gcloud 應急／驗收，需 Eric 授權）**：以 `--set-secrets=TRUSTFORGE_DB_PASSWORD=trustforge_app:latest` 注入，並在 entrypoint 立即寫入 `0600` tmpfs 檔（Cloud Run `/tmp` 為記憶體檔案系統）、從 `os.environ` 移除後 `exec` 主程式，避免密碼長駐 env／`/proc`：
+- **路徑 B（僅限手動 gcloud 應急／驗收，需 Eric 授權）**：以 `--set-secrets=TRUSTFORGE_DB_PASSWORD=trustforge_app:latest` 注入，並直接呼叫受版控的 **`scripts/run_delayed_outcomes_gcp.py`**（已隨 `Dockerfile.worker` 打包）。該腳本以 `os.open(..., 0o600 | O_EXCL)` 將密碼寫入 `/tmp/.tf-db-pw-<pid>` tmpfs 檔、`os.environ.pop` 清除環境變數後 `exec` 主程式；`--args` 不含任何 `;` 或程式碼字串，不會被 gcloud 分隔符切斷：
   ```bash
-  --command="python" \
-  --args="-c,import os; fd=os.open('/tmp/.tf-db-pw', os.O_WRONLY|os.O_CREAT|os.O_TRUNC, 0o600); os.write(fd, os.environ.pop('TRUSTFORGE_DB_PASSWORD').encode()); os.close(fd); os.environ['TRUSTFORGE_DATABASE_PASSWORD_FILE']='/tmp/.tf-db-pw'; os.execvp('python', ['python', 'scripts/run_delayed_outcomes.py'])"
+  --command="python" --args="scripts/run_delayed_outcomes_gcp.py,--dry-run,--limit,50"
   ```
-  （注意：`--args` 含逗號時請改用 `--args=^;^...` 自訂分隔符或 YAML Job spec，避免 gcloud 逗號切分。）
+  ⚠️ **殘留邊界**：`--set-secrets=ENV=...` 在容器啟動瞬間會將密碼注入 bootstrap 行程的 env（僅存在於記憶體，不進 argv／日誌）；entrypoint 在 `exec` 前已將其從 env 移除，因此長駐執行的 runner 行程 env 與 `/proc/<pid>/environ` 皆不含明文密碼，tmpfs 檔權限為 `0600`。若要求連啟動瞬間都不經 env，必須使用路徑 A（hAuth 檔案掛載）。
 
 以下指令以**路徑 B** 為例（先保持雙重開關關閉）：
 
@@ -123,7 +122,7 @@ REGION=asia-east1
 JOB=trustforge-delayed-outcomes-production
 IMAGE=asia-east1-docker.pkg.dev/${PROJECT}/trustforge/worker:<approved-tag>
 
-# 1) 建立 one-shot Job（路徑 B：0600 tmpfs bootstrap；正式上線請改用路徑 A hAuth）
+# 1) 建立 one-shot Job（路徑 B：受版控 entrypoint；正式上線請改用路徑 A hAuth）
 gcloud run jobs create "${JOB}" \
   --project="${PROJECT}" --region="${REGION}" \
   --image="${IMAGE}" \
@@ -132,7 +131,7 @@ gcloud run jobs create "${JOB}" \
   --set-secrets="TRUSTFORGE_DB_PASSWORD=trustforge_app:latest" \
   --set-env-vars="TRUSTFORGE_DATABASE_HOST=/cloudsql/<project>:${REGION}:squid-postgres-prod,CACHE_BACKEND=postgres" \
   --command="python" \
-  --args="^;^-c;import os; fd=os.open('/tmp/.tf-db-pw', os.O_WRONLY|os.O_CREAT|os.O_TRUNC, 0o600); os.write(fd, os.environ.pop('TRUSTFORGE_DB_PASSWORD').encode()); os.close(fd); os.environ['TRUSTFORGE_DATABASE_PASSWORD_FILE']='/tmp/.tf-db-pw'; os.execvp('python', ['python', 'scripts/run_delayed_outcomes.py', '--dry-run', '--limit', '50'])" \
+  --args="scripts/run_delayed_outcomes_gcp.py,--dry-run,--limit,50" \
   --task-timeout=600s --max-retries=0
 
 # 2) 雙重開關關閉時驗收：exit 0、status="disabled"、零 DB 連線
@@ -154,7 +153,7 @@ gcloud run jobs execute "${JOB}" --project="${PROJECT}" --region="${REGION}" --w
 
 ## 7. 正式啟用與 Cloud Scheduler 掛載
 
-1. 將 Job 改為正式執行（路徑 A hAuth 直接 `command=["python"], args=["scripts/run_delayed_outcomes.py"]`；路徑 B 將 bootstrap `args` 中的 `'--dry-run'` 移除後 `gcloud run jobs update`）。
+1. 將 Job 改為正式執行（路徑 A hAuth：`command=["python"], args=["scripts/run_delayed_outcomes.py"]`；路徑 B：`command=["python"], args=["scripts/run_delayed_outcomes_gcp.py"]`，移除 `--dry-run`／`--limit` 後 `gcloud run jobs update`）。
 2. 手動執行一次 one-shot 並確認 exit 0、`failed=0`、重跑同一 `--as-of` 時 `created=0`（冪等驗收）。
 3. 建立每小時 Cloud Scheduler（UTC 每小時第 15 分，避開整點分析高峰）：
    ```bash

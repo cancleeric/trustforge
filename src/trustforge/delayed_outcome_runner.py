@@ -737,6 +737,19 @@ def compute_outcome_state(
             and predecessor.payload.get("maturity") == "labeled"
             and predecessor.payload.get("market_data_revision") != revision
         )
+        if official_revision_of_labeled and predecessor is not None:
+            previous_selected = predecessor.provenance["source_record"].get("selected_prices")
+            if not isinstance(previous_selected, Mapping):
+                raise LearningEventError("stale price rollback cannot supersede newer label")
+            for endpoint, current_price in (("start", start_price), ("target", target_price)):
+                prior_price = previous_selected.get(endpoint)
+                if (
+                    current_price is not None
+                    and isinstance(prior_price, Mapping)
+                    and _parse_datetime(current_price.available_at, "price available_at")
+                    < _parse_datetime(prior_price.get("available_at"), "previous price available_at")
+                ):
+                    raise LearningEventError("stale price rollback cannot supersede newer label")
         if late_selected and not official_revision_of_labeled and (
             predecessor is None
             or predecessor.payload.get("maturity") != "unavailable"

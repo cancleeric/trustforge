@@ -128,9 +128,10 @@ def _candidate_cte(
 ) -> tuple[str, tuple[Any, ...]]:
     """Index-backed candidate CTE using ``idx_learning_events_outcome_source``.
 
-    ``next_due_at`` tracks only horizons with no committed observation yet
-    (NULL/pending); each drains to labeled/unavailable within <=72h so the EDF
-    queue self-drains and cannot be clogged by terminal or labeled history.
+    ``next_due_at`` covers unobserved/pending horizons (lower-bound maturity)
+    plus recoverable ``unavailable`` horizons (1h after they were recorded).
+    Labeled and permanently unavailable horizons are excluded.  Placeholder
+    order is fixed at $1..$9 (+ $10..$13 when ``bucket_extra`` is present).
     """
 
     terminal_probe = (
@@ -146,24 +147,36 @@ def _candidate_cte(
         "AND (%s = 'as_first_known' "
         "OR o.event_json->'payload'->>'reason_code' <> 'LATE_AFTER_CUTOFF'))))"
     )
-    open_probe = (
-        "EXISTS (SELECT 1 FROM trustforge.learning_events AS o "
+    schedule_lateral = (
+        "LEFT JOIN LATERAL (SELECT MIN(CASE "
+        "WHEN o.identity IS NULL OR o.event_json->'payload'->>'maturity' = 'pending' "
+        "THEN p.available_time + CASE r.horizon "
+        "WHEN 'T+1' THEN INTERVAL '1 day' WHEN 'T+7' THEN INTERVAL '7 days' "
+        "ELSE INTERVAL '14 days' END "
+        "WHEN o.event_json->'payload'->>'maturity' = 'unavailable' "
+        "THEN o.available_time + INTERVAL '1 hour' ELSE NULL END) AS next_due_at, "
+        "BOOL_OR(o.identity IS NULL OR o.event_json->'payload'->>'maturity' = 'pending') "
+        "AS has_fresh_due FROM req r "
+        "LEFT JOIN LATERAL (SELECT o.identity, o.available_time, o.event_json "
+        "FROM trustforge.learning_events AS o "
         "WHERE o.kind = 'delayed_outcome' AND o.tenant_id = p.tenant_id "
         "AND o.event_json->'payload'->>'source_event_identity' = p.identity "
         "AND o.event_json->'payload'->>'market_data_variant' = %s "
         "AND o.event_json->'payload'->>'contract_version' = %s "
         "AND o.event_json->'payload'->>'horizon' = r.horizon "
-        "AND o.event_json->'payload'->>'maturity' IN ('labeled', 'unavailable'))"
+        "ORDER BY o.revision DESC LIMIT 1) o ON TRUE "
+        "WHERE o.identity IS NULL OR NOT ("
+        "o.event_json->'payload'->>'maturity' = 'labeled' "
+        "OR (o.event_json->'payload'->>'maturity' = 'unavailable' "
+        "AND o.event_json->'payload'->>'reason_code' NOT IN ('LATE_AFTER_CUTOFF', 'CALENDAR_GAP')))"
+        ") sched ON TRUE"
     )
     cte = (
         "WITH req AS (SELECT unnest(%s::text[]) AS horizon), "
         "candidates AS (SELECT p.identity, p.available_time, p.event_json, "
         f"(SELECT COUNT(*) FROM req r WHERE {terminal_probe}) AS terminal_count, "
-        "(SELECT MIN(p.available_time + CASE r.horizon "
-        "WHEN 'T+1' THEN INTERVAL '1 day' WHEN 'T+7' THEN INTERVAL '7 days' "
-        "ELSE INTERVAL '14 days' END) FROM req r WHERE NOT "
-        f"{open_probe}) AS next_due_at "
-        "FROM trustforge.learning_events AS p "
+        "sched.next_due_at, COALESCE(sched.has_fresh_due, FALSE) AS has_fresh_due "
+        f"FROM trustforge.learning_events AS p {schedule_lateral} "
         "WHERE p.kind = 'historical_non_evidentiary' AND p.tenant_id = %s "
         "AND p.available_time <= %s "
         "AND p.event_json->'payload'->>'event_type' = 'analysis-quality.v1' "
@@ -192,7 +205,7 @@ def _due_query(
     sql = (
         f"{cte} SELECT event_json FROM candidates "
         "WHERE terminal_count < %s AND next_due_at <= %s "
-        "ORDER BY next_due_at ASC, available_time ASC, identity ASC LIMIT %s"
+        "ORDER BY has_fresh_due DESC, next_due_at ASC, available_time ASC, identity ASC LIMIT %s"
     )
     return sql, (*params, len(horizons), _timestamp(as_of), limit)
 
@@ -204,9 +217,9 @@ def _bucket_query(
 ) -> tuple[str, tuple[Any, ...]]:
     """Count or page non-due candidates in the current hourly hash bucket.
 
-    Paging uses ``OFFSET (visit * limit) % total`` so every bucket visit
-    advances by ``limit`` rows and wraps around, draining buckets larger than
-    ``limit`` without any mutable scheduler state.
+    $10..$13 bind ``(as_of_iso, revision_window_days, revision_buckets,
+    bucket_index)`` in exact SQL placeholder order.  Paging uses
+    ``OFFSET (visit * page_size) % total`` so stride always equals page size.
     """
 
     bucket_extra = (
@@ -219,21 +232,18 @@ def _bucket_query(
         tenant_id=tenant_id, as_of=as_of, horizons=horizons, market_data_variant=market_data_variant,
         bucket_extra=bucket_extra,
     )
-    # Insert bucket params right after the base CTE params (they belong to the inner WHERE).
-    where_tail = (
-        "WHERE terminal_count < %s AND (next_due_at IS NULL OR next_due_at > %s)"
+    bucket_params = (
+        *base_params, as_of_iso, revision_window_days, revision_buckets, bucket_index,
     )
+    where_tail = "WHERE terminal_count < %s AND (next_due_at IS NULL OR next_due_at > %s)"
     if count_only:
         sql = f"{cte} SELECT COUNT(*) FROM candidates {where_tail}"
-        return sql, (*base_params, revision_window_days, revision_buckets, bucket_index, len(horizons), as_of_iso)
+        return sql, (*bucket_params, len(horizons), as_of_iso)
     sql = (
         f"{cte} SELECT event_json FROM candidates {where_tail} "
         "ORDER BY available_time ASC, identity ASC LIMIT %s OFFSET %s"
     )
-    return sql, (
-        *base_params, revision_window_days, revision_buckets, bucket_index,
-        len(horizons), as_of_iso, limit, offset,
-    )
+    return sql, (*bucket_params, len(horizons), as_of_iso, limit, offset)
 
 
 class PostgresDelayedOutcomeStore:
@@ -392,7 +402,7 @@ class PostgresDelayedOutcomeStore:
                             as_of.astimezone(timezone.utc).timestamp()
                             // (3600 * self._revision_buckets)
                         )
-                        offset = (visit * limit) % total
+                        offset = (visit * remaining) % total
                         page_sql, page_params = _bucket_query(
                             **bucket_kwargs, limit=remaining, offset=offset
                         )
