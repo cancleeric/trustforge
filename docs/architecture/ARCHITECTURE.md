@@ -39,7 +39,7 @@ TrustScore = w_src · SourceReputation
 - **SourceReputation**：來源歷史可信度（白名單/黑名單 + 動態學習），鏈上 > 監管 > 主流新聞 > 匿名社群。
 - **CrossSourceCorroboration**：同一主張被幾個**獨立**來源佐證（去除轉發回音室）。
 - **RecencyDecay**：時效指數衰減，加密市場資訊半衰期短。
-- **ManipulationPenalty**：拉盤喊單 / bot 轉發 / 情緒極化偵測（Bedrock judge 輔助）。
+- **ManipulationPenalty**：拉盤喊單 / bot 轉發 / 情緒極化偵測（純關鍵詞啟發式 `manipulation_penalty`，零 IO；競賽時期規劃的 LLM judge 輔助未接入）。
 
 權重可調，預設見 `trust/scoring.py::DEFAULT_WEIGHTS`。
 最終對 query 相關主張做信任加權聚合，產出 `TrustedBrief`（含支撐證據與反方證據）。
@@ -60,7 +60,7 @@ Layer 2 的計算邏輯封裝為 **Trust Kernel**（`trust/kernel.py`），作�
 ### Layer 3 — Agent（編排 + 溯源生成）
 
 - 輸入：`TrustedBrief`（已加權、已附溯源）。
-- Bedrock agent 生成市場分析，**強制引用** brief 中的 claim id → 輸出帶溯源。
+- 生成市場分析並**強制引用** brief 中的 claim id → 輸出帶溯源（現行 GCP 生產 `llm_mode=off`，由規則式管線產出；Bedrock agent 為競賽時期／未來啟用 LLM 時的選項，見 #863）。
   - 產出：結論 + 資訊完整度分數 + 反方證據 + provenance 鏈。
 
 ---
@@ -111,6 +111,8 @@ ModelHub poll 本身最多 5 分鐘，且每一階段都再檢查剩餘 executio
 要求五個互異 `req_no`，避免不同幣種誤用同一 submission。
 
 ## SageMaker 訓練後端（#704）
+
+> ⛔ **歷史／可選 AWS 後端（現行 GCP 未使用）**：本節為競賽時期設計的 AWS SageMaker／S3 訓練後端；AWS 已於 2026-12-09 停用（#1488），GCP 生產未設定 SageMaker 或 S3，請勿在現行環境切換 `TRAINING_BACKEND=sagemaker`。
 
 ModelHub 與 SageMaker 是**同等級**的訓練平台（都有 GPU、都能跑 fit、都產 artifact），
 由環境變數 `TRAINING_BACKEND=sagemaker|modelhub` 選擇後端。兩者不是上下游關係。
@@ -201,7 +203,7 @@ RSS `<author>`/`dc:creator`），連接器選填寫入 `Document.meta["author"]`
 `/api/overview`、`/api/history` 等公開（免認證，僅 rate-limit）JSON 端
 點對外回應一律在序列化邊界過濾掉這兩個欄位（`web._public_evidence_dict()`
 / `web._public_snapshot_dict()`），`web.py` SSR 路由與 `lambda_handler.py`
-（Lambda Function URL 生產入口）共用同一份 payload 組裝函式
+（舊競賽 Lambda Function URL 入口，已於 2026-12-09 退役）共用同一份 payload 組裝函式
 （`web._build_analyze_json_payload()` / `web._build_comparison_json_payload()`），
 不會把來源平台使用者名稱洩漏給任意呼叫端；內部資料本身不受影響。
 TrustForge 沒有獨立的 `/api/compare` 端點，比較分析走的是

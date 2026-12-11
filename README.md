@@ -1,6 +1,6 @@
 # TrustForge Hermes（信源熔爐）
 
-> 🚩 **部署／發版前必讀**：正式產品是下方的 **Hermes Dashboard 完整應用**，不是 repo 內並存的「manual 人工評分子集」（精簡 demo）。現行生產**只運行於 GCP Cloud Run＋Cloud SQL PostgreSQL**（`trustforge-web-production` Service、`trustforge-api-production` Service、`trustforge-worker-production` Job）；**AWS EC2／SSM／DynamoDB／Lambda 已於 2026-12-09 停用**（#1488），不再是部署或回退目標。產品定義與正式拓樸見 [`docs/PRODUCTION-TARGET.md`](docs/PRODUCTION-TARGET.md) 與 [`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md)；目前 LLM 為 `llm_mode=off`（#863），Whale Alert／CMC／Etherscan Admin 密鑰寫入尚無 GCP 後端（#1565）。
+> 🚩 **部署／發版前必讀**：正式產品是下方的 **Hermes Dashboard 完整應用**，不是 repo 內並存的「manual 人工評分子集」（精簡 demo）。現行生產**只運行於 GCP Cloud Run＋Cloud SQL PostgreSQL**（`trustforge-web-production` Service、`trustforge-api-production` Service、`trustforge-worker-production` Job）；**AWS EC2／SSM／DynamoDB／Lambda 已於 2026-12-09 停用**（#1488），不再是部署或回退目標。產品定義與正式拓樸見 [`docs/PRODUCTION-TARGET.md`](docs/PRODUCTION-TARGET.md) 與 [`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md)；目前 LLM 為 `llm_mode=off`（#863），Whale Alert／CMC Admin 金鑰管理在 GCP 尚未打通（#1565；Etherscan 僅有 SSM 模組、無 Admin 端點）。
 
 ![TrustForge Hermes 多資產信任分析儀表板](docs/assets/readme/trustforge-hermes-dashboard.jpg)
 
@@ -208,10 +208,10 @@ pytest -q
 ./scripts/trustforge_control.sh stop
 ```
 
-本機預設 `llm_mode=off`（與現行 GCP 生產一致）。下方 AWS Lambda／EC2 文件為**競賽時期歷史文件**（AWS 已於 2026-12-09 停用，禁止用於現行生產部署）；現行正式站驗收見 [`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md)：
+本機 Web 預設 `real` 檔位與 CLI `--offline` 皆為 `llm_mode=off`（與現行 GCP 生產一致）；若本機顯式設定 `BEDROCK_MODEL_ID` 且未加 `--offline`，CLI／pipeline 仍會嘗試呼叫 Bedrock。下方 AWS Lambda／EC2／稽核文件為**競賽時期歷史文件**（AWS 已於 2026-12-09 停用，禁止用於現行生產部署）；現行正式站驗收見 [`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md)：
 
 - [`docs/competition/AWS-LAMBDA-DEPLOYMENT.md`](docs/competition/AWS-LAMBDA-DEPLOYMENT.md)（⛔ 歷史存檔）
-- [`docs/runbooks/HERMES_PRODUCTION_AUDIT.md`](docs/runbooks/HERMES_PRODUCTION_AUDIT.md)
+- [`docs/runbooks/HERMES_PRODUCTION_AUDIT.md`](docs/runbooks/HERMES_PRODUCTION_AUDIT.md)（⛔ AWS 時代歷史稽核手冊）
 - [`deploy/README.md`](deploy/README.md)（⛔ 歷史存檔）
 
 ---
@@ -227,7 +227,7 @@ pytest -q
 | 執行紀錄 | `out/<coin>/execution_log.jsonl` | 工具呼叫、流程時戳、預算與狀態 |
 | 程式碼與設定 | 本 repo | pipeline、模型入口、測試、部署與文件 |
 
-> 反作弊邊界：市場判斷、證據整合與信任評分由本 pipeline 產生；Bedrock 負責受約束的語意抽取、立場分類與敘事化，不得把第三方現成結論當主要結果。
+> 反作弊邊界：市場判斷、證據整合與信任評分由本 pipeline 產生，不得把第三方現成結論當主要結果。（競賽設計中 Bedrock 僅負責受約束的語意抽取、立場分類與敘事化；現行 GCP 生產 `llm_mode=off`，由規則式管線完成。）
 
 ---
 
@@ -252,10 +252,10 @@ pytest -q
 trustforge/
 ├── README.md
 ├── pyproject.toml
-├── src/trustforge/              # Python backend、Trust Layer、Bedrock、CLI、web API
+├── src/trustforge/              # Python backend、Trust Layer、CLI、web API（bedrock.py 為競賽／可選 LLM 整合）
 ├── frontend/                    # React + Vite + TypeScript UI
 ├── native/                      # native trust / immutable runtime foundation
-├── deploy/                      # App Runner、Lambda、nginx、release router、TLS、scheduler scripts
+├── deploy/                      # 舊競賽 App Runner／Lambda／EC2 腳本（已退役）與打包／測試工具
 ├── docs/
 │   ├── README.md                # 文件總索引
 │   ├── competition/             # 競賽規範、簡報、講稿、交付清單

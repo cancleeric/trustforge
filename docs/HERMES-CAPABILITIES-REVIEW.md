@@ -1,5 +1,8 @@
 # Hermes 功能、學習機制與生產啟用狀態
 
+> 📌 **歷史快照（2026-07-30，AWS 時代）**：本文記錄的是舊 AWS EC2＋Bedrock 生產環境的能力與稽核結果，**非現行 GCP 生產狀態**。AWS 已於 2026-12-09 停用（#1488）；現行 GCP 生產 `llm_mode=off`（#863），架構請見 [`architecture/PRODUCTION-ARCHITECTURE-GCP.md`](architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
+
+
 調查日期：2026-07-30
 
 適用版本：生產 `v0.27.28`

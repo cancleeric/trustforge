@@ -33,14 +33,14 @@ repo 同時有兩套可部署實作，**只有 B 是產品**：
 
 ## 正式產品（B）的 GCP 服務拓樸（已上線定案）
 
-> 完整系統架構圖與資料流見 [`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
+> 完整系統架構圖與資料流見 [architecture/PRODUCTION-ARCHITECTURE-GCP.md](architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
 > 以下三資源已於 2026-12-09 上線（v0.29.0），並登記於 Wiki `shared/runbooks/gcp-cloud-run-naming`（project `squid-com-hurricanesoft`、region `asia-east1`、min=0 max=1）：
 
-| 資源 | 型態 | 對外 | 建置來源 |
+| 資源 | 型態 | 對外 | 建置來源與實際指令 |
 |---|---|---|---|
 | `trustforge-web-production` | Cloud Run Service | 公開（`https://trustforge.hurricanesoft.com.tw`）| `frontend/Dockerfile.gcp.full`（`App.tsx`，非 manual）|
 | `trustforge-api-production` | Cloud Run Service | 私有（僅 web SA invoker，匿名 403）| 根目錄 `Dockerfile`（`python -m trustforge.web`）|
-| `trustforge-worker-production` | Cloud Run **Job**（one-shot，非 Service）| 無（內部）| `Dockerfile.worker`（`python scripts/run_analysis_flow.py`，週期排程走 Cloud Scheduler → Job）|
+| `trustforge-worker-production` | Cloud Run **Job**（one-shot，非 Service）| 無（內部）| `Dockerfile.worker`（image 預設 CMD 為 `--daemon`；**線上 Job spec 覆寫 `command=["python","scripts/run_analysis_flow.py"]`** 去掉 `--daemon`，timeout 600s）|
 
 儲存全部使用 Cloud SQL `squid-postgres-prod` 的 `trustforge_db`（`CACHE_BACKEND=postgres`、`COST_LEDGER_BACKEND=postgres`、`ANALYSIS_BACKEND=postgres`）。
 
@@ -49,10 +49,13 @@ repo 同時有兩套可部署實作，**只有 B 是產品**：
 - **不使用 AWS、零資料搬遷**；舊 AWS EC2（`ap-southeast-2`）不再維運，**不是回退目標**。唯一回退入口＝GCP 原生 `run.app` origin。
 - `docs/architecture/AWS-ARCHITECTURE.md`、`deploy/README.md` 的 AWS CD、`scripts/hourly_release_train.py --execute` 的生產部署用途皆已退役，禁止再作為部署依據。
 
-## 現行未接項目（2026-12-11）
+## 現行未接項目（2026-12-11 實查線上 GCP）
 
 - **LLM（#863）**：GCP 生產目前 `llm_mode=off`（規則式信任管線），未接 Bedrock 或 Brain/Anemone；路線待 Eric 決策。
-- **Whale Alert／CMC／Etherscan Admin 密鑰寫入（#1565）**：現有模組寫入僅支援 AWS SSM，在 GCP 無可用後端（#1170 的 SSM epoch 在 GCP 為休眠程式碼）。
+- **週期排程尚未建立**：`asia-east1` 的 Cloud Scheduler 目前**沒有任何 TrustForge job**；`trustforge-worker-production` 僅手動觸發過 one-shot 驗收。
+- **連接器快取刷新（`fetch_scheduler`）未部署**：worker image 只打包 `scripts/run_analysis_flow.py`，未含 `scripts/fetch_scheduler.py`；線上 `CachedSource` 只讀 `connector_cache`，miss／過期即丟 `CacheMissError`。
+- **每日信任快照（`write_trust_snapshots()`）未由 one-shot Job 寫入**：該函式只在 `--daemon` 分支呼叫；one-shot 只寫 `analysis_snapshots`／`analysis_results`，不更新 `/api/overview` 與 `/api/history` 讀取的信任快照。
+- **Whale Alert／CMC Admin 金鑰管理（#1565）**：`put`/`clear` 僅支援 AWS SSM（#1170 的 SSM epoch 在 GCP 讀取路徑為休眠程式碼），且前端 proxy 未轉發 `X-Admin-Token`／`X-Forwarded-Proto: https`；`etherscan_secret.py` 僅為 SSM 模組，無 `/api/admin/etherscan` 端點或 Admin UI。
 
 ## 部署紀律
 

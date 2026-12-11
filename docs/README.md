@@ -5,7 +5,7 @@
 - **正式產品＝Hermes Dashboard 完整應用**（非 manual demo），定義見 [PRODUCTION-TARGET.md](PRODUCTION-TARGET.md)。
 - **現行生產只在 GCP**：Cloud Run `trustforge-web-production`（Service，公開）＋ `trustforge-api-production`（Service，私有）＋ `trustforge-worker-production`（Job，one-shot），儲存全為 Cloud SQL PostgreSQL（`trustforge_db`）。架構圖見 [architecture/PRODUCTION-ARCHITECTURE-GCP.md](architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
 - **AWS 已停用（2026-12-09，#1488）**：EC2／SSM／DynamoDB／S3／Lambda 與 `hourly_release_train.py --execute` 生產部署皆已退役，舊 EC2 不是回退目標。`architecture/AWS-ARCHITECTURE.md`、`../deploy/README.md`、`CURRENT-PRIORITIES.md` 及 `competition/` 內的 AWS 部署文件均為**歷史存檔**，禁止再作為部署依據。
-- **現行未接項目**：LLM 目前 `llm_mode=off`（#863 待決策）；Whale Alert／CMC／Etherscan Admin 密鑰寫入尚無 GCP 後端（#1565）。
+- **現行未接項目**：LLM 目前 `llm_mode=off`（#863 待決策）；尚無 TrustForge Cloud Scheduler 排程（`fetch_scheduler` 未打包進 worker image；one-shot Job 不呼叫 `write_trust_snapshots()`）；Whale Alert／CMC Admin 金鑰管理在 GCP 尚未打通（#1565；Etherscan 僅有 SSM 模組、無 Admin 端點）。
 
 Governance index:
 
@@ -49,7 +49,7 @@ Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certificatio
 
 | 文件 | 說明 |
 |------|------|
-| [technical-docs/README.md](technical-docs/README.md) | 技術文件 Markdown 主索引；主 repo、GitHub review 與 `trustforge/README.md` 導覽以 Markdown 為主 |
+| [technical-docs/README.md](technical-docs/README.md) | 技術文件 Markdown 主索引（⚠️ 多為競賽時期 AWS 快照，如 `02-architecture.md`、`03-deployment.md`；現行架構以 `architecture/PRODUCTION-ARCHITECTURE-GCP.md` 為準） |
 | [technical-docs/index.md](technical-docs/index.md) | 技術文件首頁（Markdown 版） |
 | [technical-docs/00-evidence-map.md](technical-docs/00-evidence-map.md) | 真實佐證矩陣，方便評審或交接者快速查核技術主張 |
 | [technical-docs/16-competition-submission.md](technical-docs/16-competition-submission.md) | 比賽投稿與交付口徑 |
@@ -59,8 +59,8 @@ Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certificatio
 
 | 文件 | 說明 |
 |------|------|
-| [architecture/architecture-overview.html](architecture/architecture-overview.html) | 人類閱讀版架構頁：系統總覽、Kernel 邊界、升級控制、跨專案 Agent Platform 抽取邊界，內嵌四張 SVG 圖 |
-| [architecture/ARCHITECTURE-OVERVIEW.md](architecture/ARCHITECTURE-OVERVIEW.md) | 架構圖技術註記與 PlantUML/SVG/PNG 來源索引 |
+| [architecture/architecture-overview.html](architecture/architecture-overview.html) | ⚠️ v0.17.2 競賽時期架構頁（含已退役 AWS Lambda／Bedrock 綠色節點）：系統總覽、Kernel 邊界、升級控制、跨專案 Agent Platform 抽取邊界 |
+| [architecture/ARCHITECTURE-OVERVIEW.md](architecture/ARCHITECTURE-OVERVIEW.md) | ⚠️ v0.17.2 競賽時期架構圖技術註記與 PlantUML/SVG/PNG 來源索引（現行生產以 `PRODUCTION-ARCHITECTURE-GCP.md` 為準） |
 | [architecture/AGENT-PLATFORM-EXTRACTION-FEASIBILITY-2026-07-22.md](architecture/AGENT-PLATFORM-EXTRACTION-FEASIBILITY-2026-07-22.md) | AgentCore／Bedrock 定位、三套件拆分可行性、Gyre 第二 consumer 與 Brain Cloud shared runtime gate、現況耦合與風險評估 |
 | [architecture/ARCHITECTURE.md](architecture/ARCHITECTURE.md) | 三層管線與信任演算法設計 |
 | [PRODUCTION-TARGET.md](PRODUCTION-TARGET.md) | **現行權威**：正式產品定義（Hermes Dashboard vs 已棄用 manual demo）與 GCP 三資源拓樸 |
@@ -114,7 +114,7 @@ Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certificatio
 
 | 文件 | 說明 |
 |------|------|
-| [HERMES-CAPABILITIES-REVIEW.md](HERMES-CAPABILITIES-REVIEW.md) | Hermes Agent 能力與生產證據：14 工具、5 技能約束、Bedrock、校準訓練、three-track、AGOS、資料流與正式啟用狀態（2026-07-30） |
+| [HERMES-CAPABILITIES-REVIEW.md](HERMES-CAPABILITIES-REVIEW.md) | ⚠️ 2026-07-30 AWS 時代歷史快照（EC2＋Bedrock，非現行 GCP 狀態）：Hermes Agent 能力與當時生產證據 |
 | [plans/AI-AGENT-CONTEXT-GAP-AUDIT-2026-07-27.md](plans/AI-AGENT-CONTEXT-GAP-AUDIT-2026-07-27.md) | AI Agent 新手脈絡三模組缺口稽核：已落地證據、未達標項、P0/P1/P2 改善順序與驗證紀錄 |
 | [reports/OUTER-FRAMEWORK-UPGRADE-GOVERNANCE-2026-07-27.md](reports/OUTER-FRAMEWORK-UPGRADE-GOVERNANCE-2026-07-27.md) | 外框模組與升級治理：31 個控制面模組、5 個 policy family、sandbox、人審 gate、active pointer 與 rollback 邊界 |
 | [reports/FIRST-PRINCIPLES-REVIEW-2026-07-27.md](reports/FIRST-PRINCIPLES-REVIEW-2026-07-27.md) | 第一性原理審視報告：Evidence-first 閉環、真正護城河、主要風險、不可變原則與 P0/P1/P2 建議路線 |
