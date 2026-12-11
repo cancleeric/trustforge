@@ -5,13 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
 import threading
 import time
-from dataclasses import dataclass
 from typing import Callable
 from urllib.parse import urlencode
 
+from . import connector_secret_store as _store
 from .ingestion.safe_fetch import fetch_url
 
 _PARAMETER_ENV = "TRUSTFORGE_ETHERSCAN_SSM_PARAMETER"
@@ -30,20 +29,23 @@ _lock = threading.Lock()
 _cached_value: str | None = None
 _cached_at = 0.0
 _last_verified_at: str | None = None
+_pg_store: _store.PostgresConnectorSecretStore | None = None
+
+SecretStatus = _store.SecretStatus
 
 
-@dataclass(frozen=True)
-class SecretStatus:
-    configured: bool
-    source: str
-    last_verified_at: str | None
+def _get_pg_store() -> _store.PostgresConnectorSecretStore:
+    global _pg_store
+    if _pg_store is None:
+        _pg_store = _store.PostgresConnectorSecretStore(
+            "etherscan",
+            local_fallback=_fallback_local_or_env,
+        )
+    return _pg_store
 
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "configured": self.configured,
-            "source": self.source,
-            "last_verified_at": self.last_verified_at,
-        }
+
+def _use_postgres_backend() -> bool:
+    return _store.configured_backend() == "postgres"
 
 
 def _parameter_name() -> str:
@@ -68,45 +70,21 @@ def _ssm_client():
 
 
 def _validate_secret(value: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError("API key must be a string")
-    clean = value.strip()
-    if len(clean) < 16 or len(clean) > 512 or any(ch.isspace() for ch in clean):
-        raise ValueError("API key format is invalid")
-    return clean
+    return _store.validate_secret(value)
 
 
 def invalidate_cache() -> None:
     global _cached_value, _cached_at
+    if _pg_store is not None:
+        _pg_store.invalidate_cache()
     with _lock:
         _cached_value = None
         _cached_at = 0.0
 
 
 def _fallback_local_or_env() -> tuple[str | None, str]:
-    """本機檔案 / 環境變數 fallback（SSM 未啟用或參數尚未建立時使用）。
-
-    抽自 `resolve_api_key`，讓「SSM ParameterNotFound = 遷移中」的回落與
-    「SSM 未啟用」的回落共用同一份邏輯（保既有安裝升級後不靜默斷料）。
-    """
-    key_file = os.getenv(_LOCAL_KEY_FILE_ENV, "").strip()
-    if key_file:
-        try:
-            path_stat = os.lstat(key_file)
-            if (
-                not stat.S_ISREG(path_stat.st_mode)
-                or stat.S_IMODE(path_stat.st_mode) != 0o600
-                or path_stat.st_uid != os.getuid()
-                or path_stat.st_size > 512
-            ):
-                return None, "unavailable"
-            with open(key_file, encoding="utf-8") as handle:
-                local_file_value = handle.read(513).strip()
-            return _validate_secret(local_file_value), "file"
-        except (OSError, ValueError):
-            return None, "unavailable"
-    local = os.getenv(_LOCAL_KEY_ENV, "").strip()
-    return (local or None), ("environment" if local else "unconfigured")
+    """本機檔案 / 環境變數 fallback（SSM 未啟用或參數尚未建立時使用）。"""
+    return _store.read_local_fallback(_LOCAL_KEY_FILE_ENV, _LOCAL_KEY_ENV)
 
 
 def resolve_api_key(
@@ -116,6 +94,15 @@ def resolve_api_key(
 ) -> tuple[str | None, str]:
     """Resolve the secret without ever logging or returning it through Admin APIs."""
     global _cached_value, _cached_at
+    try:
+        if _use_postgres_backend():
+            return _get_pg_store().resolve(
+                force_refresh=force_refresh,
+                allow_env_fallback=allow_env_fallback_on_missing_ssm,
+            )
+    except _store.ConnectorSecretStoreError:
+        invalidate_cache()
+        return None, "unavailable"
     parameter = os.getenv(_PARAMETER_ENV, "").strip()
     if not parameter:
         return _fallback_local_or_env()
@@ -191,6 +178,9 @@ def status() -> SecretStatus:
 def put_api_key(value: str) -> SecretStatus:
     global _last_verified_at
     clean = _validate_secret(value)
+    if _use_postgres_backend():
+        _last_verified_at = None
+        return _get_pg_store().put(clean)
     client = _ssm_client()
     client.put_parameter(
         Name=_parameter_name(),
@@ -219,6 +209,9 @@ def put_api_key(value: str) -> SecretStatus:
 
 def clear_api_key() -> SecretStatus:
     global _last_verified_at
+    if _use_postgres_backend():
+        _last_verified_at = None
+        return _get_pg_store().clear()
     client = _ssm_client()
     try:
         client.delete_parameter(Name=_parameter_name())

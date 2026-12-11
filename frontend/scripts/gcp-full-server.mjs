@@ -28,7 +28,16 @@ const mimeTypes = {
   '.ttf': 'font/ttf',
 }
 // 只轉發安全的客戶端標頭到後端（不轉發 host/cookie/authorization 等）。
-const FORWARD_REQ_HEADERS = ['content-type', 'accept', 'origin', 'sec-fetch-site', 'x-trustforge-run-id', 'x-requested-with']
+const FORWARD_REQ_HEADERS = ['content-type', 'accept', 'origin', 'sec-fetch-site', 'x-trustforge-run-id', 'x-requested-with', 'x-admin-token']
+
+// X-Forwarded-Proto 只接受入站首值 http/https（Cloud Run HTTPS 入口預設 https），
+// 其餘偽造值一律收斂為 https；絕不原樣轉發未驗證的 forwarded 標頭。
+function forwardedProto(request) {
+  const raw = request.headers['x-forwarded-proto']
+  const first = (Array.isArray(raw) ? raw[0] : raw)?.split(',', 1)[0]
+  const candidate = first?.trim().toLowerCase()
+  return candidate === 'https' || candidate === 'http' ? candidate : 'https'
+}
 
 function createTokenProvider(audience, fetchRequest) {
   const metadataUrl = new URL(metadataEndpoint)
@@ -96,6 +105,7 @@ async function proxyRequest(request, response, pathWithQuery, backend, getToken,
       return sendJson(response, 413, 'payload_too_large')
     }
   }
+  headers.set('X-Forwarded-Proto', forwardedProto(request))
   headers.set('X-Serverless-Authorization', `Bearer ${await getToken()}`)
   const upstream = await fetchRequest(new URL(pathWithQuery, backend), {
     method: request.method,
