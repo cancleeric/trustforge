@@ -684,7 +684,7 @@ export function isWhaleAlertCredentialStatus(
       ['configured', 'source', 'last_verified_at'].includes(key),
     ) &&
     typeof value.configured === 'boolean' &&
-    ['ssm', 'file', 'environment', 'unconfigured', 'unavailable'].includes(
+    ['ssm', 'postgres', 'file', 'environment', 'unconfigured', 'unavailable'].includes(
       String(value.source),
     ) &&
     (value.last_verified_at === null ||

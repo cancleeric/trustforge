@@ -2042,7 +2042,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Envelope"
+                $ref: "#/components/schemas/CredentialStatusSuccessEnvelope"
         "401":
           description: 管理 token 缺少或無效
         "502":
@@ -2076,7 +2076,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Envelope"
+                $ref: "#/components/schemas/CredentialStatusSuccessEnvelope"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -2097,7 +2097,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Envelope"
+                $ref: "#/components/schemas/CredentialStatusSuccessEnvelope"
         "401":
           description: 管理 token 缺少或無效
         "502":
@@ -2131,7 +2131,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Envelope"
+                $ref: "#/components/schemas/CredentialStatusSuccessEnvelope"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -2690,6 +2690,23 @@ components:
               enum: [invalid_plan_request, plan_rate_limited, plan_temporarily_unavailable, plan_timeout]
             message: {type: string}
             retryable: {type: boolean}
+    CredentialStatus:
+      type: object
+      additionalProperties: false
+      required: [configured, source, last_verified_at]
+      properties:
+        configured: {type: boolean}
+        source:
+          type: string
+          enum: [ssm, postgres, file, environment, unconfigured, unavailable]
+        last_verified_at: {type: string, nullable: true}
+    CredentialStatusSuccessEnvelope:
+      type: object
+      additionalProperties: false
+      required: [ok, data]
+      properties:
+        ok: {const: true}
+        data: {$ref: "#/components/schemas/CredentialStatus"}
     OkEnvelope:
       type: object
       required: [ok, data]
