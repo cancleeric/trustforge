@@ -50,6 +50,18 @@ no unresolved findings.
 
 ## Controlled Local Release and Production Deployment
 
+> **Current production target (2026-12-11, #1566):** TrustForge production runs
+> exclusively on **GCP Cloud Run** (`trustforge-web-production` Service,
+> `trustforge-api-production` Service, `trustforge-worker-production` Job, backed
+> by Cloud SQL PostgreSQL `trustforge_db`). **AWS EC2/Lambda/SSM/DynamoDB were
+> retired on 2026-12-09** (#1488) and are not deployment or rollback targets;
+> rollback uses the native Cloud Run `run.app` origin and prior revisions. See
+> [PRODUCTION-TARGET.md](PRODUCTION-TARGET.md) and
+> [architecture/PRODUCTION-ARCHITECTURE-GCP.md](architecture/PRODUCTION-ARCHITECTURE-GCP.md).
+> Merging `release` and executing production deployment require Eric's explicit
+> per-release authorization; database changes follow the controlled six-step
+> migration process.
+
 Production is released by an authorized operator from a clean isolated
 worktree, never by GitHub Actions:
 

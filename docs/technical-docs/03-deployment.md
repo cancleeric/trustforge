@@ -1,5 +1,8 @@
 # 03 — 部署指南
 
+> ⛔ **已退役（競賽時期 AWS 部署指南）**：本頁的 App Runner／EC2＋nginx／Lambda 部署路徑已於 2026-12-09 隨 AWS 停用而退役（#1488），舊 EC2 不作為回退目標。**禁止**用於現行生產部署。現行 GCP Cloud Run 架構請見 [`../architecture/PRODUCTION-ARCHITECTURE-GCP.md`](../architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
+
+
 [← 02 系統架構總覽 ](02-architecture.md)[文件首頁 ](README.md)[04 環境變數參考 → ](04-configuration.md)
 
 ## 03 — 部署指南

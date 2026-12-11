@@ -1,5 +1,7 @@
 # Multi-angle atomic batch migration and rollback
 
+> ⚠️ **2026-12-11 適用範圍校正（#1171）**：本 runbook 原文以 AWS DynamoDB 權威表、EC2 activation 與共享本機 SQLite 掛載為前提；AWS 已於 2026-12-09 停用（#1488）。現行 GCP 生產以 Cloud SQL PostgreSQL（`ANALYSIS_BACKEND=postgres`）為唯一儲存，worker 為一次性 Cloud Run Job `trustforge-worker-production`（無共享本機碟、無 EC2 activation）。**在改寫並審查通過 PostgreSQL 版 cutover runbook 之前，禁止在 GCP 生產執行本文件的 DynamoDB／EC2 步驟**；下方原文僅保留作為沙盒契約與測試參考。
+
 ## Preconditions
 
 1. Provision a non-production table (`pk`/`sk` string keys) through reviewed
