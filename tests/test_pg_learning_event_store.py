@@ -784,8 +784,10 @@ class TestPostgresLearningEventStore:
             "non_canonical_time",
             "payload_question",
             "payload_decision_direction",
+            "payload_decision_empty",
             "payload_failure_status",
             "payload_failure_code",
+            "payload_failure_empty_code",
             "payload_evidence_snapshot",
             "payload_evidence_snapshot_id",
             "payload_mirror_analysis_id",
@@ -815,11 +817,15 @@ class TestPostgresLearningEventStore:
         elif corruption == "payload_question":
             row["event_json"]["payload"]["question"] = "竄改後的問題"
         elif corruption == "payload_decision_direction":
-            row["event_json"]["payload"]["decision"]["direction"] = "sell"
+            row["event_json"]["payload"]["decision"]["direction"] = ["bullish"]
+        elif corruption == "payload_decision_empty":
+            row["event_json"]["payload"]["decision"]["direction"] = "   "
         elif corruption == "payload_failure_status":
             row["event_json"]["payload"]["failure"]["status"] = "partial"
         elif corruption == "payload_failure_code":
-            partial_row["event_json"]["payload"]["failure"]["code"] = "forged_code"
+            partial_row["event_json"]["payload"]["failure"]["failed_stage"] = "nonexistent_stage"
+        elif corruption == "payload_failure_empty_code":
+            partial_row["event_json"]["payload"]["failure"]["code"] = ""
         elif corruption == "payload_evidence_snapshot":
             row["event_json"]["payload"]["evidence_snapshot"][0]["trust"] = 0.99
         elif corruption == "payload_evidence_snapshot_id":
@@ -1005,6 +1011,205 @@ class TestPostgresLearningEventStore:
         )
         with pytest.raises(LearningEventError, match="immutable"):
             _store(db).append(changed)
+
+    @pytest.mark.parametrize("direction", ["hold", "long", "sell"])
+    def test_builder_valid_non_enum_direction_roundtrip(self, direction):
+        from trustforge.analysis_quality_event import build_analysis_quality_event
+
+        db = _LearningEventsDb()
+        store = _store(db)
+        base = _quality_event("a-dir", datetime(2026, 12, 11, 1, 0, tzinfo=UTC))
+        payload = json.loads(serialize_learning_event(base))["payload"]
+        payload.pop("event_type")
+        payload.pop("historical_answer_id")
+        pit = {
+            "event_time": base.event_time,
+            "available_time": base.available_time,
+            "as_of_time": base.as_of_time,
+            "source_available_times": list(base.provenance["source_record"]["pit"]["source_available_times"]),
+        }
+        snapshot = {
+            **payload,
+            "tenant_id": TENANT,
+            "event_time": base.event_time,
+            "available_time": base.available_time,
+            "as_of_time": base.as_of_time,
+            "source_available_times": pit["source_available_times"],
+            "provenance": {
+                "source": "analysis-flow",
+                "collector": "unit-test",
+                "observed_at": base.available_time,
+            },
+            "decision": {"direction": direction, "state": "hold"},
+        }
+        event = build_analysis_quality_event(
+            snapshot,
+            trusted_tenant_id=TENANT,
+            trusted_pit=pit,
+            trusted_provenance=snapshot["provenance"],
+        )
+        assert store.append(event) == "created"
+        assert store.append(event) == "idempotent"
+        assert [e.identity for e in store.replay(trusted_tenant_id=TENANT)] == [event.identity]
+
+    def test_builder_partial_summary_distinct_from_stage_detail_roundtrip(self):
+        from trustforge.analysis_quality_event import build_analysis_quality_event
+
+        db = _LearningEventsDb()
+        store = _store(db)
+        base = _quality_event("a-sum", datetime(2026, 12, 11, 1, 0, tzinfo=UTC))
+        payload = json.loads(serialize_learning_event(base))["payload"]
+        payload.pop("event_type")
+        payload.pop("historical_answer_id")
+        pit = {
+            "event_time": base.event_time,
+            "available_time": base.available_time,
+            "as_of_time": base.as_of_time,
+            "source_available_times": list(base.provenance["source_record"]["pit"]["source_available_times"]),
+        }
+        snapshot = {
+            **payload,
+            "tenant_id": TENANT,
+            "event_time": base.event_time,
+            "available_time": base.available_time,
+            "as_of_time": base.as_of_time,
+            "source_available_times": pit["source_available_times"],
+            "provenance": {
+                "source": "analysis-flow",
+                "collector": "unit-test",
+                "observed_at": base.available_time,
+            },
+            "quality": {**payload["quality"], "completeness": "incomplete"},
+            "stage_metrics": [
+                {
+                    "stage": "retrieval",
+                    "latency_ms": 500,
+                    "status": "failed",
+                    "attempts": 2,
+                    "failure": {"code": "TimeoutError", "message": "provider timed out after 500ms"},
+                }
+            ],
+            "failure": {
+                "status": "partial",
+                "failed_stage": "retrieval",
+                "code": "PARTIAL",
+                "message": "analysis partially completed",
+                "retryable": True,
+            },
+        }
+        event = build_analysis_quality_event(
+            snapshot,
+            trusted_tenant_id=TENANT,
+            trusted_pit=pit,
+            trusted_provenance=snapshot["provenance"],
+        )
+        assert store.append(event) == "created"
+        assert store.append(event) == "idempotent"
+        replayed = store.replay(trusted_tenant_id=TENANT)
+        assert [e.identity for e in replayed] == [event.identity]
+        assert replayed[0].payload["failure"]["code"] == "PARTIAL"
+        assert replayed[0].payload["stage_metrics"][0]["failure"]["code"] == "TimeoutError"
+
+    @pytest.mark.parametrize(
+        "path,value",
+        [
+            (("evidence_stats", "evidence_count"), True),
+            (("evidence_stats", "supporting_count"), -1),
+            (("evidence_stats", "average_trust"), 99.0),
+            (("confidence", "raw"), 5.0),
+            (("confidence", "calibrated"), -1.0),
+            (("quality", "missingness"), 42.0),
+        ],
+    )
+    def test_replay_rejects_unhashed_numeric_field_tampering(self, path, value):
+        db = _LearningEventsDb()
+        store = _store(db)
+        event = _quality_event("a-num", datetime(2026, 12, 11, 1, 0, tzinfo=UTC))
+        store.append(event)
+        # Tamper stored JSONB directly without recomputing any checksum.
+        db.rows[event.identity]["event_json"]["payload"][path[0]][path[1]] = value
+        with pytest.raises(LearningEventError):
+            store.replay(trusted_tenant_id=TENANT)
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [("attempts", True), ("attempts", 0), ("latency_ms", -1), ("latency_ms", True)],
+    )
+    def test_replay_rejects_stage_metric_numeric_tampering(self, field, value):
+        db = _LearningEventsDb()
+        store = _store(db)
+        event = _quality_event("a-stage", datetime(2026, 12, 11, 1, 0, tzinfo=UTC))
+        store.append(event)
+        db.rows[event.identity]["event_json"]["payload"]["stage_metrics"][0][field] = value
+        with pytest.raises(LearningEventError):
+            store.replay(trusted_tenant_id=TENANT)
+
+    def test_delayed_outcome_non_mapping_source_record_fails_closed_without_attribute_error(self):
+        db = _LearningEventsDb()
+        store = _store(db)
+        now = datetime(2026, 12, 11, 1, 0, tzinfo=UTC)
+        pred = _quality_event("a-1", now)
+        t1 = now + timedelta(days=2)
+        first = _outcome_event(pred, "T+1", t1)
+        record = dict(first.provenance["source_record"])
+        # learning_event_contract allows list source_record (frozen to tuple).
+        list_record_prov = {
+            **dict(first.provenance),
+            "source_record": [record],
+            "checksum": canonical_integrity_checksum([record]),
+        }
+        list_first = make_learning_event(
+            kind="delayed_outcome",
+            tenant_id=first.tenant_id,
+            entity_id=first.entity_id,
+            revision=first.revision,
+            event_time=first.event_time,
+            available_time=first.available_time,
+            as_of_time=first.as_of_time,
+            provenance=list_record_prov,
+            payload=first.payload,
+        )
+        retry = _outcome_event(pred, "T+1", t1 + timedelta(minutes=5), as_of=t1 + timedelta(minutes=10))
+        list_retry_prov = {
+            **dict(retry.provenance),
+            "source_record": [dict(retry.provenance["source_record"])],
+            "checksum": canonical_integrity_checksum([dict(retry.provenance["source_record"])]),
+        }
+        list_retry = make_learning_event(
+            kind="delayed_outcome",
+            tenant_id=retry.tenant_id,
+            entity_id=retry.entity_id,
+            revision=retry.revision,
+            event_time=retry.event_time,
+            available_time=retry.available_time,
+            as_of_time=retry.as_of_time,
+            provenance=list_retry_prov,
+            payload=retry.payload,
+        )
+        assert store.append(list_first) == "created"
+        with pytest.raises(LearningEventError, match="immutable"):
+            store.append(list_retry)
+        with pytest.raises(LearningEventError):
+            PostgresDelayedOutcomeStore(db.connect).append(list_retry)
+
+
+class TestRunbookCommands:
+    def test_gcloud_custom_delimiter_args_split_and_compile(self):
+        runbook = (
+            __import__("pathlib").Path(__file__).resolve().parents[1]
+            / "docs" / "runbooks" / "THREE-TRACK-GCP-ENABLEMENT.md"
+        ).read_text(encoding="utf-8")
+        match = re.search(r'--args="(\^~\^[^\n"]+)"', runbook)
+        assert match is not None, "runbook must use ^~^ custom delimiter for python -c args"
+        raw = match.group(1)
+        delimiter = raw[1]
+        assert raw.startswith(f"^{delimiter}^") and raw.endswith('"') is False
+        parts = raw[3:].split(delimiter)
+        assert len(parts) == 2, f"expected ['-c', code], got {len(parts)} parts"
+        assert parts[0] == "-c"
+        compile(parts[1], "<runbook-reemit>", "exec")
+        # Restore step must return to the formal 5-coin one-shot spec (no --coin).
+        assert '--command="python" --args="scripts/run_analysis_flow.py"' in runbook
 
     @pytest.mark.parametrize("sqlstate", ["42P01", "42501"])
     def test_missing_table_and_permission_denied_fail_closed_sanitized(self, sqlstate, monkeypatch):

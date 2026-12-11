@@ -102,6 +102,8 @@ def _semantically_equivalent_outcome(existing: LearningEvent, candidate: Learnin
         or existing.entity_id != candidate.entity_id
         or existing.revision != candidate.revision
         or existing.event_time != candidate.event_time
+        or not isinstance(existing.provenance.get("source_record"), Mapping)
+        or not isinstance(candidate.provenance.get("source_record"), Mapping)
         or not _has_valid_stored_outcome_timeline(existing)
     ):
         return False

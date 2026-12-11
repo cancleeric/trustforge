@@ -58,7 +58,7 @@ DB 連線沿用共用「**密碼才進 Secret**」契約（`src/trustforge/pg_co
    - `source_record` ↔ `payload` 鏡像欄位（`analysis_id`、`run_id`、`question_id`、`answer_id`、`evidence_snapshot_id`、`versions`）與 PIT 三時間戳；
    - `canonical_integrity_checksum(payload.evidence_snapshot) == source_record.evidence_snapshot_id`，且 `evidence_stats` 筆數／來源分佈加總一致；
    - `analysis-flow` 的 `real-question-<sha256(question)[:16]>` 問題摘要綁定、`real-analysis-<run_id>` 綁定；
-   - `decision.direction ∈ {bullish, bearish, neutral, abstain}`、`failure` 狀態與 `stage_metrics` 失敗項目／`code`／`message` 一致。
+   - 與 `build_analysis_quality_event()` 完全對齊的型別與範圍檢查：`decision.direction`／`decision.state` 為非空字串（不限列舉，如 `hold`／`long` 皆合法）；`confidence.raw`／`calibrated`、`evidence_stats.average_trust`、`quality.missingness`、evidence `trust` 為 `[0, 1]` 有限數；`evidence_stats` 各計數、`source_distribution` 值、`stage_metrics.attempts`（正整數）、`latency_ms`（非負整數）皆拒絕布林冒充整數；`partial` 頂層 `failure`（可為摘要）與失敗 stage metric（可為詳細錯誤）各自欄位非空且 `failed_stage` 對應失敗 stage。
 6. 缺表（SQLSTATE `42P01`）、權限不足（`42501`）、缺 DB 設定或未知 backend → fail-closed 拋出去敏錯誤（不含密碼／DSN／原始 DB 錯誤字串）。外層 `three_track_wiring` 對這類**可預期錯誤**輸出**單行去敏 ERROR（無 traceback），且每 `(hook, 錯誤簽章)` 在程序內 60 秒至多記錄 1 次**；只有未預期 bug 才保留 `logger.exception` 完整堆疊。分析主路徑照常完成並回 `None`。
 
 ### 無金鑰 SHA-256 的信任邊界（CISO 審查必讀）
@@ -107,14 +107,18 @@ gcloud run jobs execute "${WORKER}" --project="${PROJECT}" --region="${REGION}" 
 預期：`trustforge.learning_events` 中 `analysis-quality.v1` 筆數為 **0**。
 ⚠️ **注意**：步驟 1 會留下一批「已完成但無學習事件」的 `analysis_jobs`。因此後續「1:1 對應」驗收**僅適用於步驟 2 開啟 flag 之後（`available_time >= FLAG_ON_AT`）完成的 `analysis_jobs`**，不得把步驟 1 的基線任務誤判為缺漏。
 
-### 步驟 2：開啟 flag 並執行受控單幣分析
+### 步驟 2：記錄原始 Job 規格，開啟 flag 並執行受控單幣分析
 
-明確同時帶上 `ANALYSIS_BACKEND=postgres`，記錄 `$FLAG_ON_AT`，並以 `--coin BTC` 執行一次受控分析（每幣會依 `enqueue_matrix` 產生多個 mode 的 job，每個完成的 job 各寫 1 筆事件）：
+先記錄 Worker Job 原始 `command`／`args`（正式規格應為 `command=["python"]`、`args=["scripts/run_analysis_flow.py"]`，即 5 幣 one-shot），再明確帶上 `--command="python"`、`ANALYSIS_BACKEND=postgres`，記錄 `$FLAG_ON_AT`，並以 `--coin BTC` 執行一次受控分析（每幣會依 `enqueue_matrix` 產生多個 mode 的 job，每個完成的 job 各寫 1 筆事件）：
 
 ```bash
+gcloud run jobs describe "${WORKER}" --project="${PROJECT}" --region="${REGION}" \
+  --format="json(spec.template.spec.template.spec.containers[0].command,spec.template.spec.template.spec.containers[0].args)"
+
 FLAG_ON_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 gcloud run jobs update "${WORKER}" --project="${PROJECT}" --region="${REGION}" \
   --update-env-vars="ANALYSIS_BACKEND=postgres,TRUSTFORGE_THREE_TRACK_LEARNING_ENABLED=1" \
+  --command="python" \
   --args="scripts/run_analysis_flow.py,--coin,BTC"
 gcloud run jobs execute "${WORKER}" --project="${PROJECT}" --region="${REGION}" --wait
 ```
@@ -163,15 +167,16 @@ WHERE j.state = 'completed'
    - `tests/test_pg_learning_event_store.py::TestPostgresLearningEventStore::test_append_created_then_idempotent`（含 JSONB 數值正規化）。
    - `tests/test_pg_learning_event_store.py::TestPostgresLearningEventStore::test_delayed_outcome_retry_with_new_labeled_at_converges_across_writers`（跨 writer `delayed_outcome` 重試收斂）。
 2. **受控一次性 Job override（對同一 `<JOB_ID>` 重送 emission，Eric 授權下執行）**：
+   ⚠️ `gcloud --args` 預設以逗號 `,` 切分參數；`python -c` 程式碼內含逗號（如 `print('REEMIT', ...)`），直接使用 `--args="-c,..."` 會被切成多段導致 `SyntaxError`。必須使用 gcloud 自訂分隔符語法 **`^~^`**（程式碼內不得含 `~`），使 `--args` 只切出 `["-c", "<code>"]` 兩個參數：
    ```bash
    JOB_ID="<步驟 3 查到的 job_id>"
    gcloud run jobs update "${WORKER}" --project="${PROJECT}" --region="${REGION}" \
      --command="python" \
-     --args="-c,import os; from trustforge.analysis_flow import AnalysisFlow; from trustforge import three_track_wiring as w; os.environ['TRUSTFORGE_THREE_TRACK_LEARNING_ENABLED']='1'; f=AnalysisFlow(readonly=True); print('REEMIT', w.emit_for_completed_job(f, '${JOB_ID}')); f.stop()"
+     --args="^~^-c~import os; from trustforge.analysis_flow import AnalysisFlow; from trustforge import three_track_wiring as w; os.environ['TRUSTFORGE_THREE_TRACK_LEARNING_ENABLED']='1'; f=AnalysisFlow(readonly=True); print('REEMIT', w.emit_for_completed_job(f, '${JOB_ID}')); f.stop()"
    gcloud run jobs execute "${WORKER}" --project="${PROJECT}" --region="${REGION}" --wait
-   # 預期日誌出現 REEMIT le1/... 且 status=idempotent（或列數不變）；驗畢立即還原 Job 指令：
+   # 預期日誌出現 REEMIT le1/... 且列數不變；驗畢立即還原為正式 5 幣 one-shot Job 規格（移除 --coin BTC）：
    gcloud run jobs update "${WORKER}" --project="${PROJECT}" --region="${REGION}" \
-     --command="python" --args="scripts/run_analysis_flow.py,--coin,BTC"
+     --command="python" --args="scripts/run_analysis_flow.py"
    ```
 
 ### 步驟 4：下游可讀性驗證（#1115）

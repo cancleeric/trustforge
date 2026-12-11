@@ -27,9 +27,9 @@ Storage & trust boundaries:
 * ``learning-event.v1`` checksums are **unkeyed SHA-256** integrity digests.
   For ``analysis-quality.v1`` rows we additionally verify every
   ``source_record`` ↔ ``payload`` mirror field, PIT timestamps,
-  ``evidence_snapshot_id == sha256(evidence_snapshot)``, canonical decision
-  directions, ``analysis-flow`` question digests, and failure/stage_metrics
-  consistency.  A database owner who can recompute unkeyed digests is a trusted
+  ``evidence_snapshot_id == sha256(evidence_snapshot)``, builder-aligned
+  field types/ranges, ``analysis-flow`` question digests, and
+  failure/stage_metrics consistency.  A database owner who can recompute unkeyed digests is a trusted
   principal: minimize owner role membership and alert on Cloud SQL Audit Logs
   for ``session_replication_role`` / trigger changes (see runbook).
 """
@@ -40,6 +40,7 @@ from decimal import Decimal, InvalidOperation
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 from typing import Any, Callable, Mapping
@@ -110,7 +111,28 @@ _ANALYSIS_MIRROR_FIELDS = (
     "evidence_snapshot_id",
     "versions",
 )
-_CANONICAL_DIRECTIONS = frozenset({"bullish", "bearish", "neutral", "abstain"})
+_CONFIDENCE_FIELDS = frozenset({"raw", "calibrated"})
+_DECISION_FIELDS = frozenset({"direction", "state"})
+_EVIDENCE_STAT_FIELDS = frozenset(
+    {
+        "supporting_count",
+        "contrarian_count",
+        "evidence_count",
+        "average_trust",
+        "independent_source_count",
+        "source_distribution",
+    }
+)
+_NONNEGATIVE_STAT_FIELDS = (
+    "supporting_count",
+    "contrarian_count",
+    "evidence_count",
+    "independent_source_count",
+)
+_QUALITY_FIELDS = frozenset({"freshness", "conflict", "missingness", "completeness"})
+_STAGE_FIELDS = frozenset({"stage", "latency_ms", "status", "attempts", "failure"})
+_FAILURE_FIELDS = frozenset({"status", "failed_stage", "code", "message", "retryable"})
+_STAGE_STATUSES = frozenset({"complete", "failed", "skipped"})
 
 
 class PostgresLearningEventStoreError(RuntimeError):
@@ -340,13 +362,23 @@ def _decode_stored_event(raw: Any) -> LearningEvent:
     return event
 
 
+def _is_nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_unit_interval(value: Any) -> bool:
+    """Match ``analysis_quality_event._unit_interval`` (rejects ``bool``)."""
+
+    return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1
+
+
 def _verify_analysis_quality_binding(event: LearningEvent) -> None:
     """Bind ``analysis-quality.v1`` payload mirrors to ``source_record`` & envelope.
 
     ``build_analysis_quality_event`` hashes ``source_record`` only; changing it
     to include ``payload_checksum`` would alter canonical bytes of every
-    existing event.  Instead we verify all existing cross-field bindings
-    without mutating canonical bytes.
+    existing event.  Instead we verify cross-field bindings and mirror the
+    builder's exact field types/ranges without mutating canonical bytes.
     """
 
     payload = event.payload
@@ -361,6 +393,8 @@ def _verify_analysis_quality_binding(event: LearningEvent) -> None:
     versions = payload.get("versions")
     if (
         not isinstance(versions, Mapping)
+        or not versions
+        or any(not _is_nonempty_str(v) for v in versions.values())
         or versions.get("contract") != _ANALYSIS_QUALITY_TYPE
         or versions.get("schema") != _ANALYSIS_QUALITY_TYPE
     ):
@@ -368,15 +402,26 @@ def _verify_analysis_quality_binding(event: LearningEvent) -> None:
     for field in _ANALYSIS_MIRROR_FIELDS:
         if field not in record or not _json_semantic_equal(record[field], payload.get(field)):
             raise LearningEventError(f"analysis-quality.v1 mirror field mismatch: {field}")
-    for field in ("coin", "mode", "question_type"):
-        value = payload.get(field)
-        if not isinstance(value, str) or not value.strip():
+    for field in ("coin", "mode", "question_type", "question"):
+        if not _is_nonempty_str(payload.get(field)):
             raise LearningEventError(f"analysis-quality.v1 {field} is invalid")
     analysis_id = payload["analysis_id"]
     if analysis_id.startswith("real-analysis-") and payload["run_id"] != analysis_id[
         len("real-analysis-") :
     ]:
         raise LearningEventError("analysis-quality.v1 run_id does not match analysis_id")
+    question_id = payload["question_id"]
+    if (
+        event.provenance.get("source") == "analysis-flow"
+        and question_id.startswith("real-question-")
+    ):
+        expected_qid = (
+            f"real-question-{hashlib.sha256(payload['question'].encode('utf-8')).hexdigest()[:16]}"
+        )
+        if question_id != expected_qid:
+            raise LearningEventError(
+                "analysis-quality.v1 question_id does not match question digest"
+            )
 
     pit = record.get("pit")
     if not isinstance(pit, Mapping) or set(pit) != {
@@ -397,90 +442,120 @@ def _verify_analysis_quality_binding(event: LearningEvent) -> None:
         if not isinstance(value, str) or _as_utc_datetime(value) > available_dt:
             raise LearningEventError("analysis-quality.v1 source_available_times invalid")
 
+    confidence = payload.get("confidence")
+    if (
+        not isinstance(confidence, Mapping)
+        or set(confidence) != _CONFIDENCE_FIELDS
+        or any(not _is_unit_interval(v) for v in confidence.values())
+    ):
+        raise LearningEventError("analysis-quality.v1 confidence binding invalid")
+
+    decision = payload.get("decision")
+    if (
+        not isinstance(decision, Mapping)
+        or set(decision) != _DECISION_FIELDS
+        or not _is_nonempty_str(decision.get("direction"))
+        or not _is_nonempty_str(decision.get("state"))
+    ):
+        raise LearningEventError("analysis-quality.v1 decision binding invalid")
+
     evidence_snapshot = payload.get("evidence_snapshot")
     if not isinstance(evidence_snapshot, (list, tuple)):
         raise LearningEventError("analysis-quality.v1 evidence_snapshot must be a list")
     if canonical_integrity_checksum(evidence_snapshot) != record["evidence_snapshot_id"]:
         raise LearningEventError("analysis-quality.v1 evidence_snapshot checksum mismatch")
+    for item in evidence_snapshot:
+        if not isinstance(item, Mapping) or not _is_unit_interval(item.get("trust")):
+            raise LearningEventError("analysis-quality.v1 evidence trust invalid")
+
     stats = payload.get("evidence_stats")
-    distribution = stats.get("source_distribution") if isinstance(stats, Mapping) else None
+    if not isinstance(stats, Mapping) or set(stats) != _EVIDENCE_STAT_FIELDS:
+        raise LearningEventError("analysis-quality.v1 evidence_stats invalid")
+    if any(
+        type(stats.get(field)) is not int or stats[field] < 0
+        for field in _NONNEGATIVE_STAT_FIELDS
+    ):
+        raise LearningEventError("analysis-quality.v1 evidence_stats count invalid")
+    distribution = stats["source_distribution"]
     if (
-        not isinstance(stats, Mapping)
-        or stats.get("evidence_count") != len(evidence_snapshot)
+        not _is_unit_interval(stats["average_trust"])
         or not isinstance(distribution, Mapping)
         or not distribution
-        or any(
-            isinstance(v, bool) or not isinstance(v, int) or v < 0
-            for v in distribution.values()
-        )
-        or sum(distribution.values()) != len(evidence_snapshot)
+        or any(not _is_nonempty_str(k) for k in distribution)
+        or any(type(v) is not int or v < 0 for v in distribution.values())
+        or sum(distribution.values()) != stats["evidence_count"]
+        or stats["supporting_count"] + stats["contrarian_count"] > stats["evidence_count"]
+        or stats["independent_source_count"] > stats["evidence_count"]
+        or len(evidence_snapshot) != stats["evidence_count"]
     ):
         raise LearningEventError("analysis-quality.v1 evidence_stats count mismatch")
 
-    question = payload.get("question")
-    question_id = payload.get("question_id")
-    if not isinstance(question, str) or not isinstance(question_id, str):
-        raise LearningEventError("analysis-quality.v1 question binding invalid")
+    quality = payload.get("quality")
     if (
-        event.provenance.get("source") == "analysis-flow"
-        and question_id.startswith("real-question-")
+        not isinstance(quality, Mapping)
+        or set(quality) != _QUALITY_FIELDS
+        or any(not _is_nonempty_str(quality.get(k)) for k in ("freshness", "conflict", "completeness"))
+        or not _is_unit_interval(quality.get("missingness"))
     ):
-        expected_qid = (
-            f"real-question-{hashlib.sha256(question.encode('utf-8')).hexdigest()[:16]}"
-        )
-        if question_id != expected_qid:
-            raise LearningEventError(
-                "analysis-quality.v1 question_id does not match question digest"
-            )
-
-    decision = payload.get("decision")
-    if (
-        not isinstance(decision, Mapping)
-        or decision.get("direction") not in _CANONICAL_DIRECTIONS
-        or not isinstance(decision.get("state"), str)
-        or not decision.get("state").strip()
-    ):
-        raise LearningEventError("analysis-quality.v1 decision binding invalid")
+        raise LearningEventError("analysis-quality.v1 quality binding invalid")
 
     failure = payload.get("failure")
     stage_metrics = payload.get("stage_metrics")
-    if not isinstance(failure, Mapping) or not isinstance(stage_metrics, (list, tuple)):
+    if (
+        not isinstance(failure, Mapping)
+        or set(failure) != _FAILURE_FIELDS
+        or type(failure.get("retryable")) is not bool
+        or not isinstance(stage_metrics, (list, tuple))
+        or not stage_metrics
+    ):
         raise LearningEventError("analysis-quality.v1 failure/stage_metrics invalid")
-    failed_stages = [
-        m for m in stage_metrics if isinstance(m, Mapping) and m.get("status") == "failed"
-    ]
+    seen_stages: set[str] = set()
+    failed_stages: list[Mapping[str, Any]] = []
+    for metric in stage_metrics:
+        if not isinstance(metric, Mapping) or set(metric) != _STAGE_FIELDS:
+            raise LearningEventError("analysis-quality.v1 stage_metric schema invalid")
+        stage = metric.get("stage")
+        if not _is_nonempty_str(stage) or stage in seen_stages:
+            raise LearningEventError("analysis-quality.v1 stage_metric stage invalid")
+        seen_stages.add(stage)
+        metric_status = metric.get("status")
+        if metric_status not in _STAGE_STATUSES:
+            raise LearningEventError("analysis-quality.v1 stage_metric status invalid")
+        if type(metric.get("latency_ms")) is not int or metric["latency_ms"] < 0:
+            raise LearningEventError("analysis-quality.v1 stage_metric latency_ms invalid")
+        if type(metric.get("attempts")) is not int or metric["attempts"] < 1:
+            raise LearningEventError("analysis-quality.v1 stage_metric attempts invalid")
+        metric_failure = metric.get("failure")
+        if metric_status == "failed":
+            if (
+                not isinstance(metric_failure, Mapping)
+                or set(metric_failure) != {"code", "message"}
+                or not _is_nonempty_str(metric_failure.get("code"))
+                or not _is_nonempty_str(metric_failure.get("message"))
+            ):
+                raise LearningEventError("analysis-quality.v1 stage_metric failure invalid")
+            failed_stages.append(metric)
+        elif metric_failure is not None:
+            raise LearningEventError("analysis-quality.v1 non-failed stage failure must be null")
+
     status = failure.get("status")
     if status == "complete":
         if (
             any(failure.get(k) is not None for k in ("failed_stage", "code", "message"))
-            or failure.get("retryable") is not False
+            or failure["retryable"] is not False
             or failed_stages
         ):
             raise LearningEventError("analysis-quality.v1 complete failure block inconsistent")
     elif status == "partial":
-        failed_stage = failure.get("failed_stage")
-        matching = [m for m in failed_stages if m.get("stage") == failed_stage]
+        # Builder contract: top-level failure may be a summary (e.g. "PARTIAL")
+        # while the failed stage metric carries the detailed error message.
         if (
-            not isinstance(failed_stage, str)
-            or not failed_stage.strip()
-            or not matching
-            or not isinstance(failure.get("code"), str)
-            or not failure.get("code").strip()
-            or not isinstance(failure.get("message"), str)
-            or not failure.get("message").strip()
-            or type(failure.get("retryable")) is not bool
+            not _is_nonempty_str(failure.get("failed_stage"))
+            or not _is_nonempty_str(failure.get("code"))
+            or not _is_nonempty_str(failure.get("message"))
+            or failure["failed_stage"] not in {m["stage"] for m in failed_stages}
         ):
             raise LearningEventError("analysis-quality.v1 partial failure block inconsistent")
-        for metric in matching:
-            metric_failure = metric.get("failure")
-            if (
-                not isinstance(metric_failure, Mapping)
-                or metric_failure.get("code") != failure["code"]
-                or metric_failure.get("message") != failure["message"]
-            ):
-                raise LearningEventError(
-                    "analysis-quality.v1 stage failure does not match failure block"
-                )
     else:
         raise LearningEventError("analysis-quality.v1 unknown failure status")
 
@@ -615,7 +690,11 @@ class PostgresLearningEventStore:
         if existing.identity == event.identity:
             if _events_numerically_equal(existing, event):
                 return "idempotent"
-            if event.kind == "delayed_outcome":
+            if (
+                event.kind == "delayed_outcome"
+                and isinstance(existing.provenance.get("source_record"), Mapping)
+                and isinstance(event.provenance.get("source_record"), Mapping)
+            ):
                 from .delayed_outcome_pg import _semantically_equivalent_outcome
 
                 if _semantically_equivalent_outcome(existing, event):
