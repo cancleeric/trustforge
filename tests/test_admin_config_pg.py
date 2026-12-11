@@ -366,3 +366,13 @@ def test_pg_ts_datetime_normalized_and_ua_truncated(pg_store, pg_state):
     pg_state.ts_as_datetime = True  # 模擬 timestamptz → datetime
     records = list_audit(store=pg_store)
     assert records[0]["ts"] == "2026-12-12T00:00:00+00:00"  # isoformat 正規化
+
+
+# 11. actor 長度上限對齊 migration CHECK（兩後端同一輸入同一結果）
+def test_pg_actor_length_capped_at_256(pg_store):
+    from trustforge.admin_config import put_config as _put
+
+    with pytest.raises(ValueError, match="actor"):
+        _put({"daily_cap_usd": 1.0}, 0, "a" * 257, store=pg_store, now_fn=lambda: 1.0)
+    ok = _put({"daily_cap_usd": 1.0}, 0, "a" * 256, store=pg_store, now_fn=lambda: 1.0)
+    assert ok.config.version == 1

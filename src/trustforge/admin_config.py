@@ -983,6 +983,11 @@ def put_config(
         raise ValueError(f"expected_version 不可為負: {expected_version}")
     if not actor or not isinstance(actor, str):
         raise ValueError("actor 必須是非空字串（如 'admin@203.0.113.5'）")
+    if len(actor) > 256:
+        # 對齊 migration CHECK（length(actor) BETWEEN 1 AND 256）：兩後端
+        # 同一輸入須同一結果——DynamoDB 無此上限，不在這裡擋會讓 PG 後端
+        # config 寫入成功但 audit 列被 CHECK 拒絕（審計靜默遺失）。
+        raise ValueError(f"actor 長度不可超過 256 字元: {len(actor)}")
 
     resolved = store if store is not None else _default_store()
 

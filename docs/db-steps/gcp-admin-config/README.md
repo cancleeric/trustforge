@@ -32,6 +32,7 @@ gcloud run services update trustforge-api-production \
 啟用後驗收（對應 issue #1577 驗收條款）：
 
 - `curl -H "X-Admin-Token: <token>" https://trustforge.hurricanesoft.com.tw/api/admin/audit` → 200 且含 records
-- `PUT /api/admin/config`（CAS）→ 200；重送產生 409 `version_conflict`
+- `PUT /api/admin/config`（CAS）→ 200。**409 `version_conflict` 的觸發方式**：攜帶「過期的 expected_version」且「變更值」才會 409；完全相同的重送會命中 same-value noop → 200（不產生新版本/審計），這是正常行為不是 CAS 失效
 - 該次 PUT 出現在 audit 列表、token 欄位遮罩
-- 回滾：`TRUSTFORGE_ADMIN_CONFIG_BACKEND` 移除即回 dynamodb（DynamoDB item 舊值仍在；PG 側資料保留供對帳）
+- `scripts/hermes_production_audit.py` 簽名 bundle 出現 `admin-config-backend-mismatch` warning（有聲降級屬預期——admin-config 證據來源已遷 PG，DynamoDB 快照不再背書）
+- 回滾語意（GCP 誠實版）：前向修復為主。GCP 生產本就無 DynamoDB（本 issue 的起點），所以「回 dynamodb」＝回到 #1577 修復前的故障態，**不是**可用回滾。env 還原指令（回到預設 dynamodb 行為）：`gcloud run services update trustforge-api-production --project=squid-com-hurricanesoft --region=asia-east1 --remove-env-vars=TRUSTFORGE_ADMIN_CONFIG_BACKEND`。注意：啟用後 PG 的 admin_config 為 fresh start（全新空列＝全部回落 env/DEFAULT），cutover 前的管理設定（如有）不會自動帶過來，啟用後需逐項重新確認/重設；DynamoDB 側舊 item 僅供對帳，不再被服務讀取。
