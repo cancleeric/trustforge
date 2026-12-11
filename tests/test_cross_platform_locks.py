@@ -664,7 +664,8 @@ def test_bedrock_windows_lock_dir_uses_private_profile_and_rejects_reparse(
     assert lock_dir.parent == home
 
     lock_dir.mkdir()
-    (lock_dir / "rps.lock").touch()
+    # Pre-open validation must accept a not-yet-created leaf lock file.
+    assert not (lock_dir / "rps.lock").exists()
     bedrock._validate_windows_lock_path(lock_dir / "rps.lock")
 
     monkeypatch.setattr(
@@ -716,3 +717,65 @@ def test_coordination_stores_do_not_unlock_unacquired_locks(monkeypatch, tmp_pat
         with authority._locked():
             pass
     assert unlocks == []
+
+
+class _WindowsOsProxy:
+    """Simulate ``os.name == 'nt'`` inside bedrock without mutating global os."""
+
+    name = "nt"
+
+    def __init__(self, *, swap_inode_on_nofollow_stat: bool = False):
+        self._swap = swap_inode_on_nofollow_stat
+
+    def __getattr__(self, name):
+        if name == "stat" and self._swap:
+            def swapped_stat(path, *args, **kwargs):
+                info = os.stat(path, *args, **kwargs)
+                if kwargs.get("follow_symlinks") is False:
+                    values = list(info)
+                    values[1] = info.st_ino + 1
+                    return os.stat_result(values)
+                return info
+
+            return swapped_stat
+        return getattr(os, name)
+
+
+def test_bedrock_windows_first_acquire_creates_missing_lock_file(
+    monkeypatch, tmp_path
+):
+    from trustforge import bedrock
+
+    home = tmp_path / "fresh-profile"
+    home.mkdir()
+    monkeypatch.setattr(bedrock, "os", _WindowsOsProxy())
+    monkeypatch.setattr(bedrock.Path, "home", classmethod(lambda cls: home))
+
+    # 1. Fresh Windows profile: default lock file does not exist before acquire().
+    default_limiter = bedrock.BedrockRpsLimiter()
+    default_lock = home / ".trustforge" / "trustforge-bedrock-rps.lock"
+    assert not default_lock.exists()
+    default_limiter.acquire()
+    assert float(default_lock.read_text(encoding="utf-8").strip()) > 0
+
+    # 2. injected_clock=True with lock_path=None unlinks in __init__, then acquire()
+    #    must still create the per-instance test lock file on first use.
+    mono = [100.0]
+    injected_limiter = bedrock.BedrockRpsLimiter(
+        monotonic=lambda: mono[0],
+        sleep=lambda seconds: mono.__setitem__(0, mono[0] + seconds),
+    )
+    injected_lock = home / ".trustforge" / f"trustforge-bedrock-rps-test-{id(injected_limiter)}.lock"
+    assert not injected_lock.exists()
+    injected_limiter.acquire()
+    assert float(injected_lock.read_text(encoding="utf-8").strip()) == 100.0
+
+    # 3. Post-open identity mismatch fails closed instead of truncating.
+    monkeypatch.setattr(
+        bedrock, "os", _WindowsOsProxy(swap_inode_on_nofollow_stat=True)
+    )
+    swapped_limiter = bedrock.BedrockRpsLimiter(
+        lock_path=home / ".trustforge" / "swapped.lock"
+    )
+    with pytest.raises(RuntimeError, match="changed during open"):
+        swapped_limiter.acquire()

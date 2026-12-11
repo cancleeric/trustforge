@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import IO, TYPE_CHECKING, Any, Callable
 
 from .ledger import estimate_cost
 
@@ -166,16 +167,39 @@ def _default_host_lock_dir() -> Path:
     return _windows_host_lock_dir(Path.home())
 
 
-def _validate_windows_lock_path(lock_path: Path) -> None:
-    """Fail closed if a Windows limiter lock path traverses a reparse point."""
+def _validate_windows_lock_path(lock_path: Path) -> Path:
+    """Pre-open check for a Windows limiter lock path; returns resolved parent.
+
+    The leaf lock file may not exist yet on a fresh profile, so only the parent
+    is resolved strictly; ``is_reparse_point`` checks any existing leaf via
+    ``lstat`` without requiring it to exist.
+    """
     from .file_locks import has_reparse_ancestor, is_reparse_point
 
     parent = lock_path.parent
     if has_reparse_ancestor(parent) or is_reparse_point(lock_path):
         raise RuntimeError("Bedrock limiter lock path must not be a reparse point")
     resolved_parent = parent.resolve(strict=True)
-    if lock_path.resolve(strict=True).parent != resolved_parent:
+    if lock_path.resolve(strict=False).parent != resolved_parent:
         raise RuntimeError("Bedrock limiter lock path escapes its lock directory")
+    return resolved_parent
+
+
+def _verify_windows_open_lock(
+    lock_file: IO, lock_path: Path, resolved_parent: Path
+) -> None:
+    """Post-open identity check once ``open('a+')`` has created the lock file."""
+    from .file_locks import is_reparse_point
+
+    opened = os.fstat(lock_file.fileno())
+    current = os.stat(lock_path, follow_symlinks=False)
+    if (
+        is_reparse_point(lock_path)
+        or not stat.S_ISREG(opened.st_mode)
+        or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+        or lock_path.resolve(strict=True).parent != resolved_parent
+    ):
+        raise RuntimeError("Bedrock limiter lock file changed during open")
 
 
 class BedrockRpsLimiter:
@@ -241,11 +265,16 @@ class BedrockRpsLimiter:
 
         with self._lock:
             self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-            if os.name == "nt":
+            resolved_parent = (
                 _validate_windows_lock_path(self._lock_path)
+                if os.name == "nt"
+                else None
+            )
             with self._lock_path.open("a+", encoding="utf-8") as lock_file:
-                if os.name == "nt":
-                    _validate_windows_lock_path(self._lock_path)
+                if resolved_parent is not None:
+                    _verify_windows_open_lock(
+                        lock_file, self._lock_path, resolved_parent
+                    )
                 with file_locks.locked(lock_file, exclusive=True):
                     lock_file.seek(0)
                     raw = lock_file.read().strip()
