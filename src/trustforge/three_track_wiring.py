@@ -56,6 +56,8 @@ import json
 import logging
 import os
 import sqlite3
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, TYPE_CHECKING
 
@@ -84,6 +86,48 @@ def emission_enabled() -> bool:
     any non-truthy value.
     """
     return os.getenv(FLAG_NAME, "").strip().lower() in _TRUTHY
+
+
+#: Rate-limit window for expected config/PG-store fail-soft errors (#1114).
+#: Prevents one traceback per job from flooding logs during a DB outage or
+#: misconfiguration while still re-logging if the condition persists.
+_EXPECTED_LOG_INTERVAL_SECONDS = 60.0
+_EXPECTED_LOG_LOCK = threading.Lock()
+_EXPECTED_LOG_LAST: dict[tuple[str, str], float] = {}
+
+
+def _is_expected_store_error(exc: Exception) -> bool:
+    """Return True for sanitized config / PG store errors (imported lazily)."""
+
+    from .pg_learning_event_store import (
+        LearningEventBackendConfigError,
+        PostgresLearningEventStoreError,
+    )
+
+    return isinstance(
+        exc, (LearningEventBackendConfigError, PostgresLearningEventStoreError)
+    )
+
+
+def _log_expected_store_failure(hook: str, job_id: str, exc: Exception) -> None:
+    """Emit at most one single-line sanitized error per (hook, signature)/minute."""
+
+    sqlstate = getattr(exc, "sqlstate", None)
+    safe_sqlstate = (
+        sqlstate if isinstance(sqlstate, str) and sqlstate.isalnum() else "-"
+    )
+    signature = f"{type(exc).__name__}:{safe_sqlstate}:{exc}"
+    now = time.monotonic()
+    with _EXPECTED_LOG_LOCK:
+        last = _EXPECTED_LOG_LAST.get((hook, signature))
+        if last is not None and now - last < _EXPECTED_LOG_INTERVAL_SECONDS:
+            return
+        _EXPECTED_LOG_LAST[(hook, signature)] = now
+    logger.error(
+        "three_track_wiring.%s fail-soft (expected store/config error) "
+        "job_id=%s error_type=%s sqlstate=%s detail=%s",
+        hook, job_id, type(exc).__name__, safe_sqlstate, exc,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -425,11 +469,14 @@ def emit_for_completed_job(flow: "AnalysisFlow", job_id: str) -> str | None:
             result.identity, result.status, job_id,
         )
         return result.identity
-    except Exception:
-        logger.exception(
-            "three_track_wiring.emit_for_completed_job failed (fail-soft) "
-            "for job_id=%s", job_id,
-        )
+    except Exception as exc:
+        if _is_expected_store_error(exc):
+            _log_expected_store_failure("emit_for_completed_job", job_id, exc)
+        else:
+            logger.exception(
+                "three_track_wiring.emit_for_completed_job failed (fail-soft) "
+                "for job_id=%s", job_id,
+            )
         return None
 
 
@@ -532,11 +579,14 @@ def emit_for_failed_job(
             result.identity, result.status, job_id,
         )
         return result.identity
-    except Exception:
-        logger.exception(
-            "three_track_wiring.emit_for_failed_job failed (fail-soft) "
-            "for job_id=%s", job_id,
-        )
+    except Exception as exc:
+        if _is_expected_store_error(exc):
+            _log_expected_store_failure("emit_for_failed_job", job_id, exc)
+        else:
+            logger.exception(
+                "three_track_wiring.emit_for_failed_job failed (fail-soft) "
+                "for job_id=%s", job_id,
+            )
         return None
 
 

@@ -25,6 +25,7 @@ from .delayed_outcome_runner import (
     is_complete_analysis_event,
     is_transient_error,
     logical_outcome_key,
+    outcome_logical_key_fields,
 )
 from .learning_event_contract import (
     LearningEvent,
@@ -274,12 +275,15 @@ class PostgresDelayedOutcomeStore:
         if len(encoded.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
             raise LearningEventError("learning event exceeds size limit")
         if event.kind == "delayed_outcome":
+            analysis_id, horizon, contract_version, market_data_variant = (
+                outcome_logical_key_fields(event.payload)
+            )
             key = logical_outcome_key(
                 tenant_id=event.tenant_id,
-                analysis_id=str(event.payload["analysis_id"]),
-                horizon=str(event.payload["horizon"]),
-                contract_version=str(event.payload["contract_version"]),
-                market_data_variant=str(event.payload["market_data_variant"]),
+                analysis_id=analysis_id,
+                horizon=horizon,
+                contract_version=contract_version,
+                market_data_variant=market_data_variant,
             )
         else:
             key = canonical_integrity_checksum(

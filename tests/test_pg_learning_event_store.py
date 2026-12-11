@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import json
 import logging
@@ -21,6 +22,7 @@ import pytest
 from trustforge import three_track_wiring
 from trustforge.analysis_flow import AnalysisFlow
 from trustforge.analysis_quality_emission import emit_analysis_quality_event
+from trustforge.delayed_outcome_pg import PostgresDelayedOutcomeStore
 from trustforge.ingestion.base import Document
 from trustforge.learning_event_contract import (
     LearningEvent,
@@ -34,7 +36,9 @@ from trustforge.learning_event_contract import (
 from trustforge.learning_event_store import FileLearningEventStore
 from trustforge.pg_learning_event_store import (
     BACKEND_ENV,
+    LearningEventBackendConfigError,
     PostgresLearningEventStore,
+    PostgresLearningEventStoreConfigError,
     PostgresLearningEventStoreError,
     PostgresLearningEventStoreTransientError,
     learning_event_logical_key,
@@ -48,6 +52,13 @@ _LOGICAL_KEY_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _FORBIDDEN_RUNTIME_SQL = re.compile(
     r"\b(CREATE|ALTER|DROP|UPDATE|DELETE|TRUNCATE|GRANT|REVOKE)\b", re.IGNORECASE
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_expected_log_throttle():
+    three_track_wiring._EXPECTED_LOG_LAST.clear()
+    yield
+    three_track_wiring._EXPECTED_LOG_LAST.clear()
 
 
 def _iso(dt: datetime) -> str:
@@ -69,13 +80,23 @@ def _quality_event(
     partial: bool = False,
 ) -> LearningEvent:
     ts = _iso(available)
+    evidence = [
+        {
+            "source": "source-a",
+            "fetched_at": ts,
+            "content_reference": "https://a.test/btc",
+            "related_claim": "BTC 市場成交量保持穩定",
+            "schema_version": "evidence.v1",
+            "trust": 0.5,
+        }
+    ]
     snapshot = {
         "analysis_id": analysis_id,
         "run_id": f"job-{analysis_id}",
-        "question_id": f"q-{analysis_id}",
+        "question_id": f"real-question-{hashlib.sha256(question.encode('utf-8')).hexdigest()[:16]}",
         "answer_id": f"ans-{analysis_id}",
-        "evidence_snapshot_id": canonical_integrity_checksum([]),
-        "evidence_snapshot": [],
+        "evidence_snapshot_id": canonical_integrity_checksum(evidence),
+        "evidence_snapshot": evidence,
         "question": question,
         "tenant_id": tenant_id,
         "coin": "BTC",
@@ -89,17 +110,17 @@ def _quality_event(
         "confidence": {"raw": 0.6, "calibrated": 0.55},
         "decision": {"direction": "neutral" if partial else "bullish", "state": "hold"},
         "evidence_stats": {
-            "supporting_count": 0,
+            "supporting_count": 1,
             "contrarian_count": 0,
-            "evidence_count": 0,
-            "average_trust": 0.0,
-            "independent_source_count": 0,
-            "source_distribution": {"none": 0},
+            "evidence_count": 1,
+            "average_trust": 0.5,
+            "independent_source_count": 1,
+            "source_distribution": {"source-a": 1},
         },
         "quality": {
             "freshness": "ok",
             "conflict": "low",
-            "missingness": 1.0,
+            "missingness": 0.0,
             "completeness": "incomplete" if partial else "complete",
         },
         "versions": {
@@ -178,39 +199,92 @@ def _outcome_event(
     labeled_at: datetime,
     *,
     maturity: str = "labeled",
+    as_of: datetime | None = None,
 ) -> LearningEvent:
+    """Build a #1115-shaped ``delayed_outcome`` revision for cross-writer tests."""
+
+    as_of = as_of if as_of is not None else labeled_at
     ts = _iso(labeled_at)
-    digest = hashlib.sha256(f"{prediction.identity}:{horizon}:v1".encode()).hexdigest()
+    as_of_ts = _iso(as_of)
+    prediction_id = str(prediction.payload["analysis_id"])
+    identity_inputs = {
+        "tenant_id": prediction.tenant_id,
+        "prediction_id": prediction_id,
+        "horizon": horizon,
+        "contract_version": "delayed-outcome.v1",
+        "market_data_variant": "as_first_known",
+        "market_data_revision": "mkt-rev-1",
+        "outcome_version": 1,
+    }
+    outcome_id = "sha256:" + hashlib.sha256(
+        json.dumps(
+            identity_inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    price_available = str(prediction.available_time)
+    labeled = maturity == "labeled"
+    payload = {
+        "event_type": "delayed-outcome.v1",
+        "classification": "non_evidentiary_outcome",
+        "eligible_as_evidence": False,
+        "outcome_id": outcome_id,
+        "analysis_id": prediction_id,
+        "prediction_id": prediction_id,
+        "identity_inputs": identity_inputs,
+        "source_event_identity": prediction.identity,
+        "horizon": horizon,
+        "contract_version": "delayed-outcome.v1",
+        "market_data_variant": "as_first_known",
+        "market_data_revision": "mkt-rev-1",
+        "outcome_version": 1,
+        "maturity": maturity,
+        "status": maturity,
+        "reason_code": None,
+        "start_session": "2026-12-11",
+        "target_session": "2026-12-12",
+        "matures_at": _iso(_parse(prediction.available_time) + timedelta(hours=12)),
+        "labeled_at": ts,
+        "canonical_as_of": as_of_ts,
+        "supersedes_outcome_id": None,
+        "lineage": None,
+        "return_pct": 1.5 if labeled else None,
+        "direction_sign": 1 if labeled else None,
+        "directional_return_pct": 1.5 if labeled else None,
+        "risk_abs_move_pct": 1.5 if labeled else None,
+        "risk_downside_pct": 0.0 if labeled else None,
+        "hit": True if labeled else None,
+    }
+    source_record = {
+        "fixture_only": False,
+        "authority_id": "unit-test-authority",
+        "analysis_identity": prediction.identity,
+        "prediction_direction": str(prediction.payload["decision"]["direction"]),
+        "calendar_id": "24x7-utc",
+        "identity_inputs": identity_inputs,
+        "selected_prices": {
+            "start": {"available_at": price_available, "adjusted_close": "60000.00000000"},
+            "target": {"available_at": price_available, "adjusted_close": "60900.00000000"},
+        },
+        "payload_checksum": canonical_integrity_checksum(payload),
+    }
     return make_learning_event(
         kind="delayed_outcome",
         tenant_id=prediction.tenant_id,
-        entity_id=f"delayed-outcome:{digest}",
+        entity_id=outcome_id,
         revision=1,
-        event_time=prediction.available_time,
+        event_time=str(prediction.event_time),
         available_time=ts,
-        as_of_time=ts,
+        as_of_time=as_of_ts,
         provenance={
             "source": "delayed-outcome-runner",
-            "collector": "unit-test",
+            "collector": "trustforge",
             "observed_at": ts,
             "tenant_id": prediction.tenant_id,
             "version": "delayed-outcome.v1",
-            "source_record": {"source_event_identity": prediction.identity, "horizon": horizon},
-            "checksum": canonical_integrity_checksum(
-                {"source_event_identity": prediction.identity, "horizon": horizon}
-            ),
+            "source_record": source_record,
+            "checksum": canonical_integrity_checksum(source_record),
         },
-        payload={
-            "outcome_id": f"sha256:{digest}",
-            "analysis_id": str(prediction.payload["analysis_id"]),
-            "horizon": horizon,
-            "status": "labeled" if maturity == "labeled" else "unavailable",
-            "maturity": maturity,
-            "source_event_identity": prediction.identity,
-            "market_data_variant": "as_first_known",
-            "contract_version": "delayed-outcome.v1",
-            "labeled_at": ts,
-        },
+        payload=payload,
     )
 
 
@@ -234,6 +308,25 @@ class _FakeCursor:
 
     def fetchall(self) -> list[tuple[Any, ...]]:
         return list(self._rows)
+
+
+def _pg_jsonb_roundtrip(raw: str) -> dict[str, Any]:
+    """Simulate PostgreSQL ``JSONB numeric`` normalization on large floats."""
+
+    def _convert(value: Any) -> Any:
+        if isinstance(value, Decimal):
+            if value.as_tuple().exponent == 0:
+                return int(value)
+            if value == value.to_integral_value() and abs(value) >= Decimal("1e15"):
+                return int(value)
+            return float(value)
+        if isinstance(value, list):
+            return [_convert(item) for item in value]
+        if isinstance(value, dict):
+            return {key: _convert(item) for key, item in value.items()}
+        return value
+
+    return _convert(json.loads(raw, parse_float=Decimal, parse_int=Decimal))
 
 
 class _LearningEventsDb:
@@ -262,7 +355,7 @@ class _LearningEventsDb:
     def insert(self, params: tuple[Any, ...]) -> int:
         (identity, tenant_id, kind, entity_id, revision, logical_key, available_time, event_json) = params
         if isinstance(event_json, str):
-            event_json = json.loads(event_json)
+            event_json = _pg_jsonb_roundtrip(event_json)
         at_dt = _parse(available_time)
         # ck_learning_events_envelope_binding + column CHECKs (#1115 migration.sql)
         if not (
@@ -451,18 +544,26 @@ class _FakeConnection:
         normalized = " ".join(sql.split())
         self._db.sql_log.append(normalized)
         assert not _FORBIDDEN_RUNTIME_SQL.search(normalized), f"DDL/mutation forbidden: {normalized}"
+        assert normalized.count("%s") == len(params), (
+            f"placeholder/param arity mismatch: {normalized.count('%s')} vs {len(params)}"
+        )
+        assert not any(isinstance(p, dict) for p in params), (
+            f"psycopg cannot adapt dict parameter without Jsonb: {normalized}"
+        )
         self._db._check_ready()
         if normalized.startswith("INSERT INTO trustforge.learning_events"):
             return _FakeCursor(rowcount=self._db.insert(tuple(params)))
         if normalized.startswith("WITH req AS"):
             return _FakeCursor(rows=self._db.select_predictions_cte(normalized, tuple(params)))
         if "WHERE identity = %s" in normalized:
-            row = self._db.rows.get(params[0])
+            row = next(
+                (r for r in self._db.rows.values() if r["identity"] == params[0]), None
+            )
             if row is None:
                 return _FakeCursor()
             if normalized.startswith("SELECT event_json"):
                 return _FakeCursor([(row["event_json"],)])
-            return _FakeCursor([(row["identity"], row["logical_key"], row["event_json"])])
+            return _FakeCursor([_envelope_tuple(row)])
         if "WHERE logical_key = %s AND revision = %s" in normalized:
             match = next(
                 (r for r in self._db.rows.values()
@@ -473,20 +574,24 @@ class _FakeConnection:
                 return _FakeCursor()
             if normalized.startswith("SELECT event_json"):
                 return _FakeCursor([(match["event_json"],)])
-            return _FakeCursor([(match["identity"], match["logical_key"], match["event_json"])])
+            return _FakeCursor([_envelope_tuple(match)])
         if "WHERE tenant_id = %s ORDER BY available_time ASC, identity ASC" in normalized:
+            assert "LIMIT %s" in normalized, "replay must be bounded by SQL LIMIT"
+            limit = params[1]
+            assert type(limit) is int and limit > 0
             rows = sorted(
                 (r for r in self._db.rows.values() if r["tenant_id"] == params[0]),
                 key=lambda r: (r["available_time"], r["identity"]),
-            )
-            return _FakeCursor([
-                (
-                    r["identity"], r["tenant_id"], r["kind"], r["entity_id"],
-                    r["revision"], r["logical_key"], r["available_time"], r["event_json"],
-                )
-                for r in rows
-            ])
+            )[:limit]
+            return _FakeCursor([_envelope_tuple(r) for r in rows])
         raise AssertionError(f"unexpected SQL: {normalized}")
+
+
+def _envelope_tuple(row: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        row["identity"], row["tenant_id"], row["kind"], row["entity_id"],
+        row["revision"], row["logical_key"], row["available_time"], row["event_json"],
+    )
 
 
 def _store(db: _LearningEventsDb) -> PostgresLearningEventStore:
@@ -671,14 +776,32 @@ class TestPostgresLearningEventStore:
 
     @pytest.mark.parametrize(
         "corruption",
-        ["checksum", "identity", "logical_key", "available_time", "non_canonical_time"],
+        [
+            "checksum",
+            "identity",
+            "logical_key",
+            "available_time",
+            "non_canonical_time",
+            "payload_question",
+            "payload_decision_direction",
+            "payload_failure_status",
+            "payload_failure_code",
+            "payload_evidence_snapshot",
+            "payload_evidence_snapshot_id",
+            "payload_mirror_analysis_id",
+            "payload_pit_mirror",
+        ],
     )
     def test_replay_rejects_tampered_rows(self, corruption):
         db = _LearningEventsDb()
         store = _store(db)
-        event = _quality_event("a-1", datetime(2026, 12, 11, 1, 0, tzinfo=UTC))
+        now = datetime(2026, 12, 11, 1, 0, tzinfo=UTC)
+        event = _quality_event("a-1", now)
+        partial_event = _quality_event("a-partial", now, partial=True)
         store.append(event)
+        store.append(partial_event)
         row = db.rows[event.identity]
+        partial_row = db.rows[partial_event.identity]
         if corruption == "checksum":
             row["event_json"]["provenance"]["checksum"] = "sha256:" + "f" * 64
         elif corruption == "identity":
@@ -687,10 +810,201 @@ class TestPostgresLearningEventStore:
             row["logical_key"] = "sha256:" + "0" * 64
         elif corruption == "available_time":
             row["available_time"] = row["available_time"] + timedelta(seconds=1)
-        else:
+        elif corruption == "non_canonical_time":
             row["event_json"]["available_time"] = "2026-12-11T01:00:00+00:00"
+        elif corruption == "payload_question":
+            row["event_json"]["payload"]["question"] = "竄改後的問題"
+        elif corruption == "payload_decision_direction":
+            row["event_json"]["payload"]["decision"]["direction"] = "sell"
+        elif corruption == "payload_failure_status":
+            row["event_json"]["payload"]["failure"]["status"] = "partial"
+        elif corruption == "payload_failure_code":
+            partial_row["event_json"]["payload"]["failure"]["code"] = "forged_code"
+        elif corruption == "payload_evidence_snapshot":
+            row["event_json"]["payload"]["evidence_snapshot"][0]["trust"] = 0.99
+        elif corruption == "payload_evidence_snapshot_id":
+            row["event_json"]["payload"]["evidence_snapshot_id"] = "sha256:" + "0" * 64
+        elif corruption == "payload_mirror_analysis_id":
+            row["event_json"]["payload"]["analysis_id"] = "forged-analysis"
+        else:
+            row["event_json"]["provenance"]["source_record"]["pit"]["available_time"] = (
+                "2026-12-11T01:00:01.000000Z"
+            )
         with pytest.raises(LearningEventError):
             store.replay(trusted_tenant_id=TENANT)
+
+    def test_append_conflict_reread_rejects_tampered_db_columns(self):
+        db = _LearningEventsDb()
+        store = _store(db)
+        event = _quality_event("a-1", datetime(2026, 12, 11, 1, 0, tzinfo=UTC))
+        assert store.append(event) == "created"
+        row = db.rows[event.identity]
+
+        row["tenant_id"] = OTHER_TENANT
+        with pytest.raises(LearningEventError, match="envelope binding mismatch"):
+            store.append(event)
+
+        row["tenant_id"] = TENANT
+        row["available_time"] = row["available_time"] + timedelta(seconds=1)
+        with pytest.raises(LearningEventError, match="envelope binding mismatch"):
+            store.append(event)
+
+        row["available_time"] = _parse(event.available_time)
+        row["logical_key"] = "sha256:" + "0" * 64
+        with pytest.raises(LearningEventError, match="envelope binding mismatch"):
+            store.append(event)
+
+    def test_replay_applies_sql_limit_and_rejects_count_overflow(self):
+        db = _LearningEventsDb()
+        base = datetime(2026, 12, 11, 1, 0, tzinfo=UTC)
+        for index in range(3):
+            _store(db).append(_quality_event(f"a-{index}", base + timedelta(minutes=index)))
+        bounded = PostgresLearningEventStore(db.connect, maximum_event_count=2)
+        with pytest.raises(LearningEventError, match="replay exceeds store limit"):
+            bounded.replay(trusted_tenant_id=TENANT)
+        replay_sql = next(s for s in db.sql_log if "ORDER BY available_time ASC" in s)
+        assert "LIMIT %s" in replay_sql
+
+        exact = PostgresLearningEventStore(db.connect, maximum_event_count=3)
+        assert len(exact.replay(trusted_tenant_id=TENANT)) == 3
+
+    def test_replay_enforces_per_event_byte_limit_before_decode(self):
+        db = _LearningEventsDb()
+        event = _quality_event("a-1", datetime(2026, 12, 11, 1, 0, tzinfo=UTC))
+        _store(db).append(event)
+        size = len(serialize_learning_event(event).encode("utf-8"))
+        tight = PostgresLearningEventStore(db.connect, maximum_event_bytes=size - 1)
+        with pytest.raises(LearningEventError, match="exceeds size limit"):
+            tight.replay(trusted_tenant_id=TENANT)
+
+    def test_append_large_float_jsonb_numeric_roundtrip_is_idempotent(self):
+        db = _LearningEventsDb()
+        store = _store(db)
+        ts = _iso(datetime(2026, 12, 11, 1, 0, tzinfo=UTC))
+        record = {"analysis_id": "a-big"}
+        payload = {
+            "diagnostic_id": "diag:big-float",
+            "analysis_id": "a-big",
+            "reason": "numeric",
+            "notional": 1e20,
+            "ratio": 0.30000000000000004,
+            "one": 1.0,
+        }
+        event = make_learning_event(
+            kind="candidate_diagnostic",
+            tenant_id=TENANT,
+            entity_id="diag:big-float",
+            revision=1,
+            event_time=ts,
+            available_time=ts,
+            as_of_time=ts,
+            provenance={
+                "source": "unit-test",
+                "collector": "unit-test",
+                "observed_at": ts,
+                "tenant_id": TENANT,
+                "version": "diag.v1",
+                "source_record": record,
+                "checksum": canonical_integrity_checksum(record),
+            },
+            payload=payload,
+        )
+        assert store.append(event) == "created"
+        stored = db.rows[event.identity]["event_json"]
+        # Real PG JSONB returns 1e20 as expanded integer 100000000000000000000.
+        assert stored["payload"]["notional"] == 100000000000000000000
+        assert type(stored["payload"]["notional"]) is int
+        assert store.append(event) == "idempotent"
+
+        for key, bad_value in (("notional", 2e20), ("one", True), ("ratio", "0.30000000000000004")):
+            tampered = make_learning_event(
+                kind="candidate_diagnostic",
+                tenant_id=TENANT,
+                entity_id="diag:big-float",
+                revision=1,
+                event_time=ts,
+                available_time=ts,
+                as_of_time=ts,
+                provenance=event.provenance,
+                payload={**payload, key: bad_value},
+            )
+            with pytest.raises(LearningEventError, match="immutable"):
+                store.append(tampered)
+
+    def test_cross_writer_outcome_key_rejects_missing_or_non_string_fields(self):
+        now = datetime(2026, 12, 11, 1, 0, tzinfo=UTC)
+        pred = _quality_event("a-1", now)
+        valid = _outcome_event(pred, "T+1", now + timedelta(days=2))
+        db = _LearningEventsDb()
+        outcome_store = PostgresDelayedOutcomeStore(db.connect)
+
+        bad_payloads = []
+        missing_cv = dict(valid.payload)
+        missing_cv.pop("contract_version")
+        bad_payloads.append(missing_cv)
+        bad_payloads.append({**valid.payload, "contract_version": 1})
+        bad_payloads.append({**valid.payload, "contract_version": "   "})
+        bad_payloads.append({**valid.payload, "market_data_variant": None})
+        bad_payloads.append({**valid.payload, "market_data_variant": 7})
+
+        for payload in bad_payloads:
+            candidate = make_learning_event(
+                kind="delayed_outcome",
+                tenant_id=valid.tenant_id,
+                entity_id=valid.entity_id,
+                revision=valid.revision,
+                event_time=valid.event_time,
+                available_time=valid.available_time,
+                as_of_time=valid.as_of_time,
+                provenance=valid.provenance,
+                payload=payload,
+            )
+            with pytest.raises(LearningEventError, match="non-empty string"):
+                learning_event_logical_key(candidate)
+            with pytest.raises(LearningEventError, match="non-empty string"):
+                outcome_store.append(candidate)
+            with pytest.raises(LearningEventError, match="non-empty string"):
+                _store(db).append(candidate)
+        assert db.rows == {}
+
+    def test_delayed_outcome_retry_with_new_labeled_at_converges_across_writers(self):
+        db = _LearningEventsDb()
+        now = datetime(2026, 12, 11, 1, 0, tzinfo=UTC)
+        pred = _quality_event("a-1", now)
+        t1 = now + timedelta(days=2)
+        first = _outcome_event(pred, "T+1", t1)
+        retry = _outcome_event(pred, "T+1", t1 + timedelta(minutes=5), as_of=t1 + timedelta(minutes=10))
+        assert first.identity == retry.identity
+        assert serialize_learning_event(first) != serialize_learning_event(retry)
+
+        # Cross-writer convergence: #1115 writes v1, #1114 retry converges to idempotent.
+        assert PostgresDelayedOutcomeStore(db.connect).append(first) == "created"
+        assert _store(db).append(retry) == "idempotent"
+        assert len(db.rows) == 1
+
+        # Semantic change under the same identity must still fail closed.
+        changed_payload = {**retry.payload, "return_pct": 9.9}
+        changed_record = {
+            **dict(retry.provenance["source_record"]),
+            "payload_checksum": canonical_integrity_checksum(changed_payload),
+        }
+        changed = make_learning_event(
+            kind="delayed_outcome",
+            tenant_id=retry.tenant_id,
+            entity_id=retry.entity_id,
+            revision=retry.revision,
+            event_time=retry.event_time,
+            available_time=retry.available_time,
+            as_of_time=retry.as_of_time,
+            provenance={
+                **dict(retry.provenance),
+                "source_record": changed_record,
+                "checksum": canonical_integrity_checksum(changed_record),
+            },
+            payload=changed_payload,
+        )
+        with pytest.raises(LearningEventError, match="immutable"):
+            _store(db).append(changed)
 
     @pytest.mark.parametrize("sqlstate", ["42P01", "42501"])
     def test_missing_table_and_permission_denied_fail_closed_sanitized(self, sqlstate, monkeypatch):
@@ -794,7 +1108,53 @@ class TestBuildStoreSelection:
         ).fetchone()[0]
         assert completed == len(jobs)
         assert not (tmp_path / "learning_events").exists()
-        assert any("fail-soft" in rec.message for rec in caplog.records)
+        errors = [r for r in caplog.records if r.name == "trustforge.three_track_wiring"]
+        assert len(errors) == 1
+        assert "fail-soft" in errors[0].getMessage()
+        assert errors[0].exc_info is None
+        assert "Traceback" not in caplog.text
+
+    @pytest.mark.parametrize("failure_mode", ["missing_table", "unknown_backend", "missing_db_config"])
+    def test_five_failed_jobs_log_once_sanitized_without_traceback(
+        self, tmp_path, monkeypatch, caplog, failure_mode
+    ):
+        monkeypatch.setattr("trustforge.analysis_flow.collect", lambda *a, **kw: _docs())
+        monkeypatch.setenv("TRUSTFORGE_THREE_TRACK_LEARNING_ENABLED", "1")
+        monkeypatch.delenv("ANALYSIS_BACKEND", raising=False)
+        if failure_mode == "missing_table":
+            monkeypatch.setenv(BACKEND_ENV, "postgres")
+            db = _LearningEventsDb()
+            db.missing_table = True
+            monkeypatch.setattr(
+                PostgresLearningEventStore, "_open_connection", lambda self: db.connect()
+            )
+        elif failure_mode == "unknown_backend":
+            monkeypatch.setenv(BACKEND_ENV, "bogus")
+        else:
+            monkeypatch.setenv(BACKEND_ENV, "postgres")
+            monkeypatch.delenv("TRUSTFORGE_DATABASE_HOST", raising=False)
+            monkeypatch.delenv("TRUSTFORGE_DATABASE_PASSWORD_FILE", raising=False)
+
+        with caplog.at_level(logging.ERROR, logger="trustforge.three_track_wiring"):
+            flow = AnalysisFlow(tmp_path / "flow.sqlite3")
+            snapshot_id = flow.create_snapshot("BTC")
+            jobs = flow.enqueue_matrix(snapshot_id)
+            flow.start()
+            flow.join()
+            flow.stop()
+
+        assert len(jobs) == 5
+        completed = flow._conn().execute(
+            "SELECT count(*) FROM analysis_jobs WHERE state='completed'"
+        ).fetchone()[0]
+        assert completed == 5
+        errors = [r for r in caplog.records if r.name == "trustforge.three_track_wiring"]
+        assert len(errors) == 1, caplog.text
+        assert errors[0].exc_info is None
+        assert "Traceback" not in caplog.text
+        assert "fail-soft" in errors[0].getMessage()
+        if failure_mode == "missing_table":
+            assert "42P01" in errors[0].getMessage()
 
     @pytest.mark.parametrize("sqlstate", ["42P01", "42501"])
     def test_pg_outage_does_not_break_real_analysis_pipeline(
@@ -865,7 +1225,7 @@ class TestBuildStoreSelection:
 
 class TestDelayedOutcomeContract:
     def test_written_quality_event_satisfies_1115_candidate_predicates(self):
-        """Runs on develop even before #1115 merges: verifies candidate CTE scan."""
+        """Verify #1115 candidate CTE predicates against stored quality events."""
 
         db = _LearningEventsDb()
         store = _store(db)
@@ -898,11 +1258,7 @@ class TestDelayedOutcomeContract:
         assert found[0].available_time == complete.available_time
 
     def test_written_quality_event_is_read_by_real_1115_list_predictions(self, tmp_path, monkeypatch):
-        pg_mod = pytest.importorskip(
-            "trustforge.delayed_outcome_pg",
-            reason="#1115 delayed_outcome_pg not yet merged into this base",
-        )
-        runner_mod = pytest.importorskip("trustforge.delayed_outcome_runner")
+        from trustforge import delayed_outcome_runner as runner_mod
 
         monkeypatch.setattr("trustforge.analysis_flow.collect", lambda *a, **kw: _docs())
         monkeypatch.setenv("TRUSTFORGE_THREE_TRACK_LEARNING_ENABLED", "1")
@@ -928,7 +1284,7 @@ class TestDelayedOutcomeContract:
         )
         _store(db).append(failed_event)
 
-        outcome_store = pg_mod.PostgresDelayedOutcomeStore(db.connect)
+        outcome_store = PostgresDelayedOutcomeStore(db.connect)
         as_of = _parse(target.available_time) + timedelta(days=2)
         listed = outcome_store.list_predictions(tenant_id=TENANT, as_of=as_of, limit=50)
         listed_ids = {e.identity for e in listed}
