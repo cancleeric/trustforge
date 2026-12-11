@@ -761,3 +761,47 @@ def test_gcp_entrypoint_scrubs_env_writes_0600_tmpfs_and_execs_runner(tmp_path):
     for line in runbook.splitlines():
         if line.strip().startswith("--args="):
             assert ";" not in line
+
+
+def test_invalid_schema_sqlstate_maps_to_store_unconfigured():
+    from tests.test_delayed_outcome_runner import _SqlError
+
+    err = _translate_store_exception(_SqlError("3F000"))
+    assert isinstance(err, DelayedOutcomeRunnerError)
+    assert err.code == "store_unconfigured"
+    assert err.retryable is False
+
+
+def test_cli_default_connect_factory_uses_injected_environ(tmp_path, monkeypatch, capsys):
+    from scripts import run_delayed_outcomes as cli
+    from tests.test_delayed_outcome_runner import _enabled_env, _xnys_calendar, InMemoryAuthority
+
+    ambient_pw = tmp_path / "ambient_pw"
+    ambient_pw.write_text("ambient-secret\n", encoding="utf-8")
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_HOST", "ambient-host")
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_PASSWORD_FILE", str(ambient_pw))
+    captured = {}
+
+    class _FakeConn:
+        def cursor(self):
+            raise RuntimeError("stop before SQL")
+
+    import psycopg
+
+    def _fake_connect(**kwargs):
+        captured.update(kwargs)
+        return _FakeConn()
+
+    monkeypatch.setattr(psycopg, "connect", _fake_connect)
+    env = _enabled_env()
+    env.pop("TRUSTFORGE_DATABASE_HOST", None)
+    env.pop("TRUSTFORGE_DATABASE_PASSWORD_FILE", None)
+    code = cli.main(
+        ["--dry-run", "--as-of", "2026-07-03T00:00:00Z"],
+        environ=env,
+        authority=InMemoryAuthority({"XYZ": _xnys_calendar()}),
+        store=None,
+    )
+    assert code == 2
+    assert captured == {}
+    assert json.loads(capsys.readouterr().out)["status"] == "store_unconfigured"

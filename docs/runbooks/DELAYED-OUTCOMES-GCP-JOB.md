@@ -13,7 +13,8 @@ Cloud Scheduler（UTC cron，建議每小時）
   └─ HTTP POST :run（OAuth2，最小 IAM SA）
        └─ Cloud Run Job：trustforge-delayed-outcomes-production（one-shot）
             image: asia-east1-docker.pkg.dev/squid-com-hurricanesoft/trustforge/worker:<tag>
-            command: ["python", "scripts/run_delayed_outcomes.py"]
+            command: ["python"]
+            args: ["scripts/run_delayed_outcomes.py"]
             ├─ 雙重 flag 檢查（未開啟 → 印 disabled JSON，exit 0，零 DB／零網路）
             ├─ MarketDataAuthorityPort（PIT-safe 交易日曆＋官方收盤價；未配置 → authority_unconfigured，exit 2）
             └─ Cloud SQL PostgreSQL（trustforge.learning_events，冪等狀態機＋單調 revision 鏈）
@@ -24,7 +25,7 @@ Cloud Scheduler（UTC cron，建議每小時）
 | GCP project / region | `squid-com-hurricanesoft` / `asia-east1` |
 | Cloud Run Job 名稱 | `trustforge-delayed-outcomes-production`（one-shot，**非** Service，不監聽 `$PORT`） |
 | 容器映像 | 與 `trustforge-worker-production` 相同的 `Dockerfile.worker` 映像（須含 #1115 的 `COPY scripts/run_delayed_outcomes.py`） |
-| Job command 覆寫 | `["python", "scripts/run_delayed_outcomes.py"]`（⚠️ 勿使用 image 預設 `--daemon` CMD，也勿沿用 `run_analysis_flow.py`） |
+| Job command / args 契約 | 統一為 `command=["python"]`、`args=["scripts/run_delayed_outcomes.py"]`（腳本路徑只放 `args`；⚠️ 勿使用 image 預設 `--daemon` CMD，也勿沿用 `run_analysis_flow.py`）。`gcloud run jobs execute` **不支援 `--command`**（exit 2）；操作前先 `gcloud run jobs describe` 記錄原始 `command`/`args`，以 `gcloud run jobs update` 修改後再 `execute --wait`。若現有 Job 的 `command` 已含腳本路徑，`--args` 只能放旗標／參數，**不可重複放腳本路徑** |
 | Job timeout / 並發 | timeout `600s`；`max_retries=0`（重試由程式內有界退避控制，避免 Job 層重試放大）；單次執行 `task_count=1` |
 | DB | Cloud SQL `squid-postgres-prod` 的 `trustforge_db`（schema `trustforge`） |
 | 語意版本 | `delayed-outcome.v1`；邏輯鍵 `(tenant_id, analysis_id, horizon, contract_version, market_data_variant)` |
@@ -52,7 +53,7 @@ Cloud Scheduler（UTC cron，建議每小時）
   - 必要欄位與約束：`identity TEXT PRIMARY KEY`、`UNIQUE (logical_key, revision)`、`(tenant_id, available_time DESC, entity_id)` 部分索引、envelope 綁定 `CHECK`、拒絕 `UPDATE`/`DELETE`/`TRUNCATE` 的 append-only trigger。
   - 權限：`trustforge_app_role` 僅 `SELECT, INSERT`；`trustforge_readonly_role` 僅 `SELECT`。
   - ⚠️ 若資料表不存在或權限不足，store 會偵測 SQLSTATE `42P01`／`42501` 並 fail-closed 回報 `store_unconfigured`（exit 2，含單筆寫入階段發生時）。
-- [ ] **預測事件來源入庫**：runner 從 `trustforge.learning_events` 讀取 `kind='historical_non_evidentiary'` 且 `event_type='analysis-quality.v1'` 的預測。現行 `three_track_wiring.py` 仍寫入容器本機 `FileLearningEventStore`（Cloud Run Job  ephemeral 磁碟），正式啟用前必須先將 `analysis-quality.v1`  emission 接到同一個 Cloud SQL store。
+- [ ] **預測事件來源入庫**：runner 從 `trustforge.learning_events` 讀取 `kind='historical_non_evidentiary'` 且 `event_type='analysis-quality.v1'` 的預測。**#1114／PR #1573 已提供 `PostgresLearningEventStore` 接線**（`three_track_wiring.py` 在設定 `ANALYSIS_BACKEND=postgres` 且完成 CDO `gcp-learning-events` migration 時即寫入同一個 Cloud SQL store，不再落容器 ephemeral 磁碟）；預設仍關閉，待 Eric 授權後依 `THREE-TRACK-GCP-ENABLEMENT.md` 開啟。
 - [ ] **LLM 路線（#863）與穩定觀察（#1114）**：確認上游預測品質與觀察期結論，避免在管線未穩定時放大結案量。
 - [ ] **安全與成本審查**：依 `AGENTS.md`，涉及安全與成本之變更須完成 harper（CISO）與 gray（CPO）審查及 `/codex-review`。
 

@@ -575,8 +575,9 @@ def test_run_analysis_flow_reconcile_once_invokes_recovery(monkeypatch, capsys):
                 "live_timers": 0, "next_retry_at": None,
             }
 
-        def join(self):
+        def join(self, timeout=None):
             calls.append("join")
+            return True
 
         def stop(self):
             calls.append("stop")
@@ -719,8 +720,8 @@ def test_reconcile_once_calls_formal_worker_run_once(monkeypatch, capsys):
         def drain_status(self):
             return {"pending_jobs": 0, "retry_queued": 0, "unfinished_tasks": 0, "live_timers": 0, "next_retry_at": None}
 
-        def join(self):
-            pass
+        def join(self, timeout=None):
+            return True
 
         def stop(self):
             pass
@@ -769,8 +770,8 @@ def test_reconcile_once_timeout_and_backfill_mutex(monkeypatch, capsys):
         def drain_status(self):
             return {"pending_jobs": 1, "retry_queued": 1, "unfinished_tasks": 0, "live_timers": 1, "next_retry_at": None}
 
-        def join(self):
-            pass
+        def join(self, timeout=None):
+            return False
 
         def stop(self):
             pass
@@ -790,3 +791,123 @@ def test_reconcile_once_timeout_and_backfill_mutex(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc_info:
         run_analysis_flow.main()
     assert exc_info.value.code == 2
+
+
+def test_reconcile_once_slow_stage_exceeding_deadline_exits_1(tmp_path, monkeypatch, capsys):
+    import threading
+    import time as _time
+
+    from scripts import run_analysis_flow
+    from trustforge.analysis_flow import AnalysisFlow
+    from trustforge.ingestion.base import Document
+
+    db_path = tmp_path / "slow-flow.sqlite3"
+    docs = [Document(id="d1", source="test", kind="news", text="BTC slow", meta={})]
+    monkeypatch.setattr("trustforge.analysis_flow.collect", lambda *a, **kw: docs)
+    setup = AnalysisFlow(db_path)
+    snapshot = setup.create_snapshot("BTC")
+    setup.enqueue_job(snapshot, "risk", "BTC slow stage")
+    setup.close()
+
+    original = AnalysisFlow._stage_claim_extraction
+    release = threading.Event()
+
+    def _slow_claim(self, package):
+        release.wait(timeout=2.0)
+        return original(self, package)
+
+    monkeypatch.setattr(AnalysisFlow, "_stage_claim_extraction", _slow_claim)
+    monkeypatch.setenv("TRUSTFORGE_SHARED_ANALYSIS_DB_PATH", str(db_path))
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_RUN_SQLITE_PATH", raising=False)
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_RUN_DYNAMODB_TABLE", raising=False)
+    monkeypatch.setattr("trustforge.web._bedrock_allowed", lambda: False)
+    monkeypatch.setattr("sys.argv", [
+        "run_analysis_flow.py", "--reconcile-once", "--reconcile-timeout-seconds", "0.2",
+    ])
+    try:
+        started = _time.monotonic()
+        rc = run_analysis_flow.main()
+        elapsed = _time.monotonic() - started
+        assert rc == 1
+        # join(timeout=0.2) stops at the deadline; stop() caps each thread join at 1s,
+        # so total wall time stays well below the 2.0s blocked stage.
+        assert elapsed < 1.5
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["status"] == "incomplete"
+        assert payload["pending_jobs"] + payload["unfinished_tasks"] >= 1
+    finally:
+        release.set()
+        _time.sleep(0.2)
+
+
+def test_worker_pre_try_db_error_still_calls_task_done_and_join_returns(tmp_path, monkeypatch):
+    import sqlite3
+    import subprocess
+    import sys
+    import time as _time
+
+    from trustforge.analysis_flow import AnalysisFlow
+    from trustforge.ingestion.base import Document
+
+    db_path = tmp_path / "pret.db"
+    docs = [Document(id="d1", source="test", kind="news", text="BTC pretry", meta={})]
+    monkeypatch.setattr("trustforge.analysis_flow.collect", lambda *a, **kw: docs)
+    monkeypatch.setattr("trustforge.web._bedrock_allowed", lambda: False)
+
+    flow = AnalysisFlow(db_path)
+    snapshot = flow.create_snapshot("BTC")
+    job_id = flow.enqueue_job(snapshot, "risk", "BTC pre-try failure")
+    original_append = AnalysisFlow._append_lineage
+    injected = {"done": False}
+
+    def _flaky_lineage(self, event_type, **kwargs):
+        if event_type == "stage_started" and not injected["done"]:
+            injected["done"] = True
+            raise sqlite3.OperationalError("database is locked")
+        return original_append(self, event_type, **kwargs)
+
+    monkeypatch.setattr(AnalysisFlow, "_append_lineage", _flaky_lineage)
+    try:
+        flow.start()
+        started = _time.monotonic()
+        # Watchdog bound: pre-try DB failure must not leak unfinished_tasks.
+        assert flow.join(timeout=4.0) is True
+        assert _time.monotonic() - started < 4.0
+        assert flow._queues["source_ingestion"].unfinished_tasks == 0
+        # The same worker thread survives the 1s backoff retry to finish the job.
+        retry_deadline = _time.monotonic() + 8.0
+        row = None
+        while _time.monotonic() < retry_deadline:
+            flow.adopt_due_retries()
+            assert flow.join(timeout=0.5) is True
+            row = flow._conn().execute("SELECT state FROM analysis_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row[0] in {"completed", "failed"}:
+                break
+            _time.sleep(0.1)
+        assert row is not None and row[0] == "completed"
+        assert injected["done"] is True
+    finally:
+        flow.stop()
+
+    # Subprocess watchdog proof: a regression that drops task_done() cannot hang CI.
+    probe_db = tmp_path / "watchdog.db"
+    probe = (
+        "import logging, sqlite3, threading; "
+        "from trustforge.analysis_flow import AnalysisFlow; "
+        f"f = AnalysisFlow({str(probe_db)!r}); "
+        "f._conn().execute(\"INSERT INTO analysis_snapshots VALUES('s1','BTC',1.0,'r1','[]',0)\"); "
+        "f.enqueue_job('s1', 'risk', 'q'); "
+        "f._append_lineage = lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError('locked')); "
+        "t = threading.Thread(target=f._worker, args=('source_ingestion',), daemon=True); "
+        "t.start(); "
+        "assert f.join(timeout=2.0) is True, 'join hung on leaked unfinished_tasks'; "
+        "f._stop.set(); t.join(timeout=2.0); "
+        "assert not t.is_alive(), 'worker hung'; "
+        "assert f._queues['source_ingestion'].unfinished_tasks == 0; "
+        "f.close(); print('watchdog-ok')"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+    assert "watchdog-ok" in completed.stdout

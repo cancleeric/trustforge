@@ -60,9 +60,14 @@ def connect_from_env(*, dbname: str = "trustforge_db", user: str = "trustforge_a
     return psycopg.connect(**connection_params_from_env(dbname=dbname, user=user))
 
 
-def make_connect(*, dbname: str = "trustforge_db", user: str = "trustforge_app") -> Callable:
+def make_connect(
+    *,
+    dbname: str = "trustforge_db",
+    user: str = "trustforge_app",
+    env: Mapping[str, str] | None = None,
+) -> Callable:
     """Return a zero-arg connect callable (validates config eagerly, connects lazily)."""
-    params = connection_params_from_env(dbname=dbname, user=user)
+    params = connection_params_from_env(dbname=dbname, user=user, env=env)
 
     def _connect():
         import psycopg

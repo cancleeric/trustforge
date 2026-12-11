@@ -3246,17 +3246,20 @@ class AnalysisFlow:
         while not self._stop.is_set():
             try: package = self._queues[stage].get(timeout=.2)
             except queue.Empty: continue
-            _, _, package = package
-            started = time.time(); job_id = package["job_id"]
-            self._checkpoint(job_id, stage, "running", started=started)
-            job = self._job(job_id)
-            self._append_lineage(
-                "stage_started", entity_type="stage_run", entity_id=f"{job_id}:{stage}",
-                snapshot_id=job["snapshot_id"], job_id=job_id, stage=stage,
-                parent_type="analysis_job", parent_id=job_id,
-                metadata={"mode": job["mode"], "question": job["question"]},
-            )
+            # ``try`` must begin immediately after Queue.get(): a transient DB
+            # error in _checkpoint/_job/_append_lineage before stage execution
+            # must never leak the queue's unfinished-task count or kill the worker.
             try:
+                _, _, package = package
+                started = time.time(); job_id = package["job_id"]
+                self._checkpoint(job_id, stage, "running", started=started)
+                job = self._job(job_id)
+                self._append_lineage(
+                    "stage_started", entity_type="stage_run", entity_id=f"{job_id}:{stage}",
+                    snapshot_id=job["snapshot_id"], job_id=job_id, stage=stage,
+                    parent_type="analysis_job", parent_id=job_id,
+                    metadata={"mode": job["mode"], "question": job["question"]},
+                )
                 package = getattr(self, f"_stage_{stage}")(package)
                 events = len(package.get("log").events) if package.get("log") else 0
                 duration = time.time() - started
@@ -3282,77 +3285,87 @@ class AnalysisFlow:
                     # state has landed; the helper never raises into us.
                     _emit_three_track_learning_on_success(self, job_id)
             except Exception as exc:
-                retry = int(package.get("retries", {}).get(stage, 0)) + 1
-                package.setdefault("retries", {})[stage] = retry
-                retryable = not isinstance(exc, (ValueError, TypeError, KeyError))
-                duration = time.time() - started
-                self._append_lineage(
-                    "stage_failed", entity_type="stage_attempt",
-                    entity_id=f"{job_id}:{stage}:{retry}", snapshot_id=job["snapshot_id"],
-                    job_id=job_id, stage=stage, parent_type="analysis_job", parent_id=job_id,
-                    metadata={"duration_sec": duration, "retry": retry,
-                              "retryable": retryable, "error_type": type(exc).__name__},
-                )
-                self._conn().execute(
-                    "INSERT INTO analysis_stage_attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (f"attempt-{uuid.uuid4().hex[:16]}", job_id, stage, retry, "failed", started,
-                     time.time(), duration, 1 if retryable else 0, str(exc)[:1000]),
-                )
-                if retryable and retry < 3:
-                    self._checkpoint(job_id, stage, "queued", started=started, duration=time.time()-started,
-                                     error=str(exc)[:1000], retry=retry)
-                    self._conn().execute("UPDATE analysis_jobs SET retry_count=retry_count+1 WHERE job_id=?", (job_id,))
-                    delay = min(30.0, float(2 ** (retry - 1)))
-                    next_retry_at = time.time() + delay
-                    self._conn().execute(
-                        "INSERT INTO analysis_retry_queue VALUES(?,?,?,?,?) ON CONFLICT (job_id, stage) DO UPDATE SET next_retry_at=EXCLUDED.next_retry_at, attempt=EXCLUDED.attempt, error=EXCLUDED.error",
-                        (job_id, stage, next_retry_at, retry, str(exc)[:1000]),
+                try:
+                    retry = int(package.get("retries", {}).get(stage, 0)) + 1
+                    package.setdefault("retries", {})[stage] = retry
+                    retryable = not isinstance(exc, (ValueError, TypeError, KeyError))
+                    duration = time.time() - started
+                    self._append_lineage(
+                        "stage_failed", entity_type="stage_attempt",
+                        entity_id=f"{job_id}:{stage}:{retry}", snapshot_id=job["snapshot_id"],
+                        job_id=job_id, stage=stage, parent_type="analysis_job", parent_id=job_id,
+                        metadata={"duration_sec": duration, "retry": retry,
+                                  "retryable": retryable, "error_type": type(exc).__name__},
                     )
-                    # In-process retries retain intermediate objects. After a daemon
-                    # restart adopt_due_retries safely reconstructs from stage 1.
-                    retry_package = {
-                        **package,
-                        "retries": dict(package.get("retries", {})),
-                    }
+                    self._conn().execute(
+                        "INSERT INTO analysis_stage_attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (f"attempt-{uuid.uuid4().hex[:16]}", job_id, stage, retry, "failed", started,
+                         time.time(), duration, 1 if retryable else 0, str(exc)[:1000]),
+                    )
+                    if retryable and retry < 3:
+                        self._checkpoint(job_id, stage, "queued", started=started, duration=time.time()-started,
+                                         error=str(exc)[:1000], retry=retry)
+                        self._conn().execute("UPDATE analysis_jobs SET retry_count=retry_count+1 WHERE job_id=?", (job_id,))
+                        delay = min(30.0, float(2 ** (retry - 1)))
+                        next_retry_at = time.time() + delay
+                        self._conn().execute(
+                            "INSERT INTO analysis_retry_queue VALUES(?,?,?,?,?) ON CONFLICT (job_id, stage) DO UPDATE SET next_retry_at=EXCLUDED.next_retry_at, attempt=EXCLUDED.attempt, error=EXCLUDED.error",
+                            (job_id, stage, next_retry_at, retry, str(exc)[:1000]),
+                        )
+                        # In-process retries retain intermediate objects. After a daemon
+                        # restart adopt_due_retries safely reconstructs from stage 1.
+                        retry_package = {
+                            **package,
+                            "retries": dict(package.get("retries", {})),
+                        }
 
-                    def release_in_process(
-                        retry_job_id: str = job_id,
-                        retry_stage: str = stage,
-                        retry_payload: dict = retry_package,
-                    ) -> None:
-                        cursor = self._conn().execute(
-                            "DELETE FROM analysis_retry_queue WHERE job_id=? AND stage=? AND next_retry_at<=?",
-                            (retry_job_id, retry_stage, time.time()),
+                        def release_in_process(
+                            retry_job_id: str = job_id,
+                            retry_stage: str = stage,
+                            retry_payload: dict = retry_package,
+                        ) -> None:
+                            cursor = self._conn().execute(
+                                "DELETE FROM analysis_retry_queue WHERE job_id=? AND stage=? AND next_retry_at<=?",
+                                (retry_job_id, retry_stage, time.time()),
+                            )
+                            if cursor.rowcount:
+                                self._put_package(retry_stage, retry_payload)
+                        timer = threading.Timer(delay, release_in_process)
+                        timer.daemon = True; timer.start()
+                        self._timers.append(timer)
+                    else:
+                        self._checkpoint(job_id, stage, "failed", started=started, duration=time.time()-started,
+                                         error=str(exc)[:1000], retry=retry)
+                        job = self._job(job_id)
+                        self._conn().execute(
+                            "INSERT INTO analysis_dead_letters VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT (job_id) DO UPDATE SET stage=EXCLUDED.stage, coin=EXCLUDED.coin, mode=EXCLUDED.mode, question=EXCLUDED.question, snapshot_id=EXCLUDED.snapshot_id, attempts=EXCLUDED.attempts, error=EXCLUDED.error, failed_at=EXCLUDED.failed_at",
+                            (job_id, stage, job["coin"], job["mode"], job["question"], job["snapshot_id"],
+                             retry, str(exc)[:1000], time.time()),
                         )
-                        if cursor.rowcount:
-                            self._put_package(retry_stage, retry_payload)
-                    timer = threading.Timer(delay, release_in_process)
-                    timer.daemon = True; timer.start()
-                    self._timers.append(timer)
-                else:
-                    self._checkpoint(job_id, stage, "failed", started=started, duration=time.time()-started,
-                                     error=str(exc)[:1000], retry=retry)
-                    job = self._job(job_id)
-                    self._conn().execute(
-                        "INSERT INTO analysis_dead_letters VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT (job_id) DO UPDATE SET stage=EXCLUDED.stage, coin=EXCLUDED.coin, mode=EXCLUDED.mode, question=EXCLUDED.question, snapshot_id=EXCLUDED.snapshot_id, attempts=EXCLUDED.attempts, error=EXCLUDED.error, failed_at=EXCLUDED.failed_at",
-                        (job_id, stage, job["coin"], job["mode"], job["question"], job["snapshot_id"],
-                         retry, str(exc)[:1000], time.time()),
+                        self._adopted.discard(job_id)
+                        try:
+                            terminal = "timeout" if isinstance(exc, TimeoutError) else "failed"
+                            self._finalize_atomic_failure(job_id, terminal)
+                        except Exception:
+                            logging.getLogger(__name__).warning(
+                                "atomic failure finalization deferred job_id=%s",
+                                job_id, exc_info=True,
+                            )
+                        # Issue #570: three-track learning FAILURE hook.
+                        # Structurally Fail-soft — runs strictly after the
+                        # dead-letter row has landed; the helper never raises
+                        # into us.
+                        _emit_three_track_learning_on_failure(self, job_id, exc)
+                except Exception as handler_exc:
+                    # Secondary DB failure while recording the failure: keep the
+                    # worker alive; durable queued/running rows remain recoverable
+                    # via adopt_pending()/reap_stale_running().
+                    logging.getLogger(__name__).warning(
+                        "analysis_flow worker failure handling deferred stage=%s error_type=%s",
+                        stage, type(handler_exc).__name__,
                     )
-                    self._adopted.discard(job_id)
-                    try:
-                        terminal = "timeout" if isinstance(exc, TimeoutError) else "failed"
-                        self._finalize_atomic_failure(job_id, terminal)
-                    except Exception:
-                        logging.getLogger(__name__).warning(
-                            "atomic failure finalization deferred job_id=%s",
-                            job_id, exc_info=True,
-                        )
-                    # Issue #570: three-track learning FAILURE hook.
-                    # Structurally Fail-soft — runs strictly after the
-                    # dead-letter row has landed; the helper never raises
-                    # into us.
-                    _emit_three_track_learning_on_failure(self, job_id, exc)
-            finally: self._queues[stage].task_done()
+            finally:
+                self._queues[stage].task_done()
 
     def _job(self, job_id: str) -> sqlite3.Row:
         return self._conn().execute("SELECT * FROM analysis_jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -4432,8 +4445,25 @@ class AnalysisFlow:
             "next_retry_at": float(retry_row[1]) if retry_row[1] is not None else None,
         }
 
-    def join(self) -> None:
-        for stage in STAGES: self._queues[stage].join()
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait for stage queues to drain; return ``False`` if ``timeout`` expires.
+
+        ``timeout=None`` preserves the original unbounded ``Queue.join()`` behavior.
+        """
+        if timeout is None:
+            for stage in STAGES: self._queues[stage].join()
+            return True
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            pending = [q for q in self._queues.values() if q.unfinished_tasks]
+            if not pending:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            with pending[0].all_tasks_done:
+                if pending[0].unfinished_tasks:
+                    pending[0].all_tasks_done.wait(timeout=min(0.1, remaining))
 
     def stop(self) -> None:
         self._stop.set()
