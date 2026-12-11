@@ -1,5 +1,12 @@
 # TrustForge docs/
 
+## 🚩 現行生產架構與文件閱讀指引（2026-12-11）
+
+- **正式產品＝Hermes Dashboard 完整應用**（非 manual demo），定義見 [PRODUCTION-TARGET.md](PRODUCTION-TARGET.md)。
+- **現行生產只在 GCP**：Cloud Run `trustforge-web-production`（Service，公開）＋ `trustforge-api-production`（Service，私有）＋ `trustforge-worker-production`（Job，one-shot），儲存全為 Cloud SQL PostgreSQL（`trustforge_db`）。架構圖見 [architecture/PRODUCTION-ARCHITECTURE-GCP.md](architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
+- **AWS 已停用（2026-12-09，#1488）**：EC2／SSM／DynamoDB／S3／Lambda 與 `hourly_release_train.py --execute` 生產部署皆已退役，舊 EC2 不是回退目標。`architecture/AWS-ARCHITECTURE.md`、`../deploy/README.md`、`CURRENT-PRIORITIES.md` 及 `competition/` 內的 AWS 部署文件均為**歷史存檔**，禁止再作為部署依據。
+- **現行未接項目**：LLM 目前 `llm_mode=off`（#863 待決策）；Whale Alert／CMC／Etherscan Admin 密鑰寫入尚無 GCP 後端（#1565）。
+
 Governance index:
 
 - [governance/PRE_PUSH_RELEASE_GATES.md](governance/PRE_PUSH_RELEASE_GATES.md) - Canonical pre-push-only policy: disabled GitHub Actions, mandatory `.githooks/pre-push`, PR evidence, reviewer `/codex-review`, security/cost review, and release boundary.
@@ -56,7 +63,9 @@ Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certificatio
 | [architecture/ARCHITECTURE-OVERVIEW.md](architecture/ARCHITECTURE-OVERVIEW.md) | 架構圖技術註記與 PlantUML/SVG/PNG 來源索引 |
 | [architecture/AGENT-PLATFORM-EXTRACTION-FEASIBILITY-2026-07-22.md](architecture/AGENT-PLATFORM-EXTRACTION-FEASIBILITY-2026-07-22.md) | AgentCore／Bedrock 定位、三套件拆分可行性、Gyre 第二 consumer 與 Brain Cloud shared runtime gate、現況耦合與風險評估 |
 | [architecture/ARCHITECTURE.md](architecture/ARCHITECTURE.md) | 三層管線與信任演算法設計 |
-| [architecture/AWS-ARCHITECTURE.md](architecture/AWS-ARCHITECTURE.md) | AWS 服務架構（決賽簡報用），含前後端分離對外拓樸 |
+| [PRODUCTION-TARGET.md](PRODUCTION-TARGET.md) | **現行權威**：正式產品定義（Hermes Dashboard vs 已棄用 manual demo）與 GCP 三資源拓樸 |
+| [architecture/PRODUCTION-ARCHITECTURE-GCP.md](architecture/PRODUCTION-ARCHITECTURE-GCP.md) | **現行權威**：GCP Cloud Run＋Cloud SQL PostgreSQL 生產架構圖、資料流與未接項目 |
+| [architecture/AWS-ARCHITECTURE.md](architecture/AWS-ARCHITECTURE.md) | ⛔ 已退役（2026-12-09）：舊 AWS 服務架構（決賽簡報用），僅供歷史查閱 |
 | [architecture/BACKFILL-SYSTEM.md](architecture/BACKFILL-SYSTEM.md) | 歷史回填系統：5年 OHLCV 逐日 replay，三層啟停控制 |
 | [architecture/RAG-GOLD-SET-PROVENANCE.md](architecture/RAG-GOLD-SET-PROVENANCE.md) | #511 RAG gold set：gray-cpo provenance、tenant/PIT/history isolation、citation/abstention 與 non-Evidence 邊界 |
 | [architecture/TRUSTFORGE-THREE-TRACK-LEARNING-SYSTEM-ANALYSIS-2026-07-23.md](architecture/TRUSTFORGE-THREE-TRACK-LEARNING-SYSTEM-ANALYSIS-2026-07-23.md) | 三軌統一學習架構：Question RAG、分析品質、外框受控升級的資料、標籤、ModelHub 與啟用邊界 |

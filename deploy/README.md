@@ -1,5 +1,7 @@
 # 部署 — AWS CLI + pre-push CD（Lambda + Function URL）
 
+> ⛔ **已退役（2026-12-09）**：本文件描述的 AWS Lambda／EC2 部署與 `hourly_release_train.py --execute` 生產發布流程已隨 AWS 停用而退役（#1488）。舊 EC2 主機不再維運、不作為回退目標；**禁止**再依本文件對生產執行部署或回退。現行正式產品運行於 GCP Cloud Run＋Cloud SQL PostgreSQL，請改讀 [`docs/PRODUCTION-TARGET.md`](../docs/PRODUCTION-TARGET.md)、[`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](../docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md) 與 Wiki `hurricanesoft/trustforge/gcp-production-architecture`（正式發版須 Eric 當次精確授權）。本文件僅保留作為歷史腳本說明與本機打包測試參考。
+
 ## 每小時 release train
 
 `scripts/hourly_release_train.py` 不掃描 feature 分支、不建立或合併 PR，只從已由

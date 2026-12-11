@@ -1,5 +1,7 @@
 # TrustForge 當前開發重點
 
+> ⛔ **歷史快照（非現行優先序）**：本頁為 2026-07-21 決賽前快照（v0.16.19，以 AWS Bedrock 為目標），已被 2026-12-09 GCP 上線定案取代。現行生產目標與未接項目請見 [`PRODUCTION-TARGET.md`](PRODUCTION-TARGET.md) 與 [`architecture/PRODUCTION-ARCHITECTURE-GCP.md`](architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
+
 > 更新日期：2026-07-21
 > 距決賽：11 天（8/1）
 > 版本：v0.16.19

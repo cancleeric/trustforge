@@ -1,6 +1,8 @@
 # TrustForge — AWS 架構（決賽簡報用）
 
-> **版本**：真實已部署架構（2026-06）
+> ⛔ **已退役（2026-12-09）**：本文件為 2026 競賽時期的 AWS EC2／Bedrock／S3／SSM 架構紀錄。Eric 已裁示 TrustForge **不再使用 AWS**（#1488），舊 EC2 主機不再維運、不作為回退目標。**禁止**再依本文件進行部署、IAM／SSM 設定或故障排查。現行正式架構請見 [`PRODUCTION-ARCHITECTURE-GCP.md`](PRODUCTION-ARCHITECTURE-GCP.md) 與 [`../PRODUCTION-TARGET.md`](../PRODUCTION-TARGET.md)。
+
+> **版本**：真實已部署架構（2026-06，已於 2026-12-09 退役）
 > **競賽硬規則**：僅限 AWS 基礎模型 → 全程走 Amazon Bedrock，不呼叫任何其他供應商
 > **公開主機**：EC2 t3.micro @ ap-southeast-2（雪梨）
 > ⚠️ 下方架構圖／服務對應表的「公開入口」段落寫於 nginx cutover 之前

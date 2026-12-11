@@ -5,7 +5,7 @@
 1. **信任層是核心，不是後處理。** 多源資訊在進 LLM *之前*就先評分、加權、過濾。
 2. **一切可溯源（provenance-first）。** 每個結論都能追回支撐它的原始來源與分數。
 3. **AI 輔助決策，不代替決策。** 輸出帶資訊完整度分級與反方證據，給交易者判斷依據。
-4. **AWS Bedrock 是唯一模型入口。** 全部 LLM 呼叫集中在 `bedrock.py`，方便競賽合規審查與換模型。
+4. **LLM 邊界集中管理（競賽期間以 AWS Bedrock 為唯一入口）。** 競賽硬規則要求全部 LLM 呼叫集中在 `bedrock.py`；**2026-12-11 更新**：現行 GCP 生產預設 `llm_mode=off`（規則式信任管線，未接 Bedrock），未來若啟用 LLM 須由 Eric 決策路線（#863），並統一經 `agent_platform_kit` 的 `ModelProvider` port 接入。現行部署架構見 [`PRODUCTION-ARCHITECTURE-GCP.md`](PRODUCTION-ARCHITECTURE-GCP.md)。
 
 ---
 
@@ -79,9 +79,13 @@ query
 
 ## 為何不用內部電話總機（anemone）
 
-集團慣例是新服務接 AI 走電話總機。**但本競賽明文「僅限 AWS 基礎模型」**，
-故 TrustForge 在競賽期間直連 `bedrock-runtime`，所有呼叫集中於 `bedrock.py`。
-競賽結束後若要產品化，再評估是否抽換成閘道。
+集團慣例是新服務接 AI 走電話總機。**競賽期間**因命題明文「僅限 AWS 基礎模型」，
+故 TrustForge 當時直連 `bedrock-runtime`，所有呼叫集中於 `bedrock.py`。
+
+> **2026-12-11 更新**：競賽已結束，且 AWS 已於 2026-12-09 停用（#1488）。
+> 現行 GCP 生產預設 `llm_mode=off`，不呼叫 Bedrock 或 Anemone；未來 LLM 路線
+> （跨雲 Bedrock vs 集團 Brain／Anemone Gateway）待 Eric 於 #863 決策，
+> 屆時透過 `agent_platform_kit` 的 `ModelProvider` port 統一接線。
 
 ## ModelHub 校準器候選編排（#351）
 
