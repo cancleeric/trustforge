@@ -478,13 +478,37 @@ class EvidenceTransactionStore:
             return Eligibility(False, None, None, "canonical marker is invalid")
         return Eligibility(True, payload, digest, "eligible")
 
+    def _release_coordination_locks(
+        self,
+        directory_fd: int,
+        state_fd: int,
+        *,
+        directory_locked: bool,
+        state_locked: bool,
+    ) -> None:
+        try:
+            if state_locked and state_fd >= 0:
+                file_locks.unlock(state_fd)
+        finally:
+            try:
+                if directory_locked:
+                    file_locks.unlock(directory_fd)
+            finally:
+                if state_fd >= 0:
+                    os.close(state_fd)
+                os.close(directory_fd)
+
     def eligibility(self) -> Eligibility:
         directory_fd = self._open_directory()
         state_fd = -1
+        directory_locked = False
+        state_locked = False
         try:
             file_locks.lock(directory_fd, exclusive=True)
+            directory_locked = True
             state_fd = self._open_state(directory_fd)
             file_locks.lock(state_fd, exclusive=False)
+            state_locked = True
             self._assert_coordination_identity(directory_fd, state_fd)
             return self._canonical_eligibility(
                 directory_fd, state_records=self._state_records(state_fd)
@@ -492,9 +516,12 @@ class EvidenceTransactionStore:
         except EvidenceTransactionError as exc:
             return Eligibility(False, None, None, str(exc))
         finally:
-            if state_fd >= 0:
-                os.close(state_fd)
-            os.close(directory_fd)
+            self._release_coordination_locks(
+                directory_fd,
+                state_fd,
+                directory_locked=directory_locked,
+                state_locked=state_locked,
+            )
 
     def _publish(self, payload: bytes) -> Eligibility:
         """Low-level B3 primitive; only the future B5 authority may call it."""
@@ -528,12 +555,16 @@ class EvidenceTransactionStore:
         )
         directory_fd = self._open_directory()
         state_fd = -1
+        directory_locked = False
+        state_locked = False
         canonical_created = False
         transaction_started = False
         try:
             file_locks.lock(directory_fd, exclusive=True)
+            directory_locked = True
             state_fd = self._open_state(directory_fd)
             file_locks.lock(state_fd, exclusive=True)
+            state_locked = True
             self._assert_coordination_identity(directory_fd, state_fd)
             records = self._state_records(state_fd)
             current = self._canonical_eligibility(directory_fd, state_records=records)
@@ -694,19 +725,26 @@ class EvidenceTransactionStore:
                 "evidence publication failed or is indeterminate"
             ) from exc
         finally:
-            if state_fd >= 0:
-                os.close(state_fd)
-            os.close(directory_fd)
+            self._release_coordination_locks(
+                directory_fd,
+                state_fd,
+                directory_locked=directory_locked,
+                state_locked=state_locked,
+            )
 
     def recover(self) -> Eligibility:
         """Fail closed and remove stale intrinsically-ineligible transactions."""
 
         directory_fd = self._open_directory()
         state_fd = -1
+        directory_locked = False
+        state_locked = False
         try:
             file_locks.lock(directory_fd, exclusive=True)
+            directory_locked = True
             state_fd = self._open_state(directory_fd)
             file_locks.lock(state_fd, exclusive=True)
+            state_locked = True
             self._assert_coordination_identity(directory_fd, state_fd)
             records = self._state_records(state_fd)
             names = os.listdir(directory_fd)
@@ -772,6 +810,9 @@ class EvidenceTransactionStore:
                 directory_fd, state_records=self._state_records(state_fd)
             )
         finally:
-            if state_fd >= 0:
-                os.close(state_fd)
-            os.close(directory_fd)
+            self._release_coordination_locks(
+                directory_fd,
+                state_fd,
+                directory_locked=directory_locked,
+                state_locked=state_locked,
+            )

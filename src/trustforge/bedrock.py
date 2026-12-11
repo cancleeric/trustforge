@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -142,6 +141,43 @@ _STANCE_FEWSHOT = [
 _BEDROCK_MIN_INTERVAL_SEC = float(os.getenv("TRUSTFORGE_BEDROCK_MIN_INTERVAL_SEC", "1.0"))
 
 
+def _windows_host_lock_dir(home: Path) -> Path:
+    """Validate and return the per-user Windows limiter lock directory."""
+    from .file_locks import has_reparse_ancestor
+
+    resolved_home = home.resolve(strict=True)
+    candidate = resolved_home / ".trustforge"
+    if has_reparse_ancestor(candidate):
+        raise RuntimeError("Bedrock limiter lock directory must not be a reparse point")
+    resolved = candidate.resolve(strict=False)
+    if resolved.parent != resolved_home or resolved.name != ".trustforge":
+        raise RuntimeError("Bedrock limiter lock directory escapes user profile")
+    return resolved
+
+
+def _default_host_lock_dir() -> Path:
+    """Return the host-local lock directory without importing portalocker on POSIX.
+
+    Windows uses the per-user profile (``~/.trustforge``) rather than shared
+    temp, which may fall back to the CWD or traverse writable junctions.
+    """
+    if os.name == "posix":
+        return Path("/tmp")
+    return _windows_host_lock_dir(Path.home())
+
+
+def _validate_windows_lock_path(lock_path: Path) -> None:
+    """Fail closed if a Windows limiter lock path traverses a reparse point."""
+    from .file_locks import has_reparse_ancestor, is_reparse_point
+
+    parent = lock_path.parent
+    if has_reparse_ancestor(parent) or is_reparse_point(lock_path):
+        raise RuntimeError("Bedrock limiter lock path must not be a reparse point")
+    resolved_parent = parent.resolve(strict=True)
+    if lock_path.resolve(strict=True).parent != resolved_parent:
+        raise RuntimeError("Bedrock limiter lock path escapes its lock directory")
+
+
 class BedrockRpsLimiter:
     """Cross-process minimum-interval limiter for Bedrock invoke paths."""
 
@@ -160,7 +196,7 @@ class BedrockRpsLimiter:
         self._lock = threading.Lock()
         self._last_call_at: float | None = None
         injected_clock = monotonic is not time.monotonic or sleep is not time.sleep
-        lock_dir = Path("/tmp") if os.name == "posix" else Path(tempfile.gettempdir())
+        lock_dir = _default_host_lock_dir()
         default_lock = str(
             lock_dir
             / (
@@ -205,7 +241,11 @@ class BedrockRpsLimiter:
 
         with self._lock:
             self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                _validate_windows_lock_path(self._lock_path)
             with self._lock_path.open("a+", encoding="utf-8") as lock_file:
+                if os.name == "nt":
+                    _validate_windows_lock_path(self._lock_path)
                 with file_locks.locked(lock_file, exclusive=True):
                     lock_file.seek(0)
                     raw = lock_file.read().strip()

@@ -33,6 +33,16 @@ class _Win32LockViolation(OSError):
     winerror = 33
 
 
+def _wrapped_oserror(errno_value: int) -> portalocker.LockException:
+    try:
+        raise OSError(errno_value, os.strerror(errno_value))
+    except OSError as exc:
+        try:
+            raise portalocker.LockException("wrapped msvcrt error") from exc
+        except portalocker.LockException as wrapped:
+            return wrapped
+
+
 def _run_child(script: str, *args: str, tmp_path: Path) -> subprocess.CompletedProcess[str]:
     env = {**_CHILD_ENV, "TRUSTFORGE_HOME": str(tmp_path)}
     return subprocess.run(
@@ -226,39 +236,43 @@ def test_cross_process_shared_locks_coexist_and_exclude_exclusive(tmp_path):
             file_locks.unlock(handle)
         """
     env = {**_CHILD_ENV, "TRUSTFORGE_HOME": str(tmp_path)}
-    first = subprocess.Popen(
-        [sys.executable, "-c", textwrap.dedent(shared_script), str(lock_path)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-        cwd=str(ROOT),
-    )
+
+    def spawn_reader() -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [sys.executable, "-c", textwrap.dedent(shared_script), str(lock_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=str(ROOT),
+        )
+
+    first = spawn_reader()
+    second = spawn_reader()
     try:
-        assert first.stdout is not None
+        assert first.stdout is not None and second.stdout is not None
         assert first.stdout.readline().strip() == "shared-held"
+        # A second child process holds a shared lock concurrently.
+        assert second.stdout.readline().strip() == "shared-held"
 
-        # A second process can hold a shared lock concurrently.
-        with open(lock_path, "a+", encoding="utf-8") as second:
-            file_locks.lock(second, exclusive=False, blocking=False)
-            try:
-                # An exclusive writer cannot proceed while any shared lock is held.
-                with open(lock_path, "a+", encoding="utf-8") as writer:
-                    with pytest.raises(BlockingIOError):
-                        file_locks.lock(writer, exclusive=True, blocking=False)
-            finally:
-                file_locks.unlock(second)
+        # An exclusive writer cannot proceed while any shared lock is held.
+        with open(lock_path, "a+", encoding="utf-8") as writer:
+            with pytest.raises(BlockingIOError):
+                file_locks.lock(writer, exclusive=True, blocking=False)
 
-        assert first.stdin is not None
-        first.stdin.write("release\n")
-        first.stdin.flush()
-        _, stderr = first.communicate(timeout=15)
-        assert first.returncode == 0, stderr
+        for reader in (first, second):
+            assert reader.stdin is not None
+            reader.stdin.write("release\n")
+            reader.stdin.flush()
+        for reader in (first, second):
+            _, stderr = reader.communicate(timeout=15)
+            assert reader.returncode == 0, stderr
     finally:
-        if first.poll() is None:
-            first.kill()
-            first.wait(timeout=5)
+        for reader in (first, second):
+            if reader.poll() is None:
+                reader.kill()
+                reader.wait(timeout=5)
 
     # Once all shared readers release, an exclusive lock succeeds immediately.
     with open(lock_path, "a+", encoding="utf-8") as writer:
@@ -273,7 +287,7 @@ def test_cross_process_shared_locks_coexist_and_exclude_exclusive(tmp_path):
         lambda: portalocker.AlreadyLocked("locked"),
         lambda: PermissionError(errno.EACCES, "Permission denied"),
         lambda: OSError(errno.EAGAIN, "Resource temporarily unavailable"),
-        lambda: portalocker.LockException("msvcrt EAGAIN wrapped as LockException"),
+        lambda: _wrapped_oserror(errno.EAGAIN),
         lambda: _Win32LockViolation("Lock violation"),
     ],
 )
@@ -333,6 +347,7 @@ def test_blocking_lock_retries_transient_contention(monkeypatch, tmp_path):
     with open(tmp_path / "blocking.lock", "w", encoding="utf-8") as handle:
         file_locks.lock(handle, exclusive=True, blocking=True)
         assert len(calls) == 2
+        assert all(flags & portalocker.LockFlags.NON_BLOCKING for flags in calls)
         assert sleeps == [file_locks._BLOCKING_RETRY_SECONDS]
         file_locks.unlock(handle)
 
@@ -387,9 +402,12 @@ def test_raw_oserror_and_unwrapped_lock_failure_propagate(monkeypatch, tmp_path)
 def test_nested_lock_exception_is_contention(monkeypatch, tmp_path):
     def raise_nested(_file_obj, _flags):
         try:
-            raise portalocker.LockException("inner")
-        except portalocker.LockException as exc:
-            raise portalocker.LockException("outer") from exc
+            raise portalocker.AlreadyLocked("locked")
+        except portalocker.AlreadyLocked as exc:
+            try:
+                raise portalocker.LockException("inner") from exc
+            except portalocker.LockException as inner:
+                raise portalocker.LockException("outer") from inner
 
     monkeypatch.setattr(portalocker, "lock", raise_nested)
     with open(tmp_path / "nested.lock", "w", encoding="utf-8") as handle:
@@ -415,3 +433,286 @@ def test_unlock_errors_map_to_oserror(monkeypatch, tmp_path):
         with pytest.raises(OSError) as exc_info:
             file_locks.unlock(handle)
         assert exc_info.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize("blocking", [True, False])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_eperm_fails_closed_immediately_in_blocking_and_nonblocking(
+    monkeypatch, tmp_path, blocking, wrapped
+):
+    calls = []
+    sleeps = []
+
+    def raise_eperm(_file_obj, _flags):
+        calls.append(1)
+        try:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        except PermissionError as exc:
+            if wrapped:
+                raise portalocker.LockException("wrapped EPERM") from exc
+            raise
+
+    monkeypatch.setattr(portalocker, "lock", raise_eperm)
+    monkeypatch.setattr(file_locks.time, "sleep", sleeps.append)
+    with open(tmp_path / "eperm.lock", "w", encoding="utf-8") as handle:
+        with pytest.raises(PermissionError) as exc_info:
+            file_locks.lock(handle, blocking=blocking)
+        assert exc_info.value.errno == errno.EPERM
+    assert calls == [1]
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("blocking", [True, False])
+def test_uncause_lock_exception_fails_closed_without_retry(
+    monkeypatch, tmp_path, blocking
+):
+    calls = []
+    sleeps = []
+
+    def raise_uncause(_file_obj, _flags):
+        calls.append(1)
+        raise portalocker.LockException("no root cause")
+
+    monkeypatch.setattr(portalocker, "lock", raise_uncause)
+    monkeypatch.setattr(file_locks.time, "sleep", sleeps.append)
+    with open(tmp_path / "uncause.lock", "w", encoding="utf-8") as handle:
+        with pytest.raises(OSError) as exc_info:
+            file_locks.lock(handle, blocking=blocking)
+        assert not isinstance(exc_info.value, BlockingIOError)
+        assert exc_info.value.errno == errno.EIO
+    assert calls == [1]
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("blocking", [True, False])
+def test_windows_blocking_always_uses_nonblocking_portalocker_flag(
+    monkeypatch, tmp_path, blocking
+):
+    monkeypatch.setattr(file_locks, "_IS_WINDOWS", True)
+    flags_seen = []
+    sleeps = []
+
+    def flaky_lock(_file_obj, flags):
+        flags_seen.append(flags)
+        if len(flags_seen) == 1:
+            raise portalocker.AlreadyLocked("contended")
+
+    monkeypatch.setattr(portalocker, "lock", flaky_lock)
+    monkeypatch.setattr(file_locks.time, "sleep", sleeps.append)
+    with open(tmp_path / "nt-flags.lock", "w", encoding="utf-8") as handle:
+        if blocking:
+            file_locks.lock(handle, exclusive=True, blocking=True)
+            assert len(flags_seen) == 2
+            assert sleeps == [file_locks._BLOCKING_RETRY_SECONDS]
+        else:
+            with pytest.raises(BlockingIOError):
+                file_locks.lock(handle, exclusive=True, blocking=False)
+            assert len(flags_seen) == 1
+            assert sleeps == []
+    assert all(flags & portalocker.LockFlags.NON_BLOCKING for flags in flags_seen)
+
+
+@pytest.mark.parametrize("use_fd", [True, False])
+@pytest.mark.parametrize("windows", [True, False])
+def test_lock_and_unlock_rewind_offset_only_on_windows(
+    monkeypatch, tmp_path, use_fd, windows
+):
+    monkeypatch.setattr(file_locks, "_IS_WINDOWS", windows)
+    observed = []
+
+    def record_offset(file_obj, *_args):
+        fd = file_obj if isinstance(file_obj, int) else file_obj.fileno()
+        observed.append(os.lseek(fd, 0, os.SEEK_CUR))
+
+    monkeypatch.setattr(portalocker, "lock", record_offset)
+    monkeypatch.setattr(portalocker, "unlock", record_offset)
+    path = tmp_path / "offset.lock"
+    path.write_bytes(b"x" * 128)
+    with open(path, "r+b") as handle:
+        handle.seek(40)
+        target = handle.fileno() if use_fd else handle
+        file_locks.lock(target, exclusive=True)
+        handle.seek(90)
+        file_locks.unlock(target)
+
+    if windows:
+        assert observed == [0, 0]
+    else:
+        # POSIX flock locks the whole open file description and must not move
+        # the caller's file offset (e.g. O_APPEND / in-progress reads).
+        assert observed == [40, 90]
+
+
+def test_unlock_unwraps_oserror_cause(monkeypatch, tmp_path):
+    def raise_wrapped_bad_fd(_file_obj):
+        raise _wrapped_oserror(errno.EBADF)
+
+    monkeypatch.setattr(portalocker, "unlock", raise_wrapped_bad_fd)
+    with open(tmp_path / "unlock-cause.lock", "w", encoding="utf-8") as handle:
+        with pytest.raises(OSError) as exc_info:
+            file_locks.unlock(handle)
+        assert exc_info.value.errno == errno.EBADF
+
+
+def test_locked_preserves_body_exception_when_unlock_fails(monkeypatch, tmp_path):
+    def fail_unlock(_file_obj):
+        raise portalocker.LockException("unlock failed")
+
+    monkeypatch.setattr(portalocker, "unlock", fail_unlock)
+    with open(tmp_path / "preserve.lock", "w", encoding="utf-8") as handle:
+        with pytest.raises(PermissionError, match="unsafe-ledger-state") as exc_info:
+            with file_locks.locked(handle, exclusive=True):
+                raise PermissionError("unsafe-ledger-state")
+        assert any("unlock failed" in note for note in getattr(exc_info.value, "__notes__", []))
+
+        with pytest.raises(OSError) as unlock_exc:
+            with file_locks.locked(handle, exclusive=True):
+                pass
+        assert unlock_exc.value.errno == errno.EIO
+
+
+def test_windows_manual_lock_rejects_reparse_points_and_toctou_swap(
+    monkeypatch, tmp_path
+):
+    from trustforge import analysis_flow
+
+    home = tmp_path / "profile"
+    lock_dir = home / ".manual-locks"
+    lock_dir.mkdir(parents=True)
+    digest = "a" * 64
+
+    fd = analysis_flow._open_windows_manual_lock(lock_dir, digest)
+    os.close(fd)
+
+    # Python 3.12+ os.path.isjunction detects directory junctions on ancestors.
+    monkeypatch.setattr(
+        os.path, "isjunction", lambda p: Path(p) == home, raising=False
+    )
+    with pytest.raises(PermissionError, match="reparse point"):
+        analysis_flow._open_windows_manual_lock(lock_dir, digest)
+    monkeypatch.undo()
+
+    # Python 3.11 fallback: FILE_ATTRIBUTE_REPARSE_POINT in st_file_attributes.
+    real_lstat = os.lstat
+
+    class _ReparseStat:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+            self.st_mode = wrapped.st_mode
+            self.st_file_attributes = file_locks._FILE_ATTRIBUTE_REPARSE_POINT
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+    def fake_lstat(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if Path(path) == lock_dir:
+            return _ReparseStat(info)
+        return info
+
+    monkeypatch.setattr(analysis_flow.os, "lstat", fake_lstat)
+    with pytest.raises(PermissionError, match="reparse point"):
+        analysis_flow._open_windows_manual_lock(lock_dir, digest)
+    monkeypatch.undo()
+
+    # Post-open TOCTOU: the path now resolves to a different inode than the fd.
+    opened_fds = []
+    real_open = analysis_flow.os.open
+    real_stat = analysis_flow.os.stat
+
+    def tracking_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened_fds.append(fd)
+        return fd
+
+    def swapped_stat(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if kwargs.get("follow_symlinks") is False:
+            values = list(info)
+            values[1] = info.st_ino + 1  # st_ino
+            return os.stat_result(values)
+        return info
+
+    monkeypatch.setattr(analysis_flow.os, "open", tracking_open)
+    monkeypatch.setattr(analysis_flow.os, "stat", swapped_stat)
+    with pytest.raises(PermissionError, match="changed during open"):
+        analysis_flow._open_windows_manual_lock(lock_dir, digest)
+    assert len(opened_fds) == 1
+    with pytest.raises(OSError) as closed_exc:
+        os.fstat(opened_fds[0])
+    assert closed_exc.value.errno == errno.EBADF
+
+
+def test_is_reparse_point_lstat_permission_error_fails_closed(monkeypatch, tmp_path):
+    def deny_lstat(_path, *args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(file_locks.os, "lstat", deny_lstat)
+    with pytest.raises(PermissionError, match="cannot inspect lock path attributes"):
+        file_locks.is_reparse_point(tmp_path / "locked-down")
+
+
+def test_bedrock_windows_lock_dir_uses_private_profile_and_rejects_reparse(
+    monkeypatch, tmp_path
+):
+    from trustforge import bedrock
+
+    home = tmp_path / "profile"
+    home.mkdir()
+    lock_dir = bedrock._windows_host_lock_dir(home)
+    assert lock_dir == home / ".trustforge"
+    assert lock_dir.parent == home
+
+    lock_dir.mkdir()
+    (lock_dir / "rps.lock").touch()
+    bedrock._validate_windows_lock_path(lock_dir / "rps.lock")
+
+    monkeypatch.setattr(
+        os.path,
+        "isjunction",
+        lambda p: Path(p) == home / ".trustforge",
+        raising=False,
+    )
+    with pytest.raises(RuntimeError, match="reparse point"):
+        bedrock._windows_host_lock_dir(home)
+    with pytest.raises(RuntimeError, match="reparse point"):
+        bedrock._validate_windows_lock_path(lock_dir / "rps.lock")
+
+
+def test_coordination_stores_do_not_unlock_unacquired_locks(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+
+    from trustforge import evidence_transaction_store, upgrade_adapters
+
+    unlocks = []
+
+    def deny_lock(_file_obj, *, exclusive=True, blocking=True):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    def record_unlock(file_obj):
+        unlocks.append(file_obj)
+
+    monkeypatch.setattr(file_locks, "lock", deny_lock)
+    monkeypatch.setattr(file_locks, "unlock", record_unlock)
+
+    directory_fd = os.open(tmp_path, os.O_RDONLY)
+    store = evidence_transaction_store.EvidenceTransactionStore(tmp_path)
+    monkeypatch.setattr(store, "_open_directory", lambda: directory_fd)
+    with pytest.raises(PermissionError):
+        store.eligibility()
+    assert unlocks == []
+
+    @contextmanager
+    def fake_pinned_directory(_path, *, create=False):
+        pinned_fd = os.open(tmp_path, os.O_RDONLY)
+        try:
+            yield pinned_fd
+        finally:
+            os.close(pinned_fd)
+
+    monkeypatch.setattr(upgrade_adapters, "pinned_directory", fake_pinned_directory)
+    authority = upgrade_adapters.SandboxAttestationAuthority(tmp_path / "journal.jsonl")
+    with pytest.raises(PermissionError):
+        with authority._locked():
+            pass
+    assert unlocks == []

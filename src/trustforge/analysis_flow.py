@@ -20,6 +20,7 @@ import queue
 import re
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -228,6 +229,39 @@ def _formal_projection_ids(
     return f"question-{question_digest[:20]}", job_id, f"result-{job_id}"
 
 
+def _open_windows_manual_lock(lock_dir: Path, digest: str) -> int:
+    """Open a manual dedup lock on Windows without dir_fd/O_NOFOLLOW.
+
+    Rejects symlinks/junctions/reparse points on the lock directory and its
+    ancestors, then verifies the opened descriptor identity and resolved path
+    after ``os.open`` to narrow the check-then-open race.
+    """
+    if file_locks.has_reparse_ancestor(lock_dir):
+        raise PermissionError("manual analysis lock directory must not be a reparse point")
+    parent_dir = lock_dir.parent.resolve(strict=True)
+    resolved_dir = lock_dir.resolve(strict=True)
+    if resolved_dir.parent != parent_dir:
+        raise PermissionError("manual analysis lock directory escapes its parent")
+    lock_path = lock_dir / f"{digest}.lock"
+    if file_locks.is_reparse_point(lock_path):
+        raise PermissionError("manual analysis lock file must not be a reparse point")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        opened = os.fstat(fd)
+        current = os.stat(lock_path, follow_symlinks=False)
+        if (
+            file_locks.is_reparse_point(lock_path)
+            or not stat.S_ISREG(opened.st_mode)
+            or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+            or lock_path.resolve(strict=True).parent != resolved_dir
+        ):
+            raise PermissionError("manual analysis lock file changed during open")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 @contextmanager
 def _manual_dedup_lock(db_path: Path, canonical_key: str):
     lock_dir = db_path.parent / ".manual-locks"
@@ -251,17 +285,7 @@ def _manual_dedup_lock(db_path: Path, canonical_key: str):
                 raise PermissionError("manual analysis lock file has an unexpected owner")
             os.fchmod(fd, 0o600)
         else:
-            # Windows has no dir_fd/O_NOFOLLOW/fchmod; fail closed on symlinked
-            # lock paths and rely on the per-user profile ACL for confidentiality.
-            if lock_dir.is_symlink():
-                raise PermissionError("manual analysis lock directory must not be a symlink")
-            lock_path = lock_dir / f"{digest}.lock"
-            if (
-                lock_path.is_symlink()
-                or lock_path.resolve(strict=False).parent != lock_dir.resolve()
-            ):
-                raise PermissionError("manual analysis lock file must not be a symlink")
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fd = _open_windows_manual_lock(lock_dir, digest)
         deadline = time.monotonic() + MANUAL_LOCK_TIMEOUT_SEC
         while True:
             try:

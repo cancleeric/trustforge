@@ -114,15 +114,20 @@ class SandboxAttestationAuthority:
                 0o600,
                 dir_fd=parent_fd,
             )
+            acquired = False
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077:
                     raise SafePathError("sandbox journal lock permissions are unsafe")
                 file_locks.lock(fd, exclusive=True)
+                acquired = True
                 yield parent_fd
             finally:
-                file_locks.unlock(fd)
-                os.close(fd)
+                try:
+                    if acquired:
+                        file_locks.unlock(fd)
+                finally:
+                    os.close(fd)
 
     def _read(self, parent_fd: int) -> dict[str, dict[str, Any]]:
         try:
@@ -726,14 +731,19 @@ class _HermesReceiptStore:
                 except FileNotFoundError:
                     if attempt == 2:
                         raise
+            acquired = False
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise SafePathError("upgrade receipt lock is not a regular file")
                 file_locks.lock(fd, exclusive=True)
+                acquired = True
                 yield parent_fd
             finally:
-                file_locks.unlock(fd)
-                os.close(fd)
+                try:
+                    if acquired:
+                        file_locks.unlock(fd)
+                finally:
+                    os.close(fd)
 
     def _read(self, parent_fd: int) -> dict[str, dict[str, Any]]:
         try:
