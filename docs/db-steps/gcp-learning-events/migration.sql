@@ -27,16 +27,27 @@ CREATE TABLE trustforge.learning_events (
     AND event_json->>'kind' = kind
     AND event_json->>'entity_id' = entity_id
     AND (event_json->>'revision')::bigint = revision
+    AND (event_json->>'available_time')::timestamptz = available_time
   )
 );
 
--- 支撐 list_predictions（過濾 analysis-quality.v1／非終態預測，新到優先）與 current_outcome。
+-- 支撐 list_predictions（過濾 analysis-quality.v1、EDF 到期排序）與 current_outcome。
 CREATE INDEX idx_learning_events_predictions
-  ON trustforge.learning_events (tenant_id, available_time DESC, entity_id)
+  ON trustforge.learning_events (tenant_id, available_time ASC, entity_id)
   WHERE kind = 'historical_non_evidentiary';
 CREATE INDEX idx_learning_events_outcome_lookup
   ON trustforge.learning_events (logical_key, revision DESC)
   WHERE kind = 'delayed_outcome';
+-- 支撐 list_predictions 的索引化 anti-join（避免 event_json->>'analysis_id' 全表掃描）。
+CREATE INDEX idx_learning_events_outcome_source
+  ON trustforge.learning_events (
+    tenant_id,
+    (event_json->'payload'->>'source_event_identity'),
+    (event_json->'payload'->>'market_data_variant'),
+    (event_json->'payload'->>'contract_version'),
+    (event_json->'payload'->>'horizon'),
+    revision DESC
+  ) WHERE kind = 'delayed_outcome';
 
 -- append-only：禁止任何 UPDATE / DELETE / TRUNCATE（含 owner；修正只能新增 successor revision）。
 CREATE OR REPLACE FUNCTION trustforge.reject_learning_event_mutation() RETURNS trigger AS $$
@@ -44,6 +55,7 @@ BEGIN
   RAISE EXCEPTION 'trustforge.learning_events is append-only (%)', TG_OP;
 END;
 $$ LANGUAGE plpgsql;
+ALTER FUNCTION trustforge.reject_learning_event_mutation() OWNER TO trustforge_owner_role;
 
 CREATE TRIGGER learning_events_no_update
   BEFORE UPDATE ON trustforge.learning_events

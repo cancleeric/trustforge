@@ -35,9 +35,10 @@ Cloud Scheduler（UTC cron，建議每小時）
 2. **到期才評估**：`matures_at = target_session.scheduled_close_at + publication_lag_sla`（24/7 UTC 為 1h、session venue 為 4h）。`as_of < matures_at` 且非既有 `unavailable` 恢復檢查時，回報 `not_due`，**不寫入**。
 3. **狀態未變不重複寫版**：若最新 revision 的 `(source_event_identity, market_data_revision, maturity, reason_code, start_session, target_session, matures_at)` 與本次計算完全一致，回報 `idempotent`，不新增列、不增加 `outcome_version`。
 4. **單調遞增與 supersede 鏈**：
-   - `as_first_known`：一旦 `labeled` 或過 72h cutoff 轉 `unavailable` 即為終態（`already_terminal`），後續 provider 修訂不改寫。
-   - `latest_official`：官方收盤修訂或晚到資料（D8）到貨時，新增 `outcome_version + 1` 並設 `supersedes_outcome_id = 前一版 outcome_id`；`outcome_version` 從 1 開始嚴格單調遞增（上限 100 版／邏輯鍵）。
+   - `as_first_known`：一旦 `labeled` 或過 72h cutoff 轉缺價 `unavailable` 即為終態（`already_terminal`），後續 provider 修訂不改寫；`CALENDAR_GAP` 不視為永久終態（先給 72h 寬限，且日曆補齊後仍可結案）。
+   - `latest_official`：官方收盤修訂（含已準時 labeled 後 >72h 的正式追溯修訂，如拆股回溯調整）或晚到資料（D8）到貨時，新增 `outcome_version + 1` 並設 `supersedes_outcome_id = 前一版 outcome_id`；`outcome_version` 從 1 開始嚴格單調遞增（上限 100 版／邏輯鍵）。
    - 晚到資料（`available_at > matures_at + 72h`）不得直接產生 v1 `labeled`，必須先有 `unavailable(LATE_AFTER_CUTOFF)` 前版才能建立 labeled successor。
+   - **候選公平排程（EDF＋輪轉分頁分桶）**：`list_predictions` 先以最早未觀測 horizon 的到期下界（`available_time + 1d/7d/14d`）**最早到期優先（EDF）**選取已到期單（每筆最遲 72h 內轉 `labeled`／`unavailable` 自動退出佇列，杜絕雙向飢餓）；剩餘名額再用 **24 個小時雜湊分桶＋輪轉 `OFFSET ((visit * limit) % bucket_total)`** 輪詢（預設監測窗口 45 天），即使單桶筆數大於 `limit` 也能逐輪推進直至全量覆蓋。anti-join 走 `idx_learning_events_outcome_source`（含 `source_event_identity`、`market_data_variant`、`contract_version`、`horizon`）。
 5. **資料庫層防分叉與跨 `as_of` 收斂**：`INSERT ... ON CONFLICT DO NOTHING` 搭配 `PRIMARY KEY (identity)` 與 `UNIQUE (logical_key, revision)`。兩個 Job 以不同牆鐘 `as_of` 產生同一 `outcome_id` 時，`labeled_at`／`available_time` 等執行時戳差異會在衝突後按 `(logical_key, revision)` 重讀勝出事件並驗證語意等價，收斂為 `idempotent`；若為不同語意內容（如 `latest_official` 新行情），則拋出暫時性衝突，於重試時重讀 `current_outcome` 後 supersede 或收斂，**不需檔案鎖**。
 6. **不可冒充生產权威**：runner 會以 NFKC＋`casefold()` 正規化檢查，拒絕 `FixtureAuthorityRegistry`（含子類）及 `authority_id`、`calendar_id`、`provider`／`dataset_version`／`methodology_version` 含 `fixture`／`synthetic`／`mock`／`dummy`／`fake`／`sandbox`／`stub`／`sample` 的來源，也拒絕 `split-v1`／`split_v1` 等變體；並核對 `MarketDataSnapshot.authority_id == authority.authority_id`。
 7. **校準下游銜接**：`delayed_outcome_labeler.validate_canonical_delayed_outcome(..., trusted_market_data_authority=...)` 與 `calibration_dataset.build_confidence_calibration_dataset(..., trusted_market_data_authority=...)` 保留原 fixture 路徑不變，新增向後相容的生產权威驗證分支（向权威重取 PIT 日曆與價格快照並做逐位元 canonical 重算比對）。
@@ -71,7 +72,7 @@ Cloud Scheduler（UTC cron，建議每小時）
 |---|---|---|---|
 | Scheduler SA | 自訂角色（僅 `run.jobs.get`、`run.jobs.run`） | 僅 `trustforge-delayed-outcomes-production` Job | 用於呼叫 Jobs API `:run`；勿授 `roles/owner`、`roles/editor` 或專案級 `run.admin` |
 | Runtime SA（worker） | `roles/cloudsql.client` | 專案／Cloud SQL 執行個體 | 經 `/cloudsql/<connection-name>` Unix socket 連線 |
-| Runtime SA（worker） | `roles/secretmanager.secretAccessor` | 僅 Secret `trustforge_app`（純 DB 密碼） | 掛載至 `/var/run/hauth-app/dsn`；host/port 走非敏感 env |
+| Runtime SA（worker） | `roles/secretmanager.secretAccessor` | 僅 Secret `trustforge_app`（純 DB 密碼） | 路徑 A：hAuth 掛載 `/var/run/hauth-app/dsn`；路徑 B：env 注入後即寫入 `0600` tmpfs 並從 env 移除（見 §6） |
 | Runtime SA（worker） | Cloud SQL `trustforge_app` | `trustforge.learning_events` 的 `SELECT, INSERT` | 無 DDL、無 TEMP、無 UPDATE/DELETE、無密碼讀取以外的 Secret 權限 |
 
 ## 5. 環境變數契約
@@ -104,31 +105,43 @@ stdout 只輸出一行 JSON summary；日誌僅含 `analysis_digest`（SHA-256 �
 
 ## 6. 部署與 dry-run 驗收（Eric 授權後執行）
 
+⚠️ **Secret 掛載路徑二擇一（授權前提不同）**：`gcloud run jobs` v2 **不支援**以 `/` 開頭的 key 掛載 secret volume（會拋 `ConfigurationError`）；`/var/run/hauth-app/dsn` 是由集團 **hAuth 部署控制面**掛載的。
+
+- **路徑 A（首選，正式上線）— 經 hAuth 受控部署**：由 Eric 授權走 hAuth release workflow，將 `trustforge_app`（純密碼）掛載至 `/var/run/hauth-app/dsn`，並設定 `TRUSTFORGE_DATABASE_PASSWORD_FILE=/var/run/hauth-app/dsn`（密碼不進容器 env）。
+- **路徑 B（僅限手動 gcloud 應急／驗收，需 Eric 授權）**：以 `--set-secrets=TRUSTFORGE_DB_PASSWORD=trustforge_app:latest` 注入，並在 entrypoint 立即寫入 `0600` tmpfs 檔（Cloud Run `/tmp` 為記憶體檔案系統）、從 `os.environ` 移除後 `exec` 主程式，避免密碼長駐 env／`/proc`：
+  ```bash
+  --command="python" \
+  --args="-c,import os; fd=os.open('/tmp/.tf-db-pw', os.O_WRONLY|os.O_CREAT|os.O_TRUNC, 0o600); os.write(fd, os.environ.pop('TRUSTFORGE_DB_PASSWORD').encode()); os.close(fd); os.environ['TRUSTFORGE_DATABASE_PASSWORD_FILE']='/tmp/.tf-db-pw'; os.execvp('python', ['python', 'scripts/run_delayed_outcomes.py'])"
+  ```
+  （注意：`--args` 含逗號時請改用 `--args=^;^...` 自訂分隔符或 YAML Job spec，避免 gcloud 逗號切分。）
+
+以下指令以**路徑 B** 為例（先保持雙重開關關閉）：
+
 ```bash
 PROJECT=squid-com-hurricanesoft
 REGION=asia-east1
 JOB=trustforge-delayed-outcomes-production
 IMAGE=asia-east1-docker.pkg.dev/${PROJECT}/trustforge/worker:<approved-tag>
 
-# 1) 建立 one-shot Job（先保持雙重開關關閉；Secret 掛載為「檔案」，非 env 明文）
+# 1) 建立 one-shot Job（路徑 B：0600 tmpfs bootstrap；正式上線請改用路徑 A hAuth）
 gcloud run jobs create "${JOB}" \
   --project="${PROJECT}" --region="${REGION}" \
   --image="${IMAGE}" \
   --service-account="trustforge-worker-runtime@${PROJECT}.iam.gserviceaccount.com" \
   --set-cloudsql-instances="<project>:${REGION}:squid-postgres-prod" \
-  --set-secrets="/var/run/hauth-app/dsn=trustforge_app:latest" \
-  --set-env-vars="TRUSTFORGE_DATABASE_PASSWORD_FILE=/var/run/hauth-app/dsn,TRUSTFORGE_DATABASE_HOST=/cloudsql/<project>:${REGION}:squid-postgres-prod,CACHE_BACKEND=postgres" \
-  --command="python" --args="scripts/run_delayed_outcomes.py,--dry-run,--limit,50" \
+  --set-secrets="TRUSTFORGE_DB_PASSWORD=trustforge_app:latest" \
+  --set-env-vars="TRUSTFORGE_DATABASE_HOST=/cloudsql/<project>:${REGION}:squid-postgres-prod,CACHE_BACKEND=postgres" \
+  --command="python" \
+  --args="^;^-c;import os; fd=os.open('/tmp/.tf-db-pw', os.O_WRONLY|os.O_CREAT|os.O_TRUNC, 0o600); os.write(fd, os.environ.pop('TRUSTFORGE_DB_PASSWORD').encode()); os.close(fd); os.environ['TRUSTFORGE_DATABASE_PASSWORD_FILE']='/tmp/.tf-db-pw'; os.execvp('python', ['python', 'scripts/run_delayed_outcomes.py', '--dry-run', '--limit', '50'])" \
   --task-timeout=600s --max-retries=0
 
 # 2) 雙重開關關閉時驗收：exit 0、status="disabled"、零 DB 連線
 gcloud run jobs execute "${JOB}" --project="${PROJECT}" --region="${REGION}" --wait
 
-# 3) 前置全部完成後，暫時以 Job 層 args/env 做受控 dry-run（仍不寫入）
+# 3) 前置全部完成後，暫時以 Job 層 env 做受控 dry-run（仍不寫入；路徑 B 保留原 bootstrap args 即可）
 gcloud run jobs update "${JOB}" \
   --project="${PROJECT}" --region="${REGION}" \
-  --update-env-vars="TRUSTFORGE_THREE_TRACK_LEARNING_ENABLED=1,TRUSTFORGE_DELAYED_OUTCOMES_ENABLED=1,TRUSTFORGE_MARKET_DATA_AUTHORITY=<approved-authority-id>" \
-  --args="scripts/run_delayed_outcomes.py,--dry-run,--limit,50"
+  --update-env-vars="TRUSTFORGE_THREE_TRACK_LEARNING_ENABLED=1,TRUSTFORGE_DELAYED_OUTCOMES_ENABLED=1,TRUSTFORGE_MARKET_DATA_AUTHORITY=<approved-authority-id>"
 gcloud run jobs execute "${JOB}" --project="${PROJECT}" --region="${REGION}" --wait
 ```
 
@@ -141,11 +154,7 @@ gcloud run jobs execute "${JOB}" --project="${PROJECT}" --region="${REGION}" --w
 
 ## 7. 正式啟用與 Cloud Scheduler 掛載
 
-1. 將 Job args 改為正式執行（移除 `--dry-run`）：
-   ```bash
-   gcloud run jobs update "${JOB}" --project="${PROJECT}" --region="${REGION}" \
-     --args="scripts/run_delayed_outcomes.py"
-   ```
+1. 將 Job 改為正式執行（路徑 A hAuth 直接 `command=["python"], args=["scripts/run_delayed_outcomes.py"]`；路徑 B 將 bootstrap `args` 中的 `'--dry-run'` 移除後 `gcloud run jobs update`）。
 2. 手動執行一次 one-shot 並確認 exit 0、`failed=0`、重跑同一 `--as-of` 時 `created=0`（冪等驗收）。
 3. 建立每小時 Cloud Scheduler（UTC 每小時第 15 分，避開整點分析高峰）：
    ```bash

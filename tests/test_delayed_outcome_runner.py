@@ -354,6 +354,8 @@ def _is_terminal_event(previous: LearningEvent, variant: str) -> bool:
     if maturity == "labeled":
         return variant == "as_first_known"
     if maturity == "unavailable":
+        if previous.payload.get("reason_code") == "CALENDAR_GAP":
+            return False
         if variant == "as_first_known":
             return True
         return previous.payload.get("reason_code") == "INVALID_PREDICTION_TIMELINE"
@@ -1033,7 +1035,7 @@ def test_postgres_store_sql_idempotency_and_error_mapping():
         )
 
     list_conn = _FakePgConn([
-        ("SELECT p.event_json", _FakeCursor(rows=[(serialize_learning_event(_analysis()),)]))
+        ("FROM trustforge.learning_events AS p", _FakeCursor(rows=[(serialize_learning_event(_analysis()),)]))
     ])
     predictions = PostgresDelayedOutcomeStore(lambda: list_conn).list_predictions(
         tenant_id="trustforge", as_of=_ts("2026-07-03T00:00:00Z"), limit=10
@@ -1048,7 +1050,7 @@ def test_postgres_store_sql_idempotency_and_error_mapping():
         ("42501", "store_unconfigured", False),
         ("XX000", "store_error", False),
     ):
-        err_conn = _FakePgConn([("SELECT p.event_json", _SqlError(sqlstate))])
+        err_conn = _FakePgConn([("FROM trustforge.learning_events AS p", _SqlError(sqlstate))])
         with pytest.raises(DelayedOutcomeRunnerError) as exc_info:
             PostgresDelayedOutcomeStore(lambda: err_conn).list_predictions(
                 tenant_id="trustforge", as_of=_ts("2026-07-03T00:00:00Z"), limit=10
@@ -1125,15 +1127,17 @@ def test_backlog_over_limit_with_terminal_old_predictions_still_closes_new_ones(
     assert summary["created"] == 5
     assert summary["closed"] == 5
 
-    # Verify PostgreSQL SQL filters event_type and excludes all-terminal predictions.
-    conn = _FakePgConn([("SELECT p.event_json", _FakeCursor(rows=[]))])
+    # Verify PostgreSQL SQL uses indexed source_event_identity + contract_version EDF.
+    conn = _FakePgConn([("FROM trustforge.learning_events AS p", _FakeCursor(rows=[]))])
     PostgresDelayedOutcomeStore(lambda: conn).list_predictions(
         tenant_id="trustforge", as_of=_ts("2026-07-03T00:00:00Z"), limit=200, horizons=("T+1",)
     )
     sql, params = conn.calls[0]
     assert "p.event_json->'payload'->>'event_type' = 'analysis-quality.v1'" in sql
-    assert "COUNT(DISTINCT o.event_json->'payload'->>'horizon')" in sql
-    assert "ORDER BY p.available_time DESC" in sql
+    assert "o.event_json->'payload'->>'source_event_identity' = p.identity" in sql
+    assert "o.event_json->'payload'->>'contract_version' = %s" in sql
+    assert "next_due_at ASC" in sql
+    assert CONTRACT_VERSION in params
     assert params[-1] == 200
 
 
@@ -1167,7 +1171,7 @@ def test_non_analysis_quality_historical_event_does_not_abort_batch():
     assert summary["already_terminal"] == 1
 
     list_conn = _FakePgConn([
-        ("SELECT p.event_json", _FakeCursor(rows=[
+        ("FROM trustforge.learning_events AS p", _FakeCursor(rows=[
             (serialize_learning_event(legacy_event),),
             (serialize_learning_event(valid),),
         ]))
@@ -1363,7 +1367,7 @@ def test_cli_argparse_errors_emit_single_line_json_and_store_unconfigured_exit_c
 
     calendar = _xnys_calendar()
     authority = InMemoryAuthority({"XYZ": calendar})
-    missing_table_conn = _FakePgConn([("SELECT p.event_json", _SqlError("42P01"))])
+    missing_table_conn = _FakePgConn([("FROM trustforge.learning_events AS p", _SqlError("42P01"))])
     code = cli_main(
         ["--as-of", "2026-07-03T00:00:00Z"],
         environ=_enabled_env(),
@@ -1429,7 +1433,12 @@ def test_calendar_gap_ignores_historical_unknown_and_latest_official_recovers():
     assert early["not_due"] == 1
     assert early["created"] == 0
 
-    confirmed = runner.run(as_of=_ts("2026-07-06T12:00:00Z"), horizons=("T+7",))
+    # Within the 72h grace window after Jul 5 local midnight -> still pending, no write.
+    grace = runner.run(as_of=_ts("2026-07-06T12:00:00Z"), horizons=("T+7",))
+    assert grace["created"] == 0
+    assert grace["not_due"] == 1
+
+    confirmed = runner.run(as_of=_ts("2026-07-10T12:00:00Z"), horizons=("T+7",))
     assert confirmed["created"] == 1
     v1 = next(iter(store.events.values()))
     assert v1.payload["maturity"] == "unavailable"

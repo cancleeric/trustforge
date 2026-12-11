@@ -12,8 +12,14 @@ END $t$;
 
 -- 收回執行身分（postgres）在 migration 期間的臨時 owner_role 會籍
 REVOKE trustforge_owner_role FROM postgres;
+-- 直接查 pg_auth_members（直接授權列），避免 pg_has_role 對 superuser 繼承的語意誤判。
 DO $t$ BEGIN
-  IF pg_has_role('postgres', 'trustforge_owner_role', 'MEMBER') THEN
+  IF EXISTS (
+    SELECT 1 FROM pg_auth_members am
+    JOIN pg_roles member_role ON member_role.oid = am.member
+    JOIN pg_roles granted_role ON granted_role.oid = am.roleid
+    WHERE member_role.rolname = 'postgres' AND granted_role.rolname = 'trustforge_owner_role'
+  ) THEN
     RAISE EXCEPTION 'DATA-CHECK FAILED: postgres still member of trustforge_owner_role';
   END IF;
   RAISE NOTICE 'DATA-CHECK OK: executor temp membership revoked';

@@ -11,8 +11,15 @@ DO $t$ BEGIN
     RAISE EXCEPTION 'VERIFY FAILED: UNIQUE (logical_key, revision) missing';
   END IF;
   IF (SELECT count(*) FROM pg_indexes WHERE schemaname='trustforge' AND tablename='learning_events'
-      AND indexname IN ('idx_learning_events_predictions','idx_learning_events_outcome_lookup')) <> 2 THEN
+      AND indexname IN ('idx_learning_events_predictions','idx_learning_events_outcome_lookup',
+                        'idx_learning_events_outcome_source')) <> 3 THEN
     RAISE EXCEPTION 'VERIFY FAILED: required indexes missing';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                 JOIN pg_roles r ON r.oid = p.proowner
+                 WHERE n.nspname='trustforge' AND p.proname='reject_learning_event_mutation'
+                   AND r.rolname='trustforge_owner_role') THEN
+    RAISE EXCEPTION 'VERIFY FAILED: trigger function owner must be trustforge_owner_role';
   END IF;
   IF (SELECT count(*) FROM pg_trigger t JOIN pg_class r ON r.oid = t.tgrelid
       JOIN pg_namespace n ON n.oid = r.relnamespace

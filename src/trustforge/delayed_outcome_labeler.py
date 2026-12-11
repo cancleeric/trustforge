@@ -741,6 +741,7 @@ def validate_canonical_delayed_outcome(
     trusted_authority_registry: FixtureAuthorityRegistry | None = None,
     predecessor: LearningEvent | None = None,
     trusted_market_data_authority: Any | None = None,
+    authority_cache: dict[Any, Any] | None = None,
 ) -> None:
     """Fail closed unless an event is the exact canonical delayed-outcome schema.
 
@@ -757,6 +758,7 @@ def validate_canonical_delayed_outcome(
             source_analysis=source_analysis,
             trusted_authority=trusted_market_data_authority,
             predecessor=predecessor,
+            cache=authority_cache,
         )
         return
 

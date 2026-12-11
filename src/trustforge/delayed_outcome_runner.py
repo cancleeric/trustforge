@@ -67,6 +67,7 @@ MAX_TEXT_BYTES = 4096
 DEFAULT_BATCH_DEADLINE_SECONDS = 480.0
 MAX_BATCH_DEADLINE_SECONDS = 540.0
 MAX_ITEM_RETRY_BUDGET_SECONDS = 120.0
+AUTHORITY_CALL_TIMEOUT_SECONDS = 15.0
 
 EXIT_OK = 0
 EXIT_ITEM_FAILURE = 1
@@ -81,7 +82,6 @@ _FORBIDDEN_AUTHORITY_TOKENS = (
 _TRANSIENT_SQLSTATES = frozenset(
     {"08000", "08003", "08006", "40001", "40P01", "53300", "55P03", "57014", "57P03"}
 )
-_UNCONFIGURED_SQLSTATES = frozenset({"42P01", "42501", "3D000"})
 _TRANSIENT_ERRNOS = frozenset(
     {
         errno.ECONNRESET,
@@ -416,7 +416,13 @@ class MarketDataSnapshot:
 
 
 class MarketDataAuthorityPort(Protocol):
-    """PIT-safe venue calendar and split-adjusted official close authority."""
+    """PIT-safe venue calendar and split-adjusted official close authority.
+
+    Implementations MUST bound every ``calendar_for`` / ``price_snapshot`` call
+    to ``AUTHORITY_CALL_TIMEOUT_SECONDS`` (15s), e.g. via HTTP client timeouts;
+    the runner also measures elapsed monotonic time and treats overruns as
+    retryable ``authority_call_timeout`` failures.
+    """
 
     authority_id: str
 
@@ -725,7 +731,13 @@ def compute_outcome_state(
             _parse_datetime(price.available_at, "price available_at") > late_cutoff
             for price in (start_price, target_price)
         )
-        if late_selected and (
+        official_revision_of_labeled = (
+            variant == "latest_official"
+            and predecessor is not None
+            and predecessor.payload.get("maturity") == "labeled"
+            and predecessor.payload.get("market_data_revision") != revision
+        )
+        if late_selected and not official_revision_of_labeled and (
             predecessor is None
             or predecessor.payload.get("maturity") != "unavailable"
             or predecessor.payload.get("reason_code") != "LATE_AFTER_CUTOFF"
@@ -954,12 +966,27 @@ def _is_terminal(previous: LearningEvent | None, variant: str) -> bool:
     if maturity == "labeled":
         return variant == "as_first_known"
     if maturity == "unavailable":
+        # External calendar gaps are repairable for BOTH variants; only an
+        # immutable invalid prediction timeline is permanently terminal.
+        if previous.payload.get("reason_code") == "CALENDAR_GAP":
+            return False
         if variant == "as_first_known":
             return True
-        # External calendar gaps and late/missing closes can be repaired by a
-        # newer authoritative calendar/price snapshot for latest_official.
         return previous.payload.get("reason_code") == "INVALID_PREDICTION_TIMELINE"
     return False
+
+
+def is_complete_analysis_event(event: LearningEvent) -> bool:
+    """Fail-safe eligibility check tolerating malformed ``payload.failure``."""
+
+    if event.payload.get("event_type") != "analysis-quality.v1":
+        return False
+    failure = event.payload.get("failure")
+    if failure is None:
+        return True
+    if not isinstance(failure, Mapping):
+        return False
+    return failure.get("status", "complete") == "complete"
 
 
 # --------------------------------------------------------------------------- #
@@ -1001,13 +1028,17 @@ class RetryPolicy:
 
 
 def _is_psycopg_connection_error(exc: BaseException) -> bool:
-    # Lazy MRO inspection avoids a top-level psycopg dependency while still
-    # classifying OperationalError/InterfaceError (sqlstate may be None).
-    return any(
+    # Lazy MRO inspection avoids a top-level psycopg dependency.  Only genuine
+    # transport failures (sqlstate None or class 08) are transient; permanent
+    # OperationalError subclasses such as 28P01/53100 must not be retried.
+    if not any(
         cls.__module__.startswith("psycopg")
         and cls.__name__ in {"OperationalError", "InterfaceError"}
         for cls in type(exc).__mro__
-    )
+    ):
+        return False
+    sqlstate = getattr(exc, "sqlstate", None)
+    return sqlstate is None or (isinstance(sqlstate, str) and sqlstate.startswith("08"))
 
 
 def is_transient_error(exc: BaseException) -> bool:
@@ -1150,6 +1181,58 @@ class DelayedOutcomeRunner:
             rng=self._rng,
         )
 
+    def _authority_calendar(self, coin: str, as_of: datetime) -> VenueCalendar:
+        started = self._monotonic()
+        calendar = self._authority.calendar_for(coin, as_of=as_of)
+        if self._monotonic() - started > AUTHORITY_CALL_TIMEOUT_SECONDS:
+            raise TransientAuthorityError("authority_call_timeout")
+        if calendar is None:
+            raise DelayedOutcomeRunnerError("calendar_unconfigured")
+        _validate_production_calendar(calendar, self._authority.authority_id)
+        return calendar
+
+    def _authority_snapshot(
+        self, coin: str, labels: tuple[str, ...], as_of: datetime
+    ) -> MarketDataSnapshot:
+        started = self._monotonic()
+        snapshot = self._authority.price_snapshot(coin, labels, as_of=as_of)
+        if self._monotonic() - started > AUTHORITY_CALL_TIMEOUT_SECONDS:
+            raise TransientAuthorityError("authority_call_timeout")
+        return snapshot
+
+    def _compute_state(
+        self,
+        analysis: LearningEvent,
+        *,
+        coin: str,
+        horizon: str,
+        as_of: datetime,
+        previous: LearningEvent | None,
+    ) -> tuple[VenueCalendar, _OutcomeState | None, datetime | None]:
+        calendar = self._authority_calendar(coin, as_of)
+        resolved, pre_maturity, pre_reason = _resolve_sessions(
+            analysis, calendar=calendar, horizon=horizon, labeled_at=as_of
+        )
+        if resolved is None:
+            return calendar, _empty_state(
+                calendar, self._config.market_data_variant, pre_maturity, pre_reason
+            ), None
+        start_session, target_session = resolved
+        target_matures_at = _parse_datetime(
+            target_session.scheduled_close_at or "", "target close"
+        ) + timedelta(hours=calendar.publication_lag_hours)
+        if as_of < target_matures_at:
+            return calendar, None, target_matures_at
+        snapshot = self._authority_snapshot(
+            coin, (start_session.label, target_session.label), as_of
+        )
+        return calendar, compute_outcome_state(
+            analysis, tenant_id=self._config.tenant_id, calendar=calendar, snapshot=snapshot,
+            horizon=horizon, variant=self._config.market_data_variant,
+            labeled_at=as_of, as_of=as_of, predecessor=previous,
+            authority_id=self._authority.authority_id,
+        ), None
+
     def _observe_one(
         self,
         analysis: LearningEvent,
@@ -1170,8 +1253,6 @@ class DelayedOutcomeRunner:
         if previous is not None:
             if previous.tenant_id != config.tenant_id or previous.kind != "delayed_outcome":
                 raise LearningEventError("stored outcome tenant or kind mismatch")
-            if _parse_datetime(previous.available_time, "previous available_time") > as_of:
-                raise LearningEventError("as_of precedes current outcome revision")
             if _is_terminal(previous, config.market_data_variant):
                 return ObservationResult(
                     action="already_terminal",
@@ -1184,49 +1265,36 @@ class DelayedOutcomeRunner:
                 )
             if previous.revision >= config.max_revisions_per_key:
                 raise DelayedOutcomeRunnerError("revision_budget_exceeded")
-
-        calendar = self._authority.calendar_for(coin, as_of=as_of)
-        if calendar is None:
-            raise DelayedOutcomeRunnerError("calendar_unconfigured")
-        _validate_production_calendar(calendar, self._authority.authority_id)
-
-        # Resolve sessions once so only the exact start/target labels are fetched.
-        resolved, pre_maturity, pre_reason = _resolve_sessions(
-            analysis, calendar=calendar, horizon=horizon, labeled_at=as_of
-        )
-        if resolved is None:
-            state = _empty_state(calendar, config.market_data_variant, pre_maturity, pre_reason)
-        else:
-            start_session, target_session = resolved
-            target_matures_at = _parse_datetime(
-                target_session.scheduled_close_at or "", "target close"
-            ) + timedelta(hours=calendar.publication_lag_hours)
-            if as_of < target_matures_at:
-                return ObservationResult(
-                    action="not_due",
-                    due=False,
-                    maturity="pending",
-                    reason_code="WAITING_OFFICIAL_CLOSE",
-                    matures_at=_timestamp(target_matures_at),
-                    outcome_id=str(previous.payload["outcome_id"]) if previous else None,
-                    outcome_version=previous.revision if previous else None,
+            winner_as_of = _parse_datetime(previous.available_time, "previous available_time")
+            if winner_as_of > as_of:
+                _, winner_state, _ = self._compute_state(
+                    analysis, coin=coin, horizon=horizon, as_of=winner_as_of, previous=previous
                 )
-            snapshot = self._authority.price_snapshot(
-                coin,
-                (start_session.label, target_session.label),
-                as_of=as_of,
-            )
-            state = compute_outcome_state(
-                analysis,
-                tenant_id=config.tenant_id,
-                calendar=calendar,
-                snapshot=snapshot,
-                horizon=horizon,
-                variant=config.market_data_variant,
-                labeled_at=as_of,
-                as_of=as_of,
-                predecessor=previous,
-                authority_id=self._authority.authority_id,
+                if winner_state is not None and _same_observation(previous, winner_state, analysis):
+                    return ObservationResult(
+                        action="idempotent",
+                        due=True,
+                        maturity=str(previous.payload.get("maturity")),
+                        reason_code=previous.payload.get("reason_code"),
+                        matures_at=previous.payload.get("matures_at"),
+                        outcome_id=str(previous.payload.get("outcome_id")),
+                        outcome_version=previous.revision,
+                        append_status="idempotent",
+                    )
+                raise TransientStoreError("concurrent_newer_revision")
+
+        calendar, state, early_matures_at = self._compute_state(
+            analysis, coin=coin, horizon=horizon, as_of=as_of, previous=previous
+        )
+        if state is None:
+            return ObservationResult(
+                action="not_due",
+                due=False,
+                maturity="pending",
+                reason_code="WAITING_OFFICIAL_CLOSE",
+                matures_at=_timestamp(early_matures_at) if early_matures_at else None,
+                outcome_id=str(previous.payload["outcome_id"]) if previous else None,
+                outcome_version=previous.revision if previous else None,
             )
 
         matures_iso = _timestamp(state.matures_at) if state.matures_at else None
@@ -1349,11 +1417,7 @@ class DelayedOutcomeRunner:
                 dry_run_items=[], list_attempts=list_attempts, batch_error=code,
             )
 
-        eligible = [
-            ev for ev in predictions
-            if ev.payload.get("event_type") == "analysis-quality.v1"
-            and ev.payload.get("failure", {}).get("status", "complete") == "complete"
-        ]
+        eligible = [ev for ev in predictions if is_complete_analysis_event(ev)]
         skipped_ineligible = len(predictions) - len(eligible)
         due_by_horizon: Counter[str] = Counter()
         actions: Counter[str] = Counter()
@@ -1459,9 +1523,17 @@ def _resolve_sessions(
     try:
         resolved = calendar.resolve(prediction_available, HORIZONS[horizon])
     except CalendarGapError as exc:
-        local_today = labeled_at.astimezone(ZoneInfo(calendar.timezone)).date().isoformat()
+        zone = ZoneInfo(calendar.timezone)
+        local_today = labeled_at.astimezone(zone).date().isoformat()
         if exc.session_label >= local_today:
             return None, "pending", "NOT_MATURE"
+        gap_grace_end = (
+            datetime.strptime(exc.session_label, "%Y-%m-%d")
+            .replace(tzinfo=zone)
+            + timedelta(days=1)
+        ).astimezone(timezone.utc) + LATE_CUTOFF
+        if labeled_at <= gap_grace_end:
+            return None, "pending", "WAITING_LATE_DATA_CUTOFF"
         return None, "unavailable", "CALENDAR_GAP"
     if resolved is None:
         return None, "pending", "NOT_MATURE"
@@ -1538,242 +1610,8 @@ def _summary(
 
 
 # --------------------------------------------------------------------------- #
-# PostgreSQL DML-only idempotent store (schema provisioned by CDO)
+# Production canonical validation (PostgreSQL store lives in delayed_outcome_pg)
 # --------------------------------------------------------------------------- #
-
-
-def _translate_store_exception(exc: BaseException) -> BaseException:
-    if isinstance(exc, (LearningEventError, DelayedOutcomeRunnerError)):
-        return exc
-    sqlstate = getattr(exc, "sqlstate", None)
-    if isinstance(sqlstate, str) and sqlstate in _UNCONFIGURED_SQLSTATES:
-        return DelayedOutcomeRunnerError("store_unconfigured")
-    if is_transient_error(exc):
-        return TransientStoreError()
-    return DelayedOutcomeRunnerError("store_error")
-
-
-def _decode_stored_event(raw: Any) -> LearningEvent:
-    if isinstance(raw, (dict, list)):
-        raw = json.dumps(raw, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    if not isinstance(raw, (str, bytes)):
-        raise LearningEventError("stored learning event is invalid")
-    return deserialize_learning_event(raw)
-
-
-_RUNTIME_PAYLOAD_KEYS = frozenset({"labeled_at", "canonical_as_of"})
-
-
-def _semantically_equivalent_outcome(existing: LearningEvent, candidate: LearningEvent) -> bool:
-    """Same logical outcome revision ignoring per-execution wall-clock stamps."""
-
-    if (
-        existing.kind != "delayed_outcome"
-        or candidate.kind != "delayed_outcome"
-        or existing.identity != candidate.identity
-        or existing.tenant_id != candidate.tenant_id
-        or existing.entity_id != candidate.entity_id
-        or existing.revision != candidate.revision
-        or existing.event_time != candidate.event_time
-    ):
-        return False
-    existing_payload = {k: v for k, v in existing.payload.items() if k not in _RUNTIME_PAYLOAD_KEYS}
-    candidate_payload = {k: v for k, v in candidate.payload.items() if k not in _RUNTIME_PAYLOAD_KEYS}
-    existing_record = {
-        k: v for k, v in existing.provenance["source_record"].items() if k != "payload_checksum"
-    }
-    candidate_record = {
-        k: v for k, v in candidate.provenance["source_record"].items() if k != "payload_checksum"
-    }
-    return (
-        canonical_integrity_checksum(existing_payload) == canonical_integrity_checksum(candidate_payload)
-        and canonical_integrity_checksum(existing_record) == canonical_integrity_checksum(candidate_record)
-    )
-
-
-class PostgresDelayedOutcomeStore:
-    """Append-only Cloud SQL store with constraint-backed revision idempotency.
-
-    Expects ``trustforge.learning_events`` to be provisioned out-of-process by
-    CDO with ``PRIMARY KEY (identity)`` and ``UNIQUE (logical_key, revision)``.
-    No DDL is executed here.
-    """
-
-    def __init__(self, connect: Callable[[], Any]) -> None:
-        if not callable(connect):
-            raise ValueError("connect must be callable")
-        self._connect = connect
-
-    def append(self, event: LearningEvent) -> str:
-        encoded = serialize_learning_event(event)
-        if len(encoded.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
-            raise LearningEventError("learning event exceeds size limit")
-        if event.kind == "delayed_outcome":
-            key = logical_outcome_key(
-                tenant_id=event.tenant_id,
-                analysis_id=str(event.payload["analysis_id"]),
-                horizon=str(event.payload["horizon"]),
-                contract_version=str(event.payload["contract_version"]),
-                market_data_variant=str(event.payload["market_data_variant"]),
-            )
-        else:
-            key = canonical_integrity_checksum(
-                {
-                    "tenant_id": event.tenant_id,
-                    "kind": event.kind,
-                    "entity_id": event.entity_id,
-                }
-            )
-        try:
-            with self._connect() as conn:
-                cursor = conn.execute(
-                    "INSERT INTO trustforge.learning_events "
-                    "(identity, tenant_id, kind, entity_id, revision, logical_key, "
-                    "available_time, event_json) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
-                    "ON CONFLICT DO NOTHING",
-                    (
-                        event.identity,
-                        event.tenant_id,
-                        event.kind,
-                        event.entity_id,
-                        event.revision,
-                        key,
-                        event.available_time,
-                        encoded,
-                    ),
-                )
-                if cursor.rowcount == 1:
-                    return "created"
-                row = conn.execute(
-                    "SELECT event_json FROM trustforge.learning_events WHERE identity = %s",
-                    (event.identity,),
-                ).fetchone()
-                if row is None and event.kind == "delayed_outcome":
-                    row = conn.execute(
-                        "SELECT event_json FROM trustforge.learning_events "
-                        "WHERE logical_key = %s AND revision = %s",
-                        (key, event.revision),
-                    ).fetchone()
-        except Exception as exc:
-            raise _translate_store_exception(exc) from None
-        if row is not None:
-            existing = _decode_stored_event(row[0])
-            if serialize_learning_event(existing) == encoded or _semantically_equivalent_outcome(
-                existing, event
-            ):
-                return "idempotent"
-            if existing.identity == event.identity:
-                raise LearningEventError("learning event identity conflict")
-        # A different identity already holds (logical_key, revision): re-read and converge.
-        raise TransientStoreError("concurrent_outcome_revision")
-
-    def current_outcome(
-        self,
-        *,
-        tenant_id: str,
-        analysis_id: str,
-        horizon: str,
-        contract_version: str,
-        market_data_variant: str,
-    ) -> LearningEvent | None:
-        key = logical_outcome_key(
-            tenant_id=tenant_id,
-            analysis_id=analysis_id,
-            horizon=horizon,
-            contract_version=contract_version,
-            market_data_variant=market_data_variant,
-        )
-        try:
-            with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT event_json FROM trustforge.learning_events "
-                    "WHERE logical_key = %s AND tenant_id = %s AND kind = 'delayed_outcome' "
-                    "ORDER BY revision DESC LIMIT 1",
-                    (key, tenant_id),
-                ).fetchone()
-        except Exception as exc:
-            raise _translate_store_exception(exc) from None
-        if row is None:
-            return None
-        event = _decode_stored_event(row[0])
-        if (
-            event.tenant_id != tenant_id
-            or event.kind != "delayed_outcome"
-            or event.payload.get("analysis_id") != analysis_id
-            or event.payload.get("horizon") != horizon
-            or event.payload.get("contract_version") != contract_version
-            or event.payload.get("market_data_variant") != market_data_variant
-        ):
-            raise LearningEventError("stored outcome logical key mismatch")
-        return event
-
-    def list_predictions(
-        self,
-        *,
-        tenant_id: str,
-        as_of: datetime,
-        limit: int,
-        horizons: tuple[str, ...] = ("T+1", "T+7", "T+14"),
-        market_data_variant: str = "as_first_known",
-    ) -> list[LearningEvent]:
-        if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
-            raise DelayedOutcomeRunnerError("invalid_limit")
-        if not horizons or any(h not in HORIZONS for h in horizons) or market_data_variant not in VARIANTS:
-            raise DelayedOutcomeRunnerError("invalid_configuration")
-        # Exclude predictions already terminal on every requested horizon for this
-        # variant so >limit backlogs cannot starve newly matured predictions.
-        terminal_sql = (
-            "(o.event_json->'payload'->>'maturity' = 'labeled' AND %s = 'as_first_known') "
-            "OR (o.event_json->'payload'->>'maturity' = 'unavailable' AND "
-            "(%s = 'as_first_known' OR o.event_json->'payload'->>'reason_code' "
-            "NOT IN ('LATE_AFTER_CUTOFF', 'CALENDAR_GAP')))"
-        )
-        sql = (
-            "SELECT p.event_json FROM trustforge.learning_events AS p "
-            "WHERE p.kind = 'historical_non_evidentiary' AND p.tenant_id = %s "
-            "AND p.available_time <= %s "
-            "AND p.event_json->'payload'->>'event_type' = 'analysis-quality.v1' "
-            "AND COALESCE(p.event_json->'payload'->'failure'->>'status', 'complete') = 'complete' "
-            "AND (SELECT COUNT(DISTINCT o.event_json->'payload'->>'horizon') "
-            "FROM trustforge.learning_events AS o "
-            "WHERE o.kind = 'delayed_outcome' AND o.tenant_id = p.tenant_id "
-            "AND o.event_json->'payload'->>'analysis_id' = p.event_json->'payload'->>'analysis_id' "
-            "AND o.event_json->'payload'->>'market_data_variant' = %s "
-            "AND o.event_json->'payload'->>'horizon' = ANY(%s) "
-            f"AND ({terminal_sql})) < %s "
-            "ORDER BY p.available_time DESC, p.entity_id ASC LIMIT %s"
-        )
-        params = (
-            tenant_id, _timestamp(as_of), market_data_variant, list(horizons),
-            market_data_variant, market_data_variant, len(horizons), limit,
-        )
-        try:
-            with self._connect() as conn:
-                rows = conn.execute(sql, params).fetchall()
-        except Exception as exc:
-            raise _translate_store_exception(exc) from None
-        latest_by_id: dict[str, LearningEvent] = {}
-        for row in rows:
-            event = _decode_stored_event(row[0])
-            if event.tenant_id != tenant_id or event.kind != "historical_non_evidentiary":
-                raise LearningEventError("stored prediction tenant or kind mismatch")
-            if (
-                event.payload.get("event_type") != "analysis-quality.v1"
-                or event.payload.get("failure", {}).get("status", "complete") != "complete"
-            ):
-                continue
-            analysis_id = str(event.payload["analysis_id"])
-            current = latest_by_id.get(analysis_id)
-            if current is None or _parse_datetime(
-                event.available_time, "prediction available_time"
-            ) > _parse_datetime(current.available_time, "prediction available_time"):
-                latest_by_id[analysis_id] = event
-        ordered = sorted(latest_by_id.values(), key=lambda ev: ev.identity)
-        ordered.sort(
-            key=lambda ev: _parse_datetime(ev.available_time, "available_time"), reverse=True
-        )
-        return ordered[:limit]
 
 
 def validate_production_delayed_outcome(
@@ -1782,6 +1620,7 @@ def validate_production_delayed_outcome(
     source_analysis: LearningEvent,
     trusted_authority: MarketDataAuthorityPort,
     predecessor: LearningEvent | None = None,
+    cache: dict[tuple[Any, ...], Any] | None = None,
 ) -> None:
     """Fail-closed canonical validation of a runner outcome against live authority.
 
@@ -1821,7 +1660,14 @@ def validate_production_delayed_outcome(
         raise LearningEventError("source analysis semantic binding is invalid")
     as_of = _parse_datetime(event.as_of_time, "outcome as_of_time")
     labeled_at = _parse_datetime(event.available_time, "outcome available_time")
-    auth_calendar = trusted_authority.calendar_for(coin, as_of=as_of)
+    authority_key = (id(trusted_authority), trusted_authority.authority_id, coin, event.as_of_time)
+    calendar_key = (*authority_key, "calendar")
+    if cache is not None and calendar_key in cache:
+        auth_calendar = cache[calendar_key]
+    else:
+        auth_calendar = trusted_authority.calendar_for(coin, as_of=as_of)
+        if cache is not None:
+            cache[calendar_key] = auth_calendar
     if (
         auth_calendar is None
         or auth_calendar.manifest_digest != canonical_integrity_checksum(calendar_manifest)
@@ -1835,9 +1681,15 @@ def validate_production_delayed_outcome(
         label for label in (payload.get("start_session"), payload.get("target_session"))
         if isinstance(label, str)
     )
-    auth_snapshot = (
-        trusted_authority.price_snapshot(coin, labels, as_of=as_of) if labels else None
-    )
+    snapshot_key = (*authority_key, "prices", labels)
+    if not labels:
+        auth_snapshot = None
+    elif cache is not None and snapshot_key in cache:
+        auth_snapshot = cache[snapshot_key]
+    else:
+        auth_snapshot = trusted_authority.price_snapshot(coin, labels, as_of=as_of)
+        if cache is not None:
+            cache[snapshot_key] = auth_snapshot
     horizon = str(payload.get("horizon"))
     variant = str(payload.get("market_data_variant"))
     state = compute_outcome_state(
@@ -1867,7 +1719,11 @@ def register_market_data_authority(
     name: str,
     factory: Callable[[Mapping[str, str]], MarketDataAuthorityPort] | None,
 ) -> None:
-    """Register (or clear with ``None``) an approved production authority factory."""
+    """Register (or clear with ``None``) an approved production authority factory.
+
+    The produced adapter must honor ``MarketDataAuthorityPort``'s per-call
+    timeout contract (``<= AUTHORITY_CALL_TIMEOUT_SECONDS`` = 15s per call).
+    """
 
     if _has_forbidden_token(name) or not name.strip() or len(name.encode("utf-8")) > 128:
         raise ValueError("authority name is not a valid production identifier")
@@ -1906,3 +1762,12 @@ def resolve_market_data_authority(
         logger.warning("delayed_outcomes authority_factory_rejected")
         return None
     return authority
+
+
+def __getattr__(name: str) -> Any:
+    # Backward-compatible lazy re-export without circular import at load time.
+    if name == "PostgresDelayedOutcomeStore":
+        from .delayed_outcome_pg import PostgresDelayedOutcomeStore
+
+        return PostgresDelayedOutcomeStore
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

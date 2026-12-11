@@ -9,7 +9,8 @@
   - `PRIMARY KEY (identity)`：相同 canonical identity 冪等；執行時戳不同但語意等價的 `delayed_outcome` 由程式收斂為 `idempotent`。
   - `UNIQUE (logical_key, revision)`：防止並發 Job 對同一 `(tenant_id, analysis_id, horizon, contract_version, market_data_variant)` 分叉 `outcome_version`。
   - `ck_learning_events_envelope_binding`：欄位與 `event_json` envelope 的 `identity`／`tenant_id`／`kind`／`entity_id`／`revision` 必須一致。
-  - `idx_learning_events_predictions (tenant_id, available_time DESC, entity_id) WHERE kind = 'historical_non_evidentiary'`：支撐 `list_predictions` 過濾與新到優先掃描。
+  - `idx_learning_events_predictions (tenant_id, available_time ASC, entity_id) WHERE kind = 'historical_non_evidentiary'`：支撐 `list_predictions` 候選掃描。
+  - `idx_learning_events_outcome_source (tenant_id, (event_json->'payload'->>'source_event_identity'), (event_json->'payload'->>'market_data_variant'), (event_json->'payload'->>'contract_version'), (event_json->'payload'->>'horizon'), revision DESC) WHERE kind = 'delayed_outcome'`：支撐 EDF 未終態 anti-join 走 B-tree 索引（避免 JSON 全表掃描）。
   - app 僅 `SELECT, INSERT`；readonly 僅 `SELECT`；任何人（含 owner）皆不可 `UPDATE`／`DELETE`／`TRUNCATE`。
 
 ## 受控執行順序（DBA 經 cloud-sql-proxy）
