@@ -55,7 +55,7 @@ flowchart TB
   AGENT --> SNAP
   WORKER -->|"one-shot enqueue_matrix（5 幣）"| TRUST
   WORKER --> SNAP
-  WORKER --> LEDGER
+  WORKER -.->|"僅 LLM 計費或原子批次收據時寫入（現行不寫）"| LEDGER
   API -->|"讀 connector_cache／analysis_flow／成本"| STORE
   WEB -->|"ID token 呼叫（私有）"| API
   USER --> WEB
@@ -78,13 +78,13 @@ query
 
 信任分數公式：`TrustScore = w_src·來源信譽 + w_corr·交叉佐證 + w_rec·時效衰減 − w_manip·操縱懲罰`（`trust/scoring.py::DEFAULT_WEIGHTS`）。
 
-## GCP 三資源職責（min=0 max=1，名稱已登記 Wiki `shared/runbooks/gcp-cloud-run-naming`）
+## GCP 三資源職責（Service min=0 max=1；名稱已登記 Wiki `shared/runbooks/gcp-cloud-run-naming`）
 
 | 資源 | 型態與進程 | 對外 | 實際職責與界線 |
 |---|---|---|---|
 | **trustforge-web-production** | Cloud Run Service：`frontend/Dockerfile.gcp.full`（`App.tsx`，**非 manual**）＋ `gcp-full-server.mjs` 同源 proxy | 公開（`https://trustforge.hurricanesoft.com.tw`）| Hermes Dashboard UI；以自身 SA 取 ID token 呼叫私有 API |
 | **trustforge-api-production** | Cloud Run Service：根 `Dockerfile`（`python -m trustforge.web`）| 私有（僅 web SA 為 invoker，匿名 403）| 服務儀表板資料：分析、快照、成本、狀態、歷史、admin |
-| **trustforge-worker-production** | Cloud Run **Job**（image `trustforge/worker:v0.29.0`）：**Job spec 覆寫 `command=["python","scripts/run_analysis_flow.py"]`**（timeout 600s、`TRUSTFORGE_ALLOW_PRODUCTION_CONTINUOUS=1`）。⚠️ `Dockerfile.worker` 預設 CMD 其實是 `["python","scripts/run_analysis_flow.py","--daemon"]`，直接跑 image 預設值會進入常駐迴圈直到 Job 逾時 | 無（內部）| one-shot 分支對 5 幣執行 `enqueue_matrix(create_snapshot(coin))`，寫入 `analysis_snapshots`／`analysis_results`／`stage_runs`／`cost_ledger`。**不會**呼叫 `write_trust_snapshots()`，且**尚未掛 Cloud Scheduler**（2026-12-11 實查 `gcloud scheduler jobs list` 無 TrustForge 項目）|
+| **trustforge-worker-production** | Cloud Run **Job**（image `trustforge/worker:v0.29.0`）：**Job spec 覆寫 `command=["python","scripts/run_analysis_flow.py"]`**（timeout 600s、`TRUSTFORGE_ALLOW_PRODUCTION_CONTINUOUS=1`）。⚠️ `Dockerfile.worker` 預設 CMD 其實是 `["python","scripts/run_analysis_flow.py","--daemon"]`，直接跑 image 預設值會進入常駐迴圈直到 Job 逾時 | 無（內部）| one-shot 分支對 5 幣執行 `enqueue_matrix(create_snapshot(coin))`，寫入 `analysis_snapshots`／`analysis_results`／`analysis_stage_runs`；現行 `llm_mode=off` 且非原子批次時 `should_persist=False`，**不寫 `cost_ledger`**（僅 LLM 計費 >0 或原子批次離線收據時才寫入）。**不會**呼叫 `write_trust_snapshots()`，且**尚未掛 Cloud Scheduler**（2026-12-11 實查 `gcloud scheduler jobs list` 無 TrustForge 項目）|
 
 ## 現行未接項目（2026-12-11 實查，勿誤報為已上線）
 
@@ -93,7 +93,7 @@ query
 - **儀表板每日信任快照未排程**：`/api/overview`（`__trust_snapshot__:{coin}`）與 `/api/history` 所需的 `write_trust_snapshots()` 只在 `run_analysis_flow.py --daemon` 分支內呼叫；線上 one-shot Job 不會執行它，需補 one-shot 快照步驟或獨立排程。
 - **Whale Alert／CMC Admin 金鑰管理在 GCP 未打通（#1565）**：
   1. `whale_alert_secret.py`／`cmc_secret.py` 的 `put_api_key()`／`clear_api_key()` 僅支援寫入 AWS SSM（env 未設時讀取走 env/file fallback，`resolve_api_key` 不觸發 `-epoch`；但 `put`/`clear` 仍會嘗試寫預設 SSM 參數並 fail-closed）。
-  2. 前端 proxy `frontend/scripts/gcp-full-server.mjs` 的 `FORWARD_REQ_HEADERS` **未轉發 `X-Admin-Token`**，且未帶 `X-Forwarded-Proto: https`（`TRUST_PROXY=1` 時 `web.py` 會回 426）。
+  2. 前端 proxy `frontend/scripts/gcp-full-server.mjs` 的 `FORWARD_REQ_HEADERS` **未轉發 `X-Admin-Token`**（確定性硬阻斷：`web.py` 回 401），且 proxy 本身未設定 `X-Forwarded-Proto: https`（`TRUST_PROXY=1` 時若無上游注入該標頭，`web.py` 會回 426；Cloud Run GFE 對 `*.run.app` 通常會自動注入）。
   3. #1170（PR #1562）的 SSM `-epoch` 撤銷邏輯在 GCP 讀取路徑為**休眠程式碼**。
   4. `etherscan_secret.py` 同為 SSM-only 模組，但 `web.py` **沒有 `/api/admin/etherscan` 端點**，前端也無對應 Admin UI，不屬現有 Admin 頁面功能。
 

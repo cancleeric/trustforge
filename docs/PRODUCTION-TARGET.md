@@ -34,7 +34,7 @@ repo 同時有兩套可部署實作，**只有 B 是產品**：
 ## 正式產品（B）的 GCP 服務拓樸（已上線定案）
 
 > 完整系統架構圖與資料流見 [architecture/PRODUCTION-ARCHITECTURE-GCP.md](architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
-> 以下三資源已於 2026-12-09 上線（v0.29.0），並登記於 Wiki `shared/runbooks/gcp-cloud-run-naming`（project `squid-com-hurricanesoft`、region `asia-east1`、min=0 max=1）：
+> 以下三資源已於 2026-12-09 上線（v0.29.0），並登記於 Wiki `shared/runbooks/gcp-cloud-run-naming`（project `squid-com-hurricanesoft`、region `asia-east1`；兩個 Service 為 min=0 max=1）：
 
 | 資源 | 型態 | 對外 | 建置來源與實際指令 |
 |---|---|---|---|

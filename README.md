@@ -104,7 +104,7 @@ TrustForge 解決的是加密市場資訊的核心問題：**資訊量爆炸，�
 - [`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md)（現行 GCP 生產架構）
 - [`docs/architecture/ARCHITECTURE.md`](docs/architecture/ARCHITECTURE.md)
 - [`docs/architecture/AWS-ARCHITECTURE.md`](docs/architecture/AWS-ARCHITECTURE.md)（⛔ 已退役，僅供歷史查閱）
-- [`docs/technical-docs/02-architecture.md`](docs/technical-docs/02-architecture.md)（HTML 版：[`docs/technical-docs/html/02-architecture.html`](docs/technical-docs/html/02-architecture.html)）
+- [`docs/technical-docs/02-architecture.md`](docs/technical-docs/02-architecture.md)（⛔ 競賽時期 AWS 歷史文件；HTML 版：[`docs/technical-docs/html/02-architecture.html`](docs/technical-docs/html/02-architecture.html)）
 
 ### 實際接入資料源
 
