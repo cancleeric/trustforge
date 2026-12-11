@@ -16,6 +16,8 @@ COPY data ./data
 COPY demo ./demo
 COPY skills ./skills
 COPY scripts/run_analysis_flow.py ./scripts/run_analysis_flow.py
+COPY scripts/run_delayed_outcomes.py ./scripts/run_delayed_outcomes.py
+COPY scripts/run_delayed_outcomes_gcp.py ./scripts/run_delayed_outcomes_gcp.py
 RUN pip install --no-cache-dir -e . "psycopg[binary]==3.2.13"
 RUN useradd --system --create-home --home-dir /home/trustforge --shell /usr/sbin/nologin trustforge \
     && chown -R trustforge:trustforge /app

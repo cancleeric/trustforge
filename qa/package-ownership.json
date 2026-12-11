@@ -155,7 +155,7 @@
     {"owner": "agent", "priority": 90, "glob": "src/trustforge/formal_budget_reservation.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/hermes_preview_control_plane.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/historical_*.py"},
-    {"owner": "agent", "priority": 60, "glob": "src/trustforge/delayed_outcome_labeler.py"},
+    {"owner": "agent", "priority": 60, "glob": "src/trustforge/delayed_outcome_*.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/glossary.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/learning_event_contract.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/learning_event_store.py"},
