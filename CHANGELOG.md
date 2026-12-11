@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.29.1 — 2026-12-11
+
+- release: automatic version preparation.
+
 ## v0.29.0 — 2026-12-09
 
 Commercial MVP 七項＋AIMS 五項＋GCP 網域切換路徑：
