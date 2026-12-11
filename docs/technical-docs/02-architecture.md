@@ -1,5 +1,8 @@
 # 02 — 系統架構總覽
 
+> ⛔ **歷史快照（競賽時期 AWS 架構）**：本頁描述舊 AWS Bedrock／EC2 架構；AWS 已於 2026-12-09 停用（#1488）。現行正式產品架構請見 [`../architecture/PRODUCTION-ARCHITECTURE-GCP.md`](../architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
+
+
 [← 01 Workshop 等級導覽 ](01-workshop-overview.md)[文件首頁 ](README.md)[03 部署指南 → ](03-deployment.md)
 
 ## 02 — 系統架構總覽

@@ -1,5 +1,8 @@
 # TrustForge GCP 生產部署 Runbook
 
+> ⛔ **DEPRECATED／MANUAL-ONLY（2026-12-11 補標，#1566）**：本 runbook 部署的是已棄用的 **manual 人工評分子集**（`manual_web`＋manual 前端），**不是正式產品**。雖使用同名 `trustforge-web-production`／`trustforge-api-production`，現行線上資源已改為完整 Hermes Dashboard（根 `Dockerfile`＋`frontend/Dockerfile.gcp.full`）。**禁止**再依本文件部署或發版；請改讀 [`../PRODUCTION-TARGET.md`](../PRODUCTION-TARGET.md) 與 [`../architecture/PRODUCTION-ARCHITECTURE-GCP.md`](../architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
+
+
 > 首次上線：2026-12-09（v0.27.53）。本文記錄架構、前置、部署與驗收流程，供後續發版沿用。
 > 母工單 GitHub #1475；DB migration 為 #1489（D2）。
 

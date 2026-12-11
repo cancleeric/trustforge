@@ -1,6 +1,8 @@
 # TrustForge Hermes — 正式產品系統架構（GCP 生產）
 
-> 2026-12-09。對應 [`docs/PRODUCTION-TARGET.md`](../PRODUCTION-TARGET.md)。本圖描述**正式產品（Hermes Dashboard 完整應用）**，不是 manual 人工評分子集。
+> 2026-12-09 建立，2026-12-11 對齊實際線上設定（#1566）。對應 [`docs/PRODUCTION-TARGET.md`](../PRODUCTION-TARGET.md)。本圖描述**正式產品（Hermes Dashboard 完整應用）**，不是 manual 人工評分子集。
+>
+> ⛔ **AWS 已停用（2026-12-09 Eric 裁示，#1488）**：TrustForge 不再使用 AWS EC2／SSM／DynamoDB／S3／Lambda；舊 EC2 主機不再維運，**不是回退目標**（唯一回退入口＝GCP 原生 `run.app` origin）。Wiki 對應頁：`hurricanesoft/trustforge/gcp-production-architecture`。
 
 ## 系統架構圖
 
@@ -15,8 +17,8 @@ flowchart TB
     REG["監管 / 公告"]
   end
 
-  subgraph ING["② Ingestion 層（fetch_scheduler）"]
-    NORM["連接器標準化 → Document"]
+  subgraph ING["② Ingestion 層（尚未在 GCP 部署排程）"]
+    NORM["fetch_scheduler 連接器標準化 → connector_cache<br/>（worker image 未打包此腳本，亦無 Cloud Scheduler）"]
   end
 
   subgraph TRUST["③ Trust Layer ★核心（Trust Kernel，零 IO 純計算）"]
@@ -27,37 +29,36 @@ flowchart TB
   end
 
   subgraph AGENT["④ Agent 編排（Hermes orchestrator）"]
-    AN["Bedrock agent 分析 → Analysis（強制引用 claim id，帶 provenance）"]
+    AN["規則式信任報告（目前 llm_mode=off；LLM 路線待 #863 決策）"]
   end
 
-  subgraph STORE["⑤ 儲存"]
-    SNAP["每日信任快照 snapshots"]
-    LEDGER["成本帳本 cost ledger"]
-    CACHE[("Cache / DB<br/>AWS: DynamoDB<br/>GCP: Cloud SQL PostgreSQL")]
-    S3["S3（訓練資料／模型）"]
+  subgraph STORE["⑤ 儲存（Cloud SQL PostgreSQL：trustforge_db）"]
+    SNAP["analysis_flow 快照／任務／結果<br/>（analysis_snapshots / analysis_results）"]
+    LEDGER["成本帳本 cost_ledger"]
+    CACHE[("connector_cache<br/>CACHE_BACKEND=postgres")]
   end
 
-  subgraph RUN["⑥ GCP Cloud Run 三服務（正式產品）"]
-    WEB["trustforge-web<br/>Hermes Dashboard（App.tsx）<br/>公開"]
-    API["trustforge-api<br/>python -m trustforge.web（53 API）<br/>私有"]
-    WORKER["trustforge-worker<br/>formal_run_worker / Hermes 持續分析<br/>常駐背景"]
+  subgraph RUN["⑥ GCP Cloud Run 三資源（squid-com-hurricanesoft / asia-east1）"]
+    WEB["trustforge-web-production（Service，公開）<br/>Hermes Dashboard（App.tsx）"]
+    API["trustforge-api-production（Service，私有）<br/>python -m trustforge.web（僅 web SA invoker）"]
+    WORKER["trustforge-worker-production（Job，one-shot）<br/>Job 覆寫 command=python scripts/run_analysis_flow.py<br/>（去掉 image 預設 --daemon；未掛 Cloud Scheduler）"]
   end
 
-  BEDROCK["AWS Bedrock（唯一 LLM 入口，bedrock.py）"]
+  LLM["LLM（目前關閉 llm_mode=off；路線待 #863 拍板）"]
   USER(["使用者：Web 儀表板 / CLI"])
 
-  SRC --> ING --> TRUST --> AGENT
-  AGENT <--> BEDROCK
+  SRC -.->|"待部署刷新排程"| ING
+  ING --> CACHE
+  CACHE --> TRUST
+  TRUST --> AGENT
+  AGENT -.-> LLM
   AGENT --> SNAP
-  TRUST --> CACHE
-  WORKER -->|"持續分析 5 幣、建快照"| TRUST
+  WORKER -->|"one-shot enqueue_matrix（5 幣）"| TRUST
   WORKER --> SNAP
-  WORKER --> LEDGER
-  API -->|"讀快照／成本／狀態"| STORE
-  API <--> BEDROCK
+  WORKER -.->|"僅 LLM 計費或原子批次收據時寫入（現行不寫）"| LEDGER
+  API -->|"讀 connector_cache／analysis_flow／成本"| STORE
   WEB -->|"ID token 呼叫（私有）"| API
   USER --> WEB
-  SNAP --> S3
 
   style TRUST fill:#1a3a5c,stroke:#4a9eff,color:#fff
   style WORKER fill:#3a2a1a,stroke:#ffb84a,color:#fff
@@ -67,32 +68,42 @@ flowchart TB
 
 ```
 query
-  → ingestion.collect(query)        # List[Document]（5 類來源標準化）
+  → ingestion.collect(query)        # List[Document]（CachedSource 只讀 connector_cache，miss/過期即 CacheMissError）
   → trust.extract_claims(docs)      # List[Claim]
   → trust.score(claims)             # ★ 來源信譽＋交叉佐證＋時效−操縱
   → trust.aggregate(scored, query)  # TrustedBrief（附反方證據＋溯源）
-  → agent.analyze(brief)            # Analysis（Bedrock，強制引用 claim id）
+  → agent.analyze(brief)            # Analysis（目前 llm_mode=off 規則式輸出；LLM 路線待 #863）
   → Hermes Dashboard 呈現
 ```
 
 信任分數公式：`TrustScore = w_src·來源信譽 + w_corr·交叉佐證 + w_rec·時效衰減 − w_manip·操縱懲罰`（`trust/scoring.py::DEFAULT_WEIGHTS`）。
 
-## GCP 三服務職責
+## GCP 三資源職責（Service min=0 max=1；名稱已登記 Wiki `shared/runbooks/gcp-cloud-run-naming`）
 
-| 服務 | 進程 | 對外 | 職責 |
+| 資源 | 型態與進程 | 對外 | 實際職責與界線 |
 |---|---|---|---|
-| **trustforge-web** | 前端靜態＋同源 proxy（`frontend`，**非 manual** 模式建）| 公開 | Hermes Dashboard UI；以自身 SA 取 ID token 呼叫私有 API |
-| **trustforge-api** | `python -m trustforge.web`（53 API handler）| 私有（僅 web SA invoker）| 服務儀表板所有資料：分析、快照、成本、狀態、歷史、admin |
-| **trustforge-worker** | `formal_run_worker` / Hermes 持續分析 | 無（內部）| 背景持續分析 5 幣、建每日信任快照、寫成本帳本（Cloud Run request-driven，背景工作需獨立常駐服務）|
+| **trustforge-web-production** | Cloud Run Service：`frontend/Dockerfile.gcp.full`（`App.tsx`，**非 manual**）＋ `gcp-full-server.mjs` 同源 proxy | 公開（`https://trustforge.hurricanesoft.com.tw`）| Hermes Dashboard UI；以自身 SA 取 ID token 呼叫私有 API |
+| **trustforge-api-production** | Cloud Run Service：根 `Dockerfile`（`python -m trustforge.web`）| 私有（僅 web SA 為 invoker，匿名 403）| 服務儀表板資料：分析、快照、成本、狀態、歷史、admin |
+| **trustforge-worker-production** | Cloud Run **Job**（image `trustforge/worker:v0.29.0`）：**Job spec 覆寫 `command=["python","scripts/run_analysis_flow.py"]`**（timeout 600s、`TRUSTFORGE_ALLOW_PRODUCTION_CONTINUOUS=1`）。⚠️ `Dockerfile.worker` 預設 CMD 其實是 `["python","scripts/run_analysis_flow.py","--daemon"]`，直接跑 image 預設值會進入常駐迴圈直到 Job 逾時 | 無（內部）| one-shot 分支對 5 幣執行 `enqueue_matrix(create_snapshot(coin))`，寫入 `analysis_snapshots`／`analysis_results`／`analysis_stage_runs`；現行 `llm_mode=off` 且非原子批次時 `should_persist=False`，**不寫 `cost_ledger`**（僅 LLM 計費 >0 或原子批次離線收據時才寫入）。**不會**呼叫 `write_trust_snapshots()`，且**尚未掛 Cloud Scheduler**（2026-12-11 實查 `gcloud scheduler jobs list` 無 TrustForge 項目）|
 
-> ⚠️ 三服務的**正式名稱與 worker 範圍以 Eric 拍板為準**。
+## 現行未接項目（2026-12-11 實查，勿誤報為已上線）
+
+- **LLM 關閉中（#863）**：GCP 生產目前 `llm_mode=off`（規則式信任管線），Cloud Run 未設定 AWS 憑證／Bedrock，也未接 Brain／Anemone。啟用 LLM 須由 Eric 決策走跨雲 Bedrock 或集團 Brain／Anemone Gateway。
+- **連接器快取刷新未排程**：`CachedSource.fetch()` 只讀 `connector_cache`（miss／過期即丟 `CacheMissError`，不直打外部 API）。真正寫入快取的 `scripts/fetch_scheduler.py` **未打包進 `Dockerfile.worker`**（僅 `COPY scripts/run_analysis_flow.py`），根 `Dockerfile` 亦未複製 `scripts/`，GCP 上目前沒有刷新 `connector_cache` 的 Job 或排程。
+- **儀表板每日信任快照未排程**：`/api/overview`（`__trust_snapshot__:{coin}`）與 `/api/history` 所需的 `write_trust_snapshots()` 只在 `run_analysis_flow.py --daemon` 分支內呼叫；線上 one-shot Job 不會執行它，需補 one-shot 快照步驟或獨立排程。
+- **Whale Alert／CMC Admin 金鑰管理在 GCP 未打通（#1565）**：
+  1. `whale_alert_secret.py`／`cmc_secret.py` 的 `put_api_key()`／`clear_api_key()` 僅支援寫入 AWS SSM（env 未設時讀取走 env/file fallback，`resolve_api_key` 不觸發 `-epoch`；但 `put`/`clear` 仍會嘗試寫預設 SSM 參數並 fail-closed）。
+  2. 前端 proxy `frontend/scripts/gcp-full-server.mjs` 的 `FORWARD_REQ_HEADERS` **未轉發 `X-Admin-Token`**（確定性硬阻斷：`web.py` 回 401），且 proxy 本身未設定 `X-Forwarded-Proto: https`（`TRUST_PROXY=1` 時若無上游注入該標頭，`web.py` 會回 426；Cloud Run GFE 對 `*.run.app` 通常會自動注入）。
+  3. #1170（PR #1562）的 SSM `-epoch` 撤銷邏輯在 GCP 讀取路徑為**休眠程式碼**。
+  4. `etherscan_secret.py` 同為 SSM-only 模組，但 `web.py` **沒有 `/api/admin/etherscan` 端點**，前端也無對應 Admin UI，不屬現有 Admin 頁面功能。
 
 ## 關鍵邊界
 
-- **AWS Bedrock 是唯一 LLM 入口**（全部集中 `bedrock.py`），Trust Kernel 零外部依賴（禁 IO/LLM/cache/env）。
-- **密碼才進 Secret**：DB 密碼走 Secret Manager，連線參數（host/db/user）走 env／設定（見 `docs/runbooks/gcp-production-deploy.md`）。
-- 一切可溯源（provenance-first）：每個結論可追回支撐來源與分數。
+- **LLM 現況與邊界**：舊文件「AWS Bedrock 是唯一 LLM 入口」為競賽時期硬規則，**不適用現行 GCP 生產**。未來若啟用 LLM，統一經 `agent_platform_kit` 的 `ModelProvider` port 接入；Trust Kernel 維持零外部依賴（禁 IO/LLM/cache/env，可純記憶體重現）。
+- **密碼才進 Secret**：DB 密碼走 GCP Secret Manager（`trustforge_app` 純密碼掛 `/var/run/hauth-app/dsn`），連線參數（`TRUSTFORGE_DATABASE_HOST=/cloudsql/<conn>` 等）走 env。
+- **AWS 舊部署路徑已退役**：`deploy/deploy_ec2.sh`、`deploy/deploy_lambda.sh`、`deploy/setup_*_ssm.sh` 與 `scripts/hourly_release_train.py --execute` 的 AWS 生產部署用途不再使用；本機 pre-push gate 仍會檢查其打包完整性，不代表它是現行部署目標。
+- **一切可溯源（provenance-first）**：每個結論可追回支撐來源與分數。
 
 ## 與 manual 子集的區別
 
-manual 子集（`manual_web` + manual 前端）只是「人工評分」精簡 demo，**沒有**上圖的 Ingestion／Trust pipeline／Hermes 持續分析／多頁儀表板。兩者差異見 [`docs/PRODUCTION-TARGET.md`](../PRODUCTION-TARGET.md)。
+manual 子集（`manual_web` + manual 前端）只是「人工評分」精簡 demo，**沒有**上圖的 Ingestion／Trust pipeline／Hermes 持續分析／多頁儀表板。兩者差異見 [`docs/PRODUCTION-TARGET.md`](../PRODUCTION-TARGET.md) 與 [`docs/DEPRECATED-manual-subset.md`](../DEPRECATED-manual-subset.md)。

@@ -1,6 +1,6 @@
 # TrustForge Hermes（信源熔爐）
 
-> 🚩 **部署／發版前必讀**：正式產品是下方的 **Hermes Dashboard 完整應用**，不是 repo 內並存的「manual 人工評分子集」（精簡 demo）。兩套實作的區別與正式服務拓樸見 [`docs/PRODUCTION-TARGET.md`](docs/PRODUCTION-TARGET.md)。照舊的 manual GCP 文件部署會上錯東西。
+> 🚩 **部署／發版前必讀**：正式產品是下方的 **Hermes Dashboard 完整應用**，不是 repo 內並存的「manual 人工評分子集」（精簡 demo）。現行生產**只運行於 GCP Cloud Run＋Cloud SQL PostgreSQL**（`trustforge-web-production` Service、`trustforge-api-production` Service、`trustforge-worker-production` Job）；**AWS EC2／SSM／DynamoDB／Lambda 已於 2026-12-09 停用**（#1488），不再是部署或回退目標。產品定義與正式拓樸見 [`docs/PRODUCTION-TARGET.md`](docs/PRODUCTION-TARGET.md) 與 [`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md)；目前 LLM 為 `llm_mode=off`（#863），Whale Alert／CMC Admin 金鑰管理在 GCP 尚未打通（#1565；Etherscan 僅有 SSM 模組、無 Admin 端點）。
 
 ![TrustForge Hermes 多資產信任分析儀表板](docs/assets/readme/trustforge-hermes-dashboard.jpg)
 
@@ -62,7 +62,7 @@ TrustForge 解決的是加密市場資訊的核心問題：**資訊量爆炸，�
 
 | 一般 crypto AI agent | TrustForge |
 |---|---|
-| 多源資料直接交給 LLM 摘要 | 多源資料先拆成主張、評分、交叉佐證，再交給 Bedrock 組織報告 |
+| 多源資料直接交給 LLM 摘要 | 多源資料先拆成主張、評分、交叉佐證，再組織成可溯源報告（GCP 目前 `llm_mode=off` 走規則式輸出） |
 | 來源不分可信度 | 來源信譽、交叉佐證、時效衰減三維評估 |
 | 結論難以追溯 | 每個結論保留 evidence 與 provenance |
 | 只輸出一句方向 | 輸出信任分數、反方證據、限制條件與反轉條件 |
@@ -75,7 +75,7 @@ TrustForge 解決的是加密市場資訊的核心問題：**資訊量爆炸，�
 ```text
 多源輸入（6 維 × 14+ 連接器）        Trust Layer（核心）                  Agent 編排 / 輸出
 ┌─────────────────────────┐       ┌────────────────────────┐       ┌─────────────────────┐
-│ 價格：HOYA BIT OHLCV     │       │ 1. Claim extraction     │       │ AWS Bedrock          │
+│ 價格：HOYA BIT OHLCV     │       │ 1. Claim extraction     │       │ 信任報告輸出          │
 │      CoinGecko / CMC     │       │ 2. Source reputation    │       │ - 信任加權融合        │
 │ 鏈上：Blockchain.com     │  ──▶  │ 3. Corroboration        │  ──▶  │ - 有引文敘事化        │
 │      Etherscan / Arkham  │       │ 4. Recency decay        │       │ - 反方證據與限制條件  │
@@ -101,9 +101,10 @@ TrustForge 解決的是加密市場資訊的核心問題：**資訊量爆炸，�
 
 詳見：
 
+- [`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md)（現行 GCP 生產架構）
 - [`docs/architecture/ARCHITECTURE.md`](docs/architecture/ARCHITECTURE.md)
-- [`docs/architecture/AWS-ARCHITECTURE.md`](docs/architecture/AWS-ARCHITECTURE.md)
-- [`docs/technical-docs/02-architecture.md`](docs/technical-docs/02-architecture.md)（HTML 版：[`docs/technical-docs/html/02-architecture.html`](docs/technical-docs/html/02-architecture.html)）
+- [`docs/architecture/AWS-ARCHITECTURE.md`](docs/architecture/AWS-ARCHITECTURE.md)（⛔ 已退役，僅供歷史查閱）
+- [`docs/technical-docs/02-architecture.md`](docs/technical-docs/02-architecture.md)（⛔ 競賽時期 AWS 歷史文件；HTML 版：[`docs/technical-docs/html/02-architecture.html`](docs/technical-docs/html/02-architecture.html)）
 
 ### 實際接入資料源
 
@@ -146,7 +147,7 @@ Hermes 是 TrustForge 的有界自主研究 Agent。它可以執行資料刷新�
 
 ## 競賽硬約束
 
-1. 生成式 AI 模型入口以 **AWS Bedrock** 為準；競賽路徑不走內部模型閘道。
+1. 生成式 AI 模型入口以 **AWS Bedrock** 為準；競賽路徑不走內部模型閘道。（⚠️ 競賽歷史約束；現行 GCP 生產預設 `llm_mode=off`，LLM 路線待 #863 決策。）
 2. 使用 HOYA BIT 企業資料與官方 OHLCV 基準資料。
 3. 交付需包含技術架構、企業資料應用、生成式 AI 應用與 Live Demo。
 4. 所有功能主張必須對應可驗證 evidence；不得虛報 demo 能力。
@@ -171,11 +172,11 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-# 2. 設定 AWS Bedrock（live 模式需要）
-export AWS_REGION=us-east-1
-export BEDROCK_MODEL_ID="<Bedrock model id>"
+# 2. （僅舊競賽／本機 live 模式需要）設定 AWS Bedrock；GCP 生產目前 llm_mode=off，無需設定
+# export AWS_REGION=us-east-1
+# export BEDROCK_MODEL_ID="<Bedrock model id>"
 
-# 3. 離線 demo：不呼叫 AWS，也能看信任層與交付件格式
+# 3. 離線分析（現行 GCP 生產同為規則式信任管線）：不呼叫外部 LLM，產出信任層與交付件格式
 python -m trustforge.cli analyze \
   --coin BTC \
   --type multi_source \
@@ -207,11 +208,11 @@ pytest -q
 ./scripts/trustforge_control.sh stop
 ```
 
-本機 demo 預設不自動打開 Bedrock；要走真實 Bedrock 與 production continuous cycle，需明確設定 runtime switch 與成本上限。詳見：
+本機 Web 預設 `real` 檔位與 CLI `--offline` 皆為 `llm_mode=off`（與現行 GCP 生產一致）；若本機顯式設定 `BEDROCK_MODEL_ID` 且未加 `--offline`，CLI／pipeline 仍會嘗試呼叫 Bedrock。下方 AWS Lambda／EC2／稽核文件為**競賽時期歷史文件**（AWS 已於 2026-12-09 停用，禁止用於現行生產部署）；現行正式站驗收見 [`docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md`](docs/architecture/PRODUCTION-ARCHITECTURE-GCP.md)：
 
-- [`docs/competition/AWS-LAMBDA-DEPLOYMENT.md`](docs/competition/AWS-LAMBDA-DEPLOYMENT.md)
-- [`docs/runbooks/HERMES_PRODUCTION_AUDIT.md`](docs/runbooks/HERMES_PRODUCTION_AUDIT.md)
-- [`deploy/README.md`](deploy/README.md)
+- [`docs/competition/AWS-LAMBDA-DEPLOYMENT.md`](docs/competition/AWS-LAMBDA-DEPLOYMENT.md)（⛔ 歷史存檔）
+- [`docs/runbooks/HERMES_PRODUCTION_AUDIT.md`](docs/runbooks/HERMES_PRODUCTION_AUDIT.md)（⛔ AWS 時代歷史稽核手冊）
+- [`deploy/README.md`](deploy/README.md)（⛔ 歷史存檔）
 
 ---
 
@@ -226,7 +227,7 @@ pytest -q
 | 執行紀錄 | `out/<coin>/execution_log.jsonl` | 工具呼叫、流程時戳、預算與狀態 |
 | 程式碼與設定 | 本 repo | pipeline、模型入口、測試、部署與文件 |
 
-> 反作弊邊界：市場判斷、證據整合與信任評分由本 pipeline 產生；Bedrock 負責受約束的語意抽取、立場分類與敘事化，不得把第三方現成結論當主要結果。
+> 反作弊邊界：市場判斷、證據整合與信任評分由本 pipeline 產生，不得把第三方現成結論當主要結果。（競賽設計中 Bedrock 僅負責受約束的語意抽取、立場分類與敘事化；現行 GCP 生產 `llm_mode=off`，由規則式管線完成。）
 
 ---
 
@@ -251,10 +252,10 @@ pytest -q
 trustforge/
 ├── README.md
 ├── pyproject.toml
-├── src/trustforge/              # Python backend、Trust Layer、Bedrock、CLI、web API
+├── src/trustforge/              # Python backend、Trust Layer、CLI、web API（bedrock.py 為競賽／可選 LLM 整合）
 ├── frontend/                    # React + Vite + TypeScript UI
 ├── native/                      # native trust / immutable runtime foundation
-├── deploy/                      # App Runner、Lambda、nginx、release router、TLS、scheduler scripts
+├── deploy/                      # 舊競賽 App Runner／Lambda／EC2 腳本（已退役）與打包／測試工具
 ├── docs/
 │   ├── README.md                # 文件總索引
 │   ├── competition/             # 競賽規範、簡報、講稿、交付清單
