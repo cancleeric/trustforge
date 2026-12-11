@@ -192,7 +192,9 @@ def _git(repo: Path, *args: str) -> str:
         "GIT_COMMITTER_EMAIL": "security-gate@example.invalid",
     }
     completed = subprocess.run(
-        ["git", "-C", str(repo), *args],
+        # Isolate temp repos from any host-global core.hooksPath so init/commit/
+        # push never execute machine-level hooks outside the test sandbox.
+        ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
         check=True,
         capture_output=True,
         text=True,
