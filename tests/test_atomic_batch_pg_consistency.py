@@ -399,17 +399,41 @@ def test_multi_angle_result_prevents_stale_synthesis_claim_false_positive(pg):
 
 
 def test_failed_settled_batch_with_stale_owners_flags_residue(pg):
+    # Failed/timeout batches legitimately retain analysis_atomic_owners forever
+    # (_recover_atomic_terminals JOINs owners to drive settlement).
     pg._db.execute("UPDATE trustforge.atomic_jobs SET state='failed'")
     pg._db.execute("UPDATE trustforge.atomic_job_outcomes SET state='failed'")
+    pg._db.execute("UPDATE trustforge.analysis_jobs SET state='failed'")
     pg._db.execute("UPDATE trustforge.atomic_settlements SET synthesis_claimed=0")
     pg._db.execute("DELETE FROM trustforge.atomic_synthesis_claims")
     pg._db.execute("DELETE FROM trustforge.analysis_results WHERE mode='multi_angle'")
+    for mode in ANGLE_MODES:
+        job_id = _job_id(BATCH_ID, mode)
+        pg._db.execute("INSERT INTO trustforge.analysis_dead_letters VALUES(?,?)", (job_id, NOW - 3500))
+        pg._db.execute(
+            "INSERT INTO trustforge.analysis_atomic_owners VALUES(?,?,?,?,?)",
+            (job_id, BATCH_ID, mode, f"owner-secret-{mode}", NOW - 3600),
+        )
+    failed = verify_consistency(pg, now=NOW)
+    assert "projection_owner_residue" not in _codes(failed)
+    assert failed["status"] == "ok"
+
+    # Completed synthesis MUST clean up owners; leaving them past cutoff is residue.
+    pg._db.execute("UPDATE trustforge.atomic_jobs SET state='completed'")
+    pg._db.execute("UPDATE trustforge.atomic_job_outcomes SET state='completed'")
+    pg._db.execute("UPDATE trustforge.analysis_jobs SET state='completed'")
+    pg._db.execute("UPDATE trustforge.atomic_settlements SET synthesis_claimed=1")
+    pg._db.execute("DELETE FROM trustforge.analysis_dead_letters")
     pg._db.execute(
-        "INSERT INTO trustforge.analysis_atomic_owners VALUES(?,?,?,?,?)",
-        (_job_id(BATCH_ID, "risk"), BATCH_ID, "risk", "owner-secret-risk", NOW - 3600),
+        "INSERT INTO trustforge.atomic_synthesis_claims VALUES(?,?,?,?,?)",
+        (BATCH_ID, "completed", "synthesis-secret-token", NOW - 3500, 1),
     )
-    report = verify_consistency(pg, now=NOW)
-    assert "projection_owner_residue" in _codes(report)
+    pg._db.execute(
+        "INSERT INTO trustforge.analysis_results VALUES(?,?,?,?,?,?,?,?)",
+        (f"result-ma-{SNAPSHOT_ID}", f"ma-{SNAPSHOT_ID}", SNAPSHOT_ID, "BTC", "multi_angle", "五角度綜合評估", "{}", NOW - 3500),
+    )
+    completed = verify_consistency(pg, now=NOW)
+    assert "projection_owner_residue" in _codes(completed)
 
 
 def test_empty_db_and_absent_daily_budget_with_zero_expected_pass(pg):
@@ -545,6 +569,12 @@ def test_run_analysis_flow_reconcile_once_invokes_recovery(monkeypatch, capsys):
         def adopt_due_retries(self):
             calls.append("adopt_due_retries")
 
+        def drain_status(self):
+            return {
+                "pending_jobs": 0, "retry_queued": 0, "unfinished_tasks": 0,
+                "live_timers": 0, "next_retry_at": None,
+            }
+
         def join(self):
             calls.append("join")
 
@@ -562,6 +592,201 @@ def test_run_analysis_flow_reconcile_once_invokes_recovery(monkeypatch, capsys):
     assert run_analysis_flow.main() == 0
     assert calls == [
         "init", "start", "reconcile_runtime", "adopt_pending",
-        "reap_stale_running", "adopt_due_retries", "join", "stop",
+        "reap_stale_running", "adopt_due_retries", "join",
+        "reconcile_runtime", "adopt_due_retries", "join", "stop",
     ]
-    assert "reconcile-once complete" in capsys.readouterr().out
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert payload["repaired"]["atomic_projections"] == 2
+
+
+def test_active_synthesis_lease_with_owners_is_not_flagged(pg):
+    pg._db.execute(
+        "UPDATE trustforge.atomic_synthesis_claims SET state='claimed', claimed_at=? WHERE batch_id=?",
+        (NOW - 30, BATCH_ID),
+    )
+    pg._db.execute("DELETE FROM trustforge.analysis_results WHERE mode='multi_angle'")
+    report = verify_consistency(pg, now=NOW)
+    assert "projection_owner_residue" not in _codes(report)
+    assert "stale_synthesis_claim" not in _codes(report)
+    assert report["status"] == "ok"
+
+
+def test_settled_available_synthesis_without_result_past_cutoff_fails(pg):
+    pg._db.execute(
+        "UPDATE trustforge.atomic_synthesis_claims SET state='available', owner_token=NULL, claimed_at=NULL WHERE batch_id=?",
+        (BATCH_ID,),
+    )
+    pg._db.execute("DELETE FROM trustforge.analysis_results WHERE mode='multi_angle'")
+    for mode in ANGLE_MODES:
+        pg._db.execute(
+            "INSERT INTO trustforge.analysis_atomic_owners VALUES(?,?,?,?,?)",
+            (_job_id(BATCH_ID, mode), BATCH_ID, mode, f"owner-secret-{mode}", NOW - 3600),
+        )
+    stale = verify_consistency(pg, now=NOW)
+    assert "stale_synthesis_claim" in _codes(stale)
+    assert "projection_owner_residue" in _codes(stale)
+    assert stale["status"] == "inconsistent"
+
+    pg._db.execute("UPDATE trustforge.analysis_jobs SET updated_at=? WHERE atomic_batch_id=?", (NOW - 5, BATCH_ID))
+    fresh = verify_consistency(pg, now=NOW)
+    assert "stale_synthesis_claim" not in _codes(fresh)
+
+
+def test_unscoped_child_queries_restrict_to_atomic_projection(pg):
+    assert verify_consistency(pg, now=NOW)["status"] == "ok"
+    child_sql = [
+        s for s in pg.executed
+        if any(t in s for t in (
+            "FROM trustforge.analysis_results",
+            "FROM trustforge.analysis_dead_letters",
+            "FROM trustforge.analysis_atomic_terminal_failures",
+            "FROM trustforge.analysis_multi_angle_runs",
+        ))
+    ]
+    assert len(child_sql) == 4
+    assert all("atomic_batch_id IS NOT NULL" in s for s in child_sql)
+    assert any("state <> 'completed'" in s for s in pg.executed)
+    assert any("state <> 'final'" in s for s in pg.executed)
+    assert any("analysis_multi_angle_requests WHERE state = 'processing'" in s for s in pg.executed)
+
+
+def test_reconcile_once_drains_short_delayed_retry_without_residue(tmp_path, monkeypatch, capsys):
+    from scripts import run_analysis_flow
+    from trustforge.analysis_flow import AnalysisFlow
+    from trustforge.ingestion.base import Document
+
+    db_path = tmp_path / "retry-flow.sqlite3"
+    docs = [Document(id="d1", source="test", kind="news", text="BTC trust", meta={})]
+    monkeypatch.setattr("trustforge.analysis_flow.collect", lambda *a, **kw: docs)
+    setup = AnalysisFlow(db_path)
+    snapshot = setup.create_snapshot("BTC")
+    job_id = setup.enqueue_job(snapshot, "risk", "BTC retry drain")
+    setup.close()
+
+    original = AnalysisFlow._stage_claim_extraction
+    attempts = {"count": 0}
+
+    def _flaky_claim(self, package):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("transient provider timeout")
+        return original(self, package)
+
+    monkeypatch.setattr(AnalysisFlow, "_stage_claim_extraction", _flaky_claim)
+    monkeypatch.setenv("TRUSTFORGE_SHARED_ANALYSIS_DB_PATH", str(db_path))
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_RUN_SQLITE_PATH", raising=False)
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_RUN_DYNAMODB_TABLE", raising=False)
+    monkeypatch.setattr("trustforge.web._bedrock_allowed", lambda: False)
+    monkeypatch.setattr("sys.argv", [
+        "run_analysis_flow.py", "--reconcile-once", "--reconcile-timeout-seconds", "15",
+    ])
+    assert run_analysis_flow.main() == 0
+    assert attempts["count"] == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+
+    check = AnalysisFlow(db_path, readonly=True)
+    try:
+        assert check._conn().execute("SELECT count(*) FROM analysis_retry_queue").fetchone()[0] == 0
+        assert check._conn().execute("SELECT state FROM analysis_jobs WHERE job_id=?", (job_id,)).fetchone()[0] == "completed"
+    finally:
+        check.close()
+
+
+def test_reconcile_once_calls_formal_worker_run_once(monkeypatch, capsys):
+    from scripts import run_analysis_flow
+
+    class _Flow:
+        def __init__(self, *a, **kw):
+            pass
+
+        def start(self):
+            pass
+
+        def reconcile_runtime(self):
+            return {}
+
+        def adopt_pending(self):
+            pass
+
+        def reap_stale_running(self):
+            pass
+
+        def adopt_due_retries(self):
+            pass
+
+        def drain_status(self):
+            return {"pending_jobs": 0, "retry_queued": 0, "unfinished_tasks": 0, "live_timers": 0, "next_retry_at": None}
+
+        def join(self):
+            pass
+
+        def stop(self):
+            pass
+
+    formal_calls = []
+
+    class _Formal:
+        def reconcile_staged(self):
+            formal_calls.append("reconcile_staged")
+
+        def run_once(self):
+            formal_calls.append("run_once")
+            return "idle" if formal_calls.count("run_once") > 1 else "completed"
+
+    monkeypatch.setattr(run_analysis_flow, "AnalysisFlow", _Flow)
+    monkeypatch.setenv("TRUSTFORGE_FORMAL_RUN_SQLITE_PATH", "/tmp/formal-test.db")
+    monkeypatch.setattr("trustforge.formal_run_runtime.formal_run_worker", lambda flow: _Formal())
+    monkeypatch.setattr("sys.argv", ["run_analysis_flow.py", "--reconcile-once"])
+    assert run_analysis_flow.main() == 0
+    assert formal_calls == ["reconcile_staged", "run_once", "run_once"]
+    assert json.loads(capsys.readouterr().out)["formal_processed"] == 1
+
+
+def test_reconcile_once_timeout_and_backfill_mutex(monkeypatch, capsys):
+    from scripts import run_analysis_flow
+
+    class _StuckFlow:
+        def __init__(self, *a, **kw):
+            pass
+
+        def start(self):
+            pass
+
+        def reconcile_runtime(self):
+            return {}
+
+        def adopt_pending(self):
+            pass
+
+        def reap_stale_running(self):
+            pass
+
+        def adopt_due_retries(self):
+            pass
+
+        def drain_status(self):
+            return {"pending_jobs": 1, "retry_queued": 1, "unfinished_tasks": 0, "live_timers": 1, "next_retry_at": None}
+
+        def join(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(run_analysis_flow, "AnalysisFlow", _StuckFlow)
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_RUN_SQLITE_PATH", raising=False)
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_RUN_DYNAMODB_TABLE", raising=False)
+    monkeypatch.setattr("sys.argv", [
+        "run_analysis_flow.py", "--reconcile-once", "--reconcile-timeout-seconds", "0.1",
+    ])
+    assert run_analysis_flow.main() == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "incomplete"
+    assert payload["retry_queued"] == 1
+
+    monkeypatch.setattr("sys.argv", ["run_analysis_flow.py", "--reconcile-once", "--backfill"])
+    with pytest.raises(SystemExit) as exc_info:
+        run_analysis_flow.main()
+    assert exc_info.value.code == 2

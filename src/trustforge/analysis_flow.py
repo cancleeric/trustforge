@@ -4415,6 +4415,23 @@ class AnalysisFlow:
             jobs.extend(self.enqueue_matrix(snapshot_id))
         return jobs
 
+    def drain_status(self) -> dict[str, int | float | None]:
+        """Return read-only unfinished work counts for a bounded one-shot drain."""
+        conn = self._conn()
+        pending_jobs = int(conn.execute(
+            "SELECT count(*) FROM analysis_jobs WHERE state IN ('queued','running')"
+        ).fetchone()[0])
+        retry_row = conn.execute(
+            "SELECT count(*), min(next_retry_at) FROM analysis_retry_queue"
+        ).fetchone()
+        return {
+            "pending_jobs": pending_jobs,
+            "retry_queued": int(retry_row[0] or 0),
+            "unfinished_tasks": sum(q.unfinished_tasks for q in self._queues.values()),
+            "live_timers": sum(1 for timer in self._timers if timer.is_alive()),
+            "next_retry_at": float(retry_row[1]) if retry_row[1] is not None else None,
+        }
+
     def join(self) -> None:
         for stage in STAGES: self._queues[stage].join()
 

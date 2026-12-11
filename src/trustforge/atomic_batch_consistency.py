@@ -92,6 +92,26 @@ _SQL_FORMAL_CALLS = "SELECT job_id, actual_cost_micros, created_at FROM trustfor
 _SQL_RESULTS = "SELECT result_id, job_id, snapshot_id, coin, mode, published_at FROM trustforge.analysis_results"
 _SQL_DEAD_LETTERS = "SELECT job_id, failed_at FROM trustforge.analysis_dead_letters"
 
+# Unscoped runs still restrict child scans to atomic-batch projections so
+# historical 5-coin scheduled matrices cannot grow the scan into a timeout.
+_ATOMIC_PROJ_JOB_IDS = "(SELECT job_id FROM trustforge.analysis_jobs WHERE atomic_batch_id IS NOT NULL)"
+_ATOMIC_PROJ_SNAPSHOT_IDS = "(SELECT snapshot_id FROM trustforge.analysis_jobs WHERE atomic_batch_id IS NOT NULL)"
+_SQL_UNSCOPED_RESULTS = (
+    f"{_SQL_RESULTS} WHERE job_id IN {_ATOMIC_PROJ_JOB_IDS} "
+    f"OR (mode = 'multi_angle' AND snapshot_id IN {_ATOMIC_PROJ_SNAPSHOT_IDS})"
+)
+_SQL_UNSCOPED_DEAD_LETTERS = f"{_SQL_DEAD_LETTERS} WHERE job_id IN {_ATOMIC_PROJ_JOB_IDS}"
+_SQL_UNSCOPED_TERMINAL_FAILURES = f"{_SQL_TERMINAL_FAILURES} WHERE job_id IN {_ATOMIC_PROJ_JOB_IDS}"
+_SQL_UNSCOPED_MULTI_RUNS = f"{_SQL_MULTI_RUNS} WHERE snapshot_id IN {_ATOMIC_PROJ_SNAPSHOT_IDS}"
+_SQL_PROCESSING_MULTI_REQUESTS = f"{_SQL_MULTI_REQUESTS} WHERE state = 'processing'"
+_SQL_RECENT_FORMAL_QUEUE = f"{_SQL_FORMAL_QUEUE} WHERE state <> 'completed' OR updated_at >= %s"
+_SQL_RECENT_FORMAL_RECEIPTS = f"{_SQL_FORMAL_RECEIPTS} WHERE state <> 'final' OR updated_at >= %s"
+_SQL_RECENT_FORMAL_CALLS = (
+    f"{_SQL_FORMAL_CALLS} WHERE job_id IN ("
+    "SELECT job_id FROM trustforge.formal_analysis_accounting_receipts "
+    "WHERE state <> 'final' OR updated_at >= %s)"
+)
+
 
 class ConsistencySchemaError(RuntimeError):
     """Required authority/projection table or column is absent (fail closed)."""
@@ -350,14 +370,15 @@ def verify_consistency(
             formal_receipts: list[dict[str, Any]] = []
             formal_calls: list[dict[str, Any]] = []
         else:
-            terminal_failures = _select(conn, _SQL_TERMINAL_FAILURES)
-            results = _select(conn, _SQL_RESULTS)
-            dead_letters = _select(conn, _SQL_DEAD_LETTERS)
-            multi_runs = _select(conn, _SQL_MULTI_RUNS)
-            multi_requests = _select(conn, _SQL_MULTI_REQUESTS)
-            formal_queue = _select(conn, _SQL_FORMAL_QUEUE)
-            formal_receipts = _select(conn, _SQL_FORMAL_RECEIPTS)
-            formal_calls = _select(conn, _SQL_FORMAL_CALLS)
+            recent_window_start = max(0.0, current_time - max(stale_seconds, 86_400))
+            terminal_failures = _select(conn, _SQL_UNSCOPED_TERMINAL_FAILURES)
+            results = _select(conn, _SQL_UNSCOPED_RESULTS)
+            dead_letters = _select(conn, _SQL_UNSCOPED_DEAD_LETTERS)
+            multi_runs = _select(conn, _SQL_UNSCOPED_MULTI_RUNS)
+            multi_requests = _select(conn, _SQL_PROCESSING_MULTI_REQUESTS)
+            formal_queue = _select(conn, _SQL_RECENT_FORMAL_QUEUE, (recent_window_start,))
+            formal_receipts = _select(conn, _SQL_RECENT_FORMAL_RECEIPTS, (recent_window_start,))
+            formal_calls = _select(conn, _SQL_RECENT_FORMAL_CALLS, (recent_window_start,))
     finally:
         if in_txn:
             cursor = conn.cursor()
@@ -578,23 +599,47 @@ def verify_consistency(
         pj_by_job = {str(p["job_id"]): p for p in pjobs}
         modes_present = result_modes_by_snapshot.get((snapshot_id, coin), set())
         has_synthesis_result = "multi_angle" in modes_present
+        synth = synth_by_batch.get(batch_id)
+        s_state = str(synth["state"]) if synth is not None else None
+        s_claimed_at = (
+            float(synth["claimed_at"])
+            if synth is not None and synth["claimed_at"] is not None
+            else None
+        )
+        synth_completed = s_state == "completed"
+        synth_lease_active = (
+            s_state == "claimed" and s_claimed_at is not None and s_claimed_at > cutoff
+        )
+        last_projection_activity = max(
+            [float(p["updated_at"] or 0) for p in pjobs] or [float(meta["created_at"])]
+        )
+        last_activity = max(
+            last_projection_activity,
+            s_claimed_at if s_claimed_at is not None else 0.0,
+        )
+        synth_stuck_past_grace = (
+            settlement is not None
+            and bool(settlement["synthesis_claimed"])
+            and not has_synthesis_result
+            and not synth_completed
+            and not synth_lease_active
+            and s_state in {"available", "claimed"}
+            and last_activity <= cutoff
+        )
 
         if settlement is not None:
-            synth = synth_by_batch.get(batch_id)
             synth_flag = bool(settlement["synthesis_claimed"])
             if synth_flag and synth is None:
                 add("synthesis_cardinality_mismatch", "synthesis_claimed=1 but atomic_synthesis_claims row missing", batch_id=batch_id)
             elif synth_flag and synth is not None:
-                s_state = str(synth["state"])
-                s_claimed_at = synth["claimed_at"]
-                if (
-                    s_state == "claimed"
-                    and not has_synthesis_result
-                    and (s_claimed_at is None or float(s_claimed_at) <= cutoff)
-                ):
-                    add("stale_synthesis_claim", "synthesis lease expired without durable multi_angle result", batch_id=batch_id)
-                elif s_state not in KNOWN_SYNTH_STATES:
+                if s_state not in KNOWN_SYNTH_STATES:
                     add("invalid_synthesis_state", f"state={_safe_state(s_state, KNOWN_SYNTH_STATES)}", batch_id=batch_id)
+                elif synth_stuck_past_grace:
+                    add(
+                        "stale_synthesis_claim",
+                        f"settled batch stuck in {_safe_state(s_state, KNOWN_SYNTH_STATES)} synthesis without multi_angle result past stale cutoff",
+                        batch_id=batch_id,
+                    )
 
         for mode, job in auth_job_by_mode.items():
             job_id = str(job["job_id"])
@@ -631,20 +676,18 @@ def verify_consistency(
         if pjobs and (snapshot_id, coin) not in runs_by_snapshot:
             add("projection_missing_run", "analysis_multi_angle_runs row missing", batch_id=batch_id)
 
-        synth = synth_by_batch.get(batch_id)
-        synth_completed = synth is not None and str(synth["state"]) == "completed"
         owners = owners_by_batch.get(batch_id, [])
-        last_projection_activity = max(
-            [float(p["updated_at"] or 0) for p in pjobs] or [float(meta["created_at"])]
-        )
+        # analysis_flow only deletes analysis_atomic_owners after completed
+        # synthesis; failed batches (synthesis_claimed=0) and active synthesis
+        # leases legitimately retain owners for #885 recovery.
         if (
-            (settlement is not None or synth_completed)
-            and owners
+            owners
             and last_projection_activity <= cutoff
+            and (synth_completed or has_synthesis_result or synth_stuck_past_grace)
         ):
             add(
                 "projection_owner_residue",
-                f"{len(owners)} analysis_atomic_owners rows remain on settled batch past stale cutoff",
+                f"{len(owners)} analysis_atomic_owners rows remain after terminal synthesis state past stale cutoff",
                 batch_id=batch_id,
             )
         for owner in owners:

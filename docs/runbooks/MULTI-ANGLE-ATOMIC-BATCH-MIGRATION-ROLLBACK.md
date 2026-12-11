@@ -79,15 +79,20 @@ python3 scripts/check_atomic_batch_pg_readiness.py --expect-no-exclusive
 python3 scripts/verify_atomic_batch_pg_consistency.py
 
 # 針對單一 canary batch 複核（--batch-id 與 --snapshot-id 互斥，不可同時給定）
-python3 scripts/verify_atomic_batch_pg_consistency.py --batch-id ma-<24-hex> --stale-seconds 600
-python3 scripts/verify_atomic_batch_pg_consistency.py --snapshot-id snap-btc-<16-hex>
+# 顯式帶上 --daily-budget-usd（當日 bootstrap 額度，例：5 × multi_angle_angle_max_cost_usd）以驗證預算守恆
+python3 scripts/verify_atomic_batch_pg_consistency.py \
+  --batch-id ma-<24-hex> --stale-seconds 600 --daily-budget-usd <bootstrap_cap>
+python3 scripts/verify_atomic_batch_pg_consistency.py \
+  --snapshot-id snap-btc-<16-hex> --daily-budget-usd <bootstrap_cap>
 ```
 
-對帳在單一 `REPEATABLE READ READ ONLY` 快照中執行（避免 19 條 SELECT 各自取快照而把正常並發 admission／settlement
+對帳在單一 `REPEATABLE READ READ ONLY` 快照中執行（避免多條 SELECT 各自取快照而把正常並發 admission／settlement
 誤判為預算不一致）。SQL 層不查詢 `analysis_results.payload_json`、`question`、`request_json`／`snapshot_json`／`result_json`
 與 `ledger_receipt`；`atomic_batches.payload_json`（相容 TEXT 與 JSONB dict）及比對 owner 所需的 `owner_token`
 僅在記憶體中解析比對，**絕不寫入報告**。指定 `--batch-id`／`--snapshot-id` 時，子表查詢皆以 `batch_id`／`job_id`／
-`snapshot_id` 在 SQL 層過濾，且跳過全域 formal／legacy 歷史掃描（全域預算守恆檢查仍保留）。
+`snapshot_id` 在 SQL 層過濾，且跳過全域 formal／legacy 歷史掃描；未指定範圍的全量對帳也會以
+`analysis_jobs WHERE atomic_batch_id IS NOT NULL` 子查詢限制投影子表掃描範圍，formal／legacy 檢查只掃非終態或近期窗口列，
+避免歷史 5 幣矩陣資料造成逾時（全域預算守恆檢查仍保留）。
 
 對帳檢查項目：
 
@@ -108,8 +113,10 @@ python3 scripts/verify_atomic_batch_pg_consistency.py --snapshot-id snap-btc-<16
   - 權威已終態但投影未完成：**立即**報 `projection_state_divergence`。
   - 投影已 COMMIT `completed`／`failed` 而權威尚未 `record_job_terminal`，或 queue 已 `admitted` 尚未清除：
     給予 `stale_seconds` 寬限期讓 #885 恢復，超期才告警。
-  - 已有 `multi_angle` 結果的 batch 不因 synthesis lease 過期誤報 `stale_synthesis_claim`；
-    已結算批次（無論成功或失敗）超期仍殘留 `analysis_atomic_owners` 會報 `projection_owner_residue`。
+  - 已有 `multi_angle` 結果的 batch 不因 synthesis lease 過期誤報 `stale_synthesis_claim`；已結算且 `synthesis_claimed=1`
+    的批次若卡在 `available`（從未 claim）或租約過期且超過寬限期仍無 `multi_angle` 結果，會報 `stale_synthesis_claim`。
+  - `analysis_atomic_owners` 僅在 synthesis 確實完成（`completed` 或已有 `multi_angle` 結果）或 synthesis 卡死超期仍殘留時
+    報 `projection_owner_residue`；`synthesis_claimed=0` 的失敗批次與活躍 synthesis 租約保留 owners 屬正常現象，不告警。
 
 判定與 exit code：
 
@@ -133,8 +140,9 @@ python3 scripts/verify_atomic_batch_pg_consistency.py --snapshot-id snap-btc-<16
 2. **觀察條件（建議至少 30 分鐘，且涵蓋一次 worker Job 完成與一次重啟恢復）**：
    - API／Job log 無 `multi_angle_authority_unavailable`、`atomic_terminal_recovery_failed`、
      `multi_angle_projection_recovery_failed`、`llm.accounting_uncertain`。
-   - 對該 `--batch-id` 執行第 3 節對帳：恰好 1 batch、5 jobs、5 allocations、10 call receipts、
-     5 outcomes、1 settlement、1 completed synthesis；`reserved_total=0`；無 projection 分歧。
+   - 對該 `--batch-id` 執行第 3 節對帳（顯式帶上與 bootstrap 相同的 `--daily-budget-usd <bootstrap_cap>`）：
+     恰好 1 batch、5 jobs、5 allocations、10 call receipts、5 outcomes、1 settlement、1 completed synthesis；
+     `reserved_total=0`；無 projection 分歧。
    - `cost_ledger` 無重複 `run_id`，實際花費不超過保守預留（`llm_mode=off` 時每個 slot 為 `$0 cancelled_offline` 收據）。
    - 佇列無 `queued`/`running` 卡死、`analysis_dead_letters` 無新增、`formal_analysis_projection_queue` 無懸空預留。
 3. **擴大流量**：僅在觀察期全綠、留存 JSON 對帳報告，並取得 CEO＋CPO（gray）＋CISO（harper，涉及金流/預算）書面授權後，
@@ -148,15 +156,18 @@ python3 scripts/verify_atomic_batch_pg_consistency.py --snapshot-id snap-btc-<16
    或在獲授權的維護窗口將 `TRUSTFORGE_ATOMIC_BATCH_EXCLUSIVE` 設回 `0`／移除。
 2. **讓已認領任務完成結算（一次性恢復入口）**：現行線上 worker 為 one-shot Cloud Run Job
    （`python scripts/run_analysis_flow.py`，無 `--daemon`），**不會**進入 daemon 的 `reconcile_runtime()` 迴圈。
-   回退或 canary 中斷時，請以一次性 Job 明確執行 `--reconcile-once` 分支（`flow.start()` 後依序執行
-   `reconcile_runtime()` → `adopt_pending()` → `reap_stale_running()` → `adopt_due_retries()` → `flow.join()` 排空佇列後結束，
-   不觸發 5 幣排程刷新）：
+   回退或 canary 中斷時，請以一次性 Job 明確執行 `--reconcile-once` 分支（與 `--daemon`／`--backfill` 互斥，
+   不觸發 5 幣排程刷新）：在 `--reconcile-timeout-seconds`（預設 `120` 秒）上限內重複執行
+   `reconcile_runtime()` → `adopt_pending()` → `reap_stale_running()` → `adopt_due_retries()` →
+   `formal_worker.run_once()`（若已配置 formal worker），等待佇列排空且短延遲 backoff（1–4 秒）重試完成後，
+   再執行一次最終 `reconcile_runtime()` 讓延遲終態／結算落帳才結束：
    ```bash
    gcloud run jobs execute trustforge-worker-production --region asia-east1 \
-     --command python --args scripts/run_analysis_flow.py,--reconcile-once --wait
+     --command python --args scripts/run_analysis_flow.py,--reconcile-once,--reconcile-timeout-seconds,120 --wait
    ```
-   重複執行第 3 節唯讀對帳直到 `reserved_total=0`。**禁止手動刪除 reservation、job 或偽造 `$0` 收據**；
-   consumed-without-receipt 一律維持 `uncertain` 並升級人工成本審查。
+   若達時限仍有未完成工作或 retry 殘留，會輸出去敏未完成狀態並回傳 exit code `1`；此時可間隔重跑
+   `--reconcile-once`（並排查卡死原因），再重複執行第 3 節唯讀對帳直到 `reserved_total=0`。
+   **禁止手動刪除 reservation、job 或偽造 `$0` 收據**；consumed-without-receipt 一律維持 `uncertain` 並升級人工成本審查。
 3. **嚴禁雙寫分裂**：在舊有 legacy live 預算 admission 重新開放前，必須確認所有 atomic 提交已關閉且
    未結算預留已清零；絕不並行運行 legacy 與 atomic 兩套 live 預算扣減。
 4. **回退目標僅限 GCP**：唯一回退入口為 GCP 前一個 Cloud Run revision 與原生 `run.app` origin；

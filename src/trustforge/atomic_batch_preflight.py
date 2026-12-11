@@ -96,11 +96,12 @@ SQL_INDEXES = (
 SQL_TRIGGERS = (
     "SELECT c.relname AS table_name, tg.tgname AS trigger_name, "
     "tg.tgenabled AS enabled, tg.tgtype AS trigger_type, "
-    "p.proname AS function_name "
+    "p.proname AS function_name, pn.nspname AS function_schema "
     "FROM pg_catalog.pg_trigger tg "
     "JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
     "JOIN pg_catalog.pg_proc p ON p.oid = tg.tgfoid "
+    "JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace "
     "WHERE n.nspname = 'trustforge' AND NOT tg.tgisinternal"
 )
 SQL_TABLE_PRIVILEGES = (
@@ -132,6 +133,7 @@ SQL_SEQUENCE_PRIVILEGES = (
     "FROM pg_catalog.pg_class s "
     "JOIN pg_catalog.pg_namespace n ON n.oid = s.relnamespace "
     "JOIN pg_catalog.pg_depend d ON d.objid = s.oid AND d.deptype IN ('i', 'a') "
+    "AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass "
     "JOIN pg_catalog.pg_class t ON t.oid = d.refobjid "
     "JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid "
     "WHERE n.nspname = 'trustforge' AND s.relkind = 'S'"
@@ -596,20 +598,22 @@ def check_schema_readiness(conn: Any) -> list[PreflightIssue]:
         enabled = str(_row_value(trigger, "enabled", 2))
         tgtype = int(_row_value(trigger, "trigger_type", 3))
         bound_function = str(_row_value(trigger, "function_name", 4))
+        bound_schema = str(_row_value(trigger, "function_schema", 5))
         event_bit = _TRIGGER_EVENT_BITS[event]
         # Must be enabled, FOR EACH ROW (0x01) BEFORE (0x02), exactly one DML
         # event matching the contract (0x04/0x08/0x10, no TRUNCATE 0x20), and
-        # bound to the exact reject_*_mutation function.
+        # bound to trustforge.reject_*_mutation (never a public same-name no-op).
         if (
             enabled not in {"O", "A"}
             or (tgtype & 0x03) != 0x03
             or (tgtype & 0x3C) != event_bit
             or bound_function != function_name
+            or bound_schema != SCHEMA
         ):
             issues.append(PreflightIssue(
                 "invalid_append_only_trigger", "triggers",
                 f"trigger {trigger_name} on {SCHEMA}.{table} must be enabled BEFORE {event} "
-                f"FOR EACH ROW executing {function_name}",
+                f"FOR EACH ROW executing {SCHEMA}.{function_name}",
             ))
     return issues
 

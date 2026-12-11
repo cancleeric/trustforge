@@ -56,6 +56,7 @@ def _healthy_catalog() -> dict:
             "enabled": "O",
             "trigger_type": 0x03 | preflight._TRIGGER_EVENT_BITS[event],
             "function_name": func,
+            "function_schema": "trustforge",
         }
         for table, trigger, event, func in preflight.REQUIRED_APPEND_ONLY_TRIGGERS
     ]
@@ -363,6 +364,13 @@ def test_trigger_named_no_update_but_wrong_tgtype_fails_closed(pg_env, event_bit
 def test_trigger_missing_before_or_row_bit_fails_closed(pg_env):
     catalog = _healthy_catalog()
     next(t for t in catalog["triggers"] if t["trigger_name"] == "trust_features_no_update")["trigger_type"] = 0x01 | (1 << 4)
+    report = preflight.run_preflight(env=pg_env, conn=_FakePgConnection(catalog))
+    assert "invalid_append_only_trigger" in {f["code"] for f in report["failures"]}
+
+
+def test_trigger_bound_to_public_same_name_function_fails_closed(pg_env):
+    catalog = _healthy_catalog()
+    next(t for t in catalog["triggers"] if t["trigger_name"] == "analysis_lineage_no_delete")["function_schema"] = "public"
     report = preflight.run_preflight(env=pg_env, conn=_FakePgConnection(catalog))
     assert "invalid_append_only_trigger" in {f["code"] for f in report["failures"]}
 
