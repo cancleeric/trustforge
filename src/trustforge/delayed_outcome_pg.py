@@ -37,7 +37,7 @@ from .learning_event_contract import (
 
 DEFAULT_REVISION_WINDOW_DAYS = 45
 DEFAULT_REVISION_BUCKETS = 24
-_UNCONFIGURED_SQLSTATES = frozenset({"42P01", "42501", "3D000", "28P01", "28000"})
+_UNCONFIGURED_SQLSTATES = frozenset({"42P01", "42501", "3D000", "3F000", "28P01", "28000"})
 _RUNTIME_PAYLOAD_KEYS = frozenset({"labeled_at", "canonical_as_of"})
 
 

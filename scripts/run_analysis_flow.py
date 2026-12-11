@@ -70,7 +70,7 @@ def main() -> int:
                 total_repaired[key] = total_repaired.get(key, 0) + int(value)
 
         try:
-            while True:
+            while time.monotonic() < deadline:
                 _merge_repaired(flow.reconcile_runtime())
                 flow.adopt_pending()
                 flow.reap_stale_running()
@@ -78,10 +78,13 @@ def main() -> int:
                 if formal_worker is not None:
                     formal_worker.reconcile_staged()
                     for _ in range(100):
+                        if time.monotonic() >= deadline:
+                            break
                         if formal_worker.run_once() == "idle":
                             break
                         formal_processed += 1
-                flow.join()
+                if not flow.join(timeout=max(0.0, deadline - time.monotonic())):
+                    break
                 status = flow.drain_status()
                 if (
                     status["pending_jobs"] == 0
@@ -99,10 +102,12 @@ def main() -> int:
                     sleep_for = min(0.25, remaining)
                 time.sleep(sleep_for)
 
-            # Final recovery pass so late terminal/settlement/synthesis writes land.
-            _merge_repaired(flow.reconcile_runtime())
-            flow.adopt_due_retries()
-            flow.join()
+            # Final recovery pass so late terminal/settlement/synthesis writes land,
+            # still bounded by the same overall deadline.
+            if time.monotonic() < deadline:
+                _merge_repaired(flow.reconcile_runtime())
+                flow.adopt_due_retries()
+                flow.join(timeout=max(0.0, deadline - time.monotonic()))
             final_status = flow.drain_status()
             unfinished = (
                 int(final_status["pending_jobs"])

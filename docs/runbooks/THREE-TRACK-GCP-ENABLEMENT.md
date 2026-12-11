@@ -109,7 +109,9 @@ gcloud run jobs execute "${WORKER}" --project="${PROJECT}" --region="${REGION}" 
 
 ### 步驟 2：記錄原始 Job 規格，開啟 flag 並執行受控單幣分析
 
-先記錄 Worker Job 原始 `command`／`args`（正式規格應為 `command=["python"]`、`args=["scripts/run_analysis_flow.py"]`，即 5 幣 one-shot），再明確帶上 `--command="python"`、`ANALYSIS_BACKEND=postgres`，記錄 `$FLAG_ON_AT`，並以 `--coin BTC` 執行一次受控分析（每幣會依 `enqueue_matrix` 產生多個 mode 的 job，每個完成的 job 各寫 1 筆事件）：
+先記錄 Worker Job 原始 `command`／`args`（建議正式規格統一為 `command=["python"]`、`args=["scripts/run_analysis_flow.py"]`，即腳本路徑只放 `args` 的 5 幣 one-shot），再以 `gcloud run jobs update` 帶上 `--command="python"`、`ANALYSIS_BACKEND=postgres`，記錄 `$FLAG_ON_AT`，並以 `--coin BTC` 執行一次受控分析（每幣會依 `enqueue_matrix` 產生多個 mode 的 job，每個完成的 job 各寫 1 筆事件）。
+
+> ⚠️ **Cloud Run Job CLI 契約**：`gcloud run jobs execute` **不支援 `--command`**（會 exit 2），只能先 `describe` 記錄原始規格 → `gcloud run jobs update` 修改 `command`/`args` → `gcloud run jobs execute --wait` → 驗畢還原。若現有線上 Job 的 `command` 已含腳本路徑（`["python","scripts/run_analysis_flow.py"]`），則 `--args` 只能放旗標／參數（如 `["--coin","BTC"]`），**不可重複放腳本路徑**，否則會因 `unrecognized arguments` 而 exit 2：
 
 ```bash
 gcloud run jobs describe "${WORKER}" --project="${PROJECT}" --region="${REGION}" \

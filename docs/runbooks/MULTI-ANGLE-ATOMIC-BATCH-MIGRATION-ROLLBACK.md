@@ -11,7 +11,7 @@
 | 項目 | 現行 GCP 生產設定 |
 |---|---|
 | API | Cloud Run Service `trustforge-api-production`（私有，僅 web SA invoker；`python -m trustforge.web`） |
-| Worker | Cloud Run **Job** `trustforge-worker-production`（one-shot，Job spec 覆寫 `command=["python","scripts/run_analysis_flow.py"]`，無 `--daemon`，timeout 600s） |
+| Worker | Cloud Run **Job** `trustforge-worker-production`（one-shot，建議 Job spec 統一為 `command=["python"]`、`args=["scripts/run_analysis_flow.py"]`，無 `--daemon`，timeout 600s；若舊規格 `command` 已含腳本路徑，`--args` 只放旗標，勿重複腳本路徑） |
 | 儲存 | Cloud SQL PostgreSQL `squid-postgres-prod` / 資料庫 `trustforge_db` / schema `trustforge` |
 | 後端旗標 | `ANALYSIS_BACKEND=postgres`、`CACHE_BACKEND=postgres`、`COST_LEDGER_BACKEND=postgres`（皆須明確設定） |
 | Runtime DB 身分 | `trustforge_app`（非 superuser、非 `trustforge_owner_role` 成員、不擁有 schema／table） |
@@ -38,7 +38,8 @@
 
 ## 2. 前置 Preflight — PostgreSQL 耐久性與權威就緒（Gap 1）
 
-在受控部署環境（或掛載相同 Cloud SQL 連線與 secret 的臨時 Cloud Run Job）執行，**全部為唯讀 SQL**：
+在受控部署環境（或掛載相同 Cloud SQL 連線與 secret 的臨時 Cloud Run Job；`Dockerfile.worker` 已打包
+`scripts/check_atomic_batch_pg_readiness.py` 與 `scripts/verify_atomic_batch_pg_consistency.py`）執行，**全部為唯讀 SQL**：
 連線固定使用 `autocommit=True`＋`-c default_transaction_read_only=on`，開啟
 `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` 後先以 `current_setting('transaction_read_only')`
 與 `transaction_isolation` 確認確為 `on`／`repeatable read`，再執行 catalog `SELECT`（不建表、不改資料）：
@@ -160,12 +161,30 @@ python3 scripts/verify_atomic_batch_pg_consistency.py \
    不觸發 5 幣排程刷新）：在 `--reconcile-timeout-seconds`（預設 `120` 秒）上限內重複執行
    `reconcile_runtime()` → `adopt_pending()` → `reap_stale_running()` → `adopt_due_retries()` →
    `formal_worker.run_once()`（若已配置 formal worker），等待佇列排空且短延遲 backoff（1–4 秒）重試完成後，
-   再執行一次最終 `reconcile_runtime()` 讓延遲終態／結算落帳才結束：
+   再執行一次最終 `reconcile_runtime()` 讓延遲終態／結算落帳才結束。
+   ⚠️ `gcloud run jobs execute` **不支援 `--command`**（會 exit 2）；必須先 `describe` 記錄原始 `command`/`args`，
+   以 `gcloud run jobs update` 設定 `command=["python"]`、`args=["scripts/run_analysis_flow.py", ...]`（腳本路徑只放 `args`），
+   再執行 `execute --wait`，驗畢還原先前記錄的原始規格：
    ```bash
-   gcloud run jobs execute trustforge-worker-production --region asia-east1 \
-     --command python --args scripts/run_analysis_flow.py,--reconcile-once,--reconcile-timeout-seconds,120 --wait
+   PROJECT=squid-com-hurricanesoft
+   REGION=asia-east1
+   WORKER=trustforge-worker-production
+
+   # 1) 記錄原始 command / args（若原始 command 已含腳本路徑，還原時須照原樣還原）
+   gcloud run jobs describe "${WORKER}" --project="${PROJECT}" --region="${REGION}" \
+     --format="json(spec.template.spec.template.spec.containers[0].command,spec.template.spec.template.spec.containers[0].args)"
+
+   # 2) 暫時切換為一次性恢復規格（command 只放 python，腳本路徑只放 args）
+   gcloud run jobs update "${WORKER}" --project="${PROJECT}" --region="${REGION}" \
+     --command="python" \
+     --args="scripts/run_analysis_flow.py,--reconcile-once,--reconcile-timeout-seconds,120"
+   gcloud run jobs execute "${WORKER}" --project="${PROJECT}" --region="${REGION}" --wait
+
+   # 3) 還原先前 describe 記錄的原始規格（此處以建議的正式 5 幣 one-shot 規格為例）
+   gcloud run jobs update "${WORKER}" --project="${PROJECT}" --region="${REGION}" \
+     --command="python" --args="scripts/run_analysis_flow.py"
    ```
-   若達時限仍有未完成工作或 retry 殘留，會輸出去敏未完成狀態並回傳 exit code `1`；此時可間隔重跑
+   若達時限仍有未完成工作或 retry 殘留，會輸出去敏未完成狀態（`status="incomplete"`）並回傳 exit code `1`；此時可間隔重跑
    `--reconcile-once`（並排查卡死原因），再重複執行第 3 節唯讀對帳直到 `reserved_total=0`。
    **禁止手動刪除 reservation、job 或偽造 `$0` 收據**；consumed-without-receipt 一律維持 `uncertain` 並升級人工成本審查。
 3. **嚴禁雙寫分裂**：在舊有 legacy live 預算 admission 重新開放前，必須確認所有 atomic 提交已關閉且
