@@ -17,7 +17,10 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Hermes continuous pre-analysis flow")
     p.add_argument("--coin", action="append", default=[])
     p.add_argument("--workers-per-stage", type=int, default=1)
-    p.add_argument("--daemon", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--daemon", action="store_true")
+    mode.add_argument("--reconcile-once", action="store_true",
+                      help="執行單次原子投影／終態／synthesis 恢復並排空佇列後結束（供 Cloud Run Job 一次性恢復）")
     p.add_argument("--backfill", action="store_true",
                    help="同時啟動歷史回填 worker（daemon 模式下獨立 thread）")
     p.add_argument("--backfill-batch-size", type=int, default=30,
@@ -45,6 +48,22 @@ def main() -> int:
     ):
         from trustforge.formal_run_runtime import formal_run_worker
         formal_worker = formal_run_worker(flow)
+
+    if args.reconcile_once:
+        # One-shot recovery for Cloud Run Jobs (which run without --daemon and
+        # therefore never enter the reconcile_runtime loop below).
+        try:
+            repaired = flow.reconcile_runtime()
+            flow.adopt_pending()
+            flow.reap_stale_running()
+            flow.adopt_due_retries()
+            if formal_worker is not None:
+                formal_worker.reconcile_staged()
+            flow.join()
+            print(f"[run_analysis_flow] reconcile-once complete: {repaired}")
+        finally:
+            flow.stop()
+        return 0
 
     # ── 歷史回填 worker（獨立 daemon thread，不阻擋 analysis flow）────────
     backfill_worker = None

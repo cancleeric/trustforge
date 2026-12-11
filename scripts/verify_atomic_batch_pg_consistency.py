@@ -13,7 +13,9 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -29,15 +31,9 @@ from trustforge.atomic_batch_consistency import (  # noqa: E402
     verify_consistency,
 )
 from trustforge.atomic_batch_preflight import (  # noqa: E402
-    EXPECTED_DATABASE,
     EXPECTED_RUNTIME_USER,
     check_database_identity,
-)
-from trustforge.pg_connect import connection_params_from_env  # noqa: E402
-
-_READ_ONLY_OPTIONS = (
-    "-c default_transaction_read_only=on "
-    "-c statement_timeout=15000 -c lock_timeout=5000"
+    connect_readonly_from_env,
 )
 
 
@@ -48,17 +44,18 @@ def _parser() -> argparse.ArgumentParser:
             "Never modifies or deletes data."
         )
     )
-    parser.add_argument(
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
         "--batch-id",
         action="append",
         default=None,
         help="restrict batch checks to this batch_id (repeatable); budget checks stay global",
     )
-    parser.add_argument(
+    scope.add_argument(
         "--snapshot-id",
         action="append",
         default=None,
-        help="restrict batch checks to batches projected under this snapshot_id (repeatable)",
+        help="restrict batch checks to authority batches with this payload snapshot_id (repeatable)",
     )
     parser.add_argument(
         "--stale-seconds",
@@ -73,19 +70,11 @@ def _parser() -> argparse.ArgumentParser:
         help="maximum findings included in JSON output (default: 100)",
     )
     parser.add_argument(
-        "--expected-user",
-        default=EXPECTED_RUNTIME_USER,
-        help=f"expected non-owner DB role (default: {EXPECTED_RUNTIME_USER})",
+        "--daily-budget-usd",
+        default=None,
+        help="expected daily bootstrap cap for conservation check (defaults to TRUSTFORGE_MULTI_ANGLE_DAILY_BUDGET_USD)",
     )
     return parser
-
-
-def _connect_readonly(expected_user: str):
-    import psycopg
-
-    params = connection_params_from_env(dbname=EXPECTED_DATABASE, user=expected_user)
-    params["options"] = _READ_ONLY_OPTIONS
-    return psycopg.connect(**params, autocommit=True)
 
 
 def main(
@@ -102,13 +91,28 @@ def main(
             "error": "--stale-seconds and --limit must be >= 1",
         }, ensure_ascii=False, sort_keys=True), file=sys.stderr)
         return 2
+    raw_cap = args.daily_budget_usd or os.environ.get("TRUSTFORGE_MULTI_ANGLE_DAILY_BUDGET_USD", "").strip()
+    daily_budget_usd: Decimal | None = None
+    if raw_cap:
+        try:
+            daily_budget_usd = Decimal(raw_cap)
+            if not daily_budget_usd.is_finite() or daily_budget_usd <= 0:
+                raise InvalidOperation
+        except InvalidOperation:
+            print(json.dumps({
+                "gate": "atomic-batch-pg-consistency",
+                "status": "error",
+                "error_type": "validation",
+                "error": "--daily-budget-usd must be a positive finite decimal",
+            }, ensure_ascii=False, sort_keys=True), file=sys.stderr)
+            return 2
 
     owns_conn = False
     conn = None
     try:
-        conn = connect_factory() if connect_factory is not None else _connect_readonly(args.expected_user)
+        conn = connect_factory() if connect_factory is not None else connect_readonly_from_env()
         owns_conn = True
-        identity_issues = check_database_identity(conn, expected_user=args.expected_user)
+        identity_issues = check_database_identity(conn, expected_user=EXPECTED_RUNTIME_USER)
         if identity_issues:
             report: dict[str, Any] = {
                 "gate": "atomic-batch-pg-consistency",
@@ -124,6 +128,7 @@ def main(
             snapshot_ids=args.snapshot_id,
             stale_seconds=args.stale_seconds,
             limit=args.limit,
+            daily_budget_usd=daily_budget_usd,
         )
     except ConsistencySchemaError as exc:
         report = {

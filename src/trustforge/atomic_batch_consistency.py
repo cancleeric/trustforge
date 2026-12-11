@@ -1,9 +1,10 @@
 """Read-only PostgreSQL dual-observe / canary consistency gate (#1171 Gap 2).
 
 Verifies atomic multi-angle authority rows (``atomic_*``) against the Cloud SQL
-``analysis_flow`` projection (``analysis_*`` / ``formal_analysis_*``) without
-ever mutating data. Reports only pseudonymous ``batch_id`` / ``job_id`` / ``mode``
-and difference codes—never caller/key hashes, owner tokens, questions, or
+``analysis_flow`` projection (``analysis_*`` / ``formal_analysis_*``) inside one
+``REPEATABLE READ READ ONLY`` snapshot, without ever mutating data. Reports only
+allowlisted pseudonymous ``batch_id`` / ``job_id`` / ``mode`` / ``state`` and
+difference codes—never caller/key hashes, owner tokens, questions, or
 payload/receipt bodies.
 """
 from __future__ import annotations
@@ -11,41 +12,44 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+import hashlib
 import json
 import re
 import time
 from typing import Any
 
+from .atomic_batch_preflight import begin_readonly_snapshot
 from .multi_angle_batch_store import ANGLE_MODES, _job_id
 
 
 DEFAULT_STALE_SECONDS = 600
 TERMINAL_AUTHORITY_STATES = frozenset({"completed", "failed", "timeout"})
+KNOWN_JOB_STATES = frozenset({"pending", "claimed", "queued", "running", *TERMINAL_AUTHORITY_STATES})
+KNOWN_SYNTH_STATES = frozenset({"available", "claimed", "completed"})
+KNOWN_FORMAL_STATES = frozenset({
+    "pending_authority", "pending", "claiming", "collecting", "completed", "execution_uncertain",
+})
 SLOTS = ("claim_extraction", "evidence_narrative")
 _SELECT_ONLY = re.compile(r"^\s*SELECT\b", re.IGNORECASE)
-_MISSING_TABLE = re.compile(
-    r"(undefinedtable|no such table|does not exist|undefined table)", re.IGNORECASE
-)
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_MISSING_TABLE = re.compile(r"(no such table|undefinedtable)", re.IGNORECASE)
+_MISSING_COLUMN = re.compile(r"(no such column|undefinedcolumn)", re.IGNORECASE)
 
-# Columns are deliberately minimized at the SQL boundary: payload_json on
-# analysis_results, request/snapshot/result JSON on the projection queue,
-# questions, caller/key hashes on findings, and ledger_receipt are never selected.
+# Payload/question/ledger_receipt/caller-key-hash columns are never selected.
+# ``atomic_batches.payload_json`` and ``owner_token`` are read solely for
+# in-memory identity/conservation comparison and never written to the report.
 _SQL_BATCHES = "SELECT batch_id, fingerprint, payload_json FROM trustforge.atomic_batches"
-_SQL_REQUESTS = (
-    "SELECT caller_hash, idempotency_key_hash, fingerprint, batch_id, state "
-    "FROM trustforge.atomic_requests"
-)
-_SQL_JOBS = "SELECT job_id, batch_id, mode, state, owner_token FROM trustforge.atomic_jobs"
+_SQL_REQUESTS = "SELECT batch_id, fingerprint, state FROM trustforge.atomic_requests"
+_SQL_JOBS = "SELECT job_id, batch_id, mode, state FROM trustforge.atomic_jobs"
 _SQL_ALLOCS = (
     "SELECT batch_id, mode, job_id, amount_usd, state, owner_token, "
-    "claim_extraction_slot, evidence_narrative_slot, claimed_at "
+    "claim_extraction_slot, evidence_narrative_slot "
     "FROM trustforge.atomic_allocations"
 )
 _SQL_CALLS = (
-    "SELECT job_id, slot, batch_id, mode, owner_token, accounting_token, "
-    "actual_cost_usd, tokens_in, tokens_out FROM trustforge.atomic_call_costs"
+    "SELECT job_id, slot, batch_id, mode, actual_cost_usd, tokens_in, tokens_out "
+    "FROM trustforge.atomic_call_costs"
 )
 _SQL_OUTCOMES = (
     "SELECT job_id, batch_id, mode, state, actual_cost_usd, tokens_in, tokens_out "
@@ -55,53 +59,42 @@ _SQL_SETTLEMENTS = (
     "SELECT batch_id, actual_cost_usd, released_usd, synthesis_claimed "
     "FROM trustforge.atomic_settlements"
 )
-_SQL_SYNTHESES = (
-    "SELECT batch_id, state, owner_token, claimed_at, lease_epoch "
-    "FROM trustforge.atomic_synthesis_claims"
-)
+_SQL_SYNTHESES = "SELECT batch_id, state, claimed_at, lease_epoch FROM trustforge.atomic_synthesis_claims"
 _SQL_BUDGETS = "SELECT day, remaining_usd, reserved_total, config_version FROM trustforge.atomic_budget"
 _SQL_UNSETTLED = (
     "SELECT b.batch_id, b.payload_json FROM trustforge.atomic_batches b "
     "LEFT JOIN trustforge.atomic_settlements s ON s.batch_id = b.batch_id "
     "WHERE s.batch_id IS NULL"
 )
+_SQL_SETTLED_COSTS = (
+    "SELECT s.batch_id, s.actual_cost_usd, b.payload_json "
+    "FROM trustforge.atomic_settlements s "
+    "JOIN trustforge.atomic_batches b ON b.batch_id = s.batch_id"
+)
 _SQL_PROJECTION_JOBS = (
-    "SELECT job_id, snapshot_id, coin, mode, state, atomic_batch_id, atomic_mode, "
-    "formal_provider_operation_id, formal_reservation_id, updated_at "
+    "SELECT job_id, snapshot_id, coin, mode, state, atomic_batch_id, atomic_mode, updated_at "
     "FROM trustforge.analysis_jobs WHERE atomic_batch_id IS NOT NULL"
 )
-_SQL_PROJECTION_QUEUE = (
-    "SELECT batch_id, locale, state, updated_at FROM trustforge.analysis_atomic_projection_queue"
-)
-_SQL_PROJECTION_OWNERS = (
-    "SELECT job_id, batch_id, mode, owner_token, claimed_at FROM trustforge.analysis_atomic_owners"
-)
-_SQL_TERMINAL_FAILURES = (
-    "SELECT job_id, terminal_state, finalized_at FROM trustforge.analysis_atomic_terminal_failures"
-)
+_SQL_PROJECTION_QUEUE = "SELECT batch_id, state, updated_at FROM trustforge.analysis_atomic_projection_queue"
+_SQL_PROJECTION_OWNERS = "SELECT job_id, batch_id, mode, owner_token FROM trustforge.analysis_atomic_owners"
+_SQL_TERMINAL_FAILURES = "SELECT job_id, terminal_state, finalized_at FROM trustforge.analysis_atomic_terminal_failures"
 _SQL_MULTI_RUNS = "SELECT snapshot_id, coin, submitted_at FROM trustforge.analysis_multi_angle_runs"
-_SQL_MULTI_REQUESTS = (
-    "SELECT caller_hash, idempotency_key_hash, request_id, state, error_code, updated_at, expires_at "
-    "FROM trustforge.analysis_multi_angle_requests"
-)
+_SQL_MULTI_REQUESTS = "SELECT request_id, state, updated_at, expires_at FROM trustforge.analysis_multi_angle_requests"
 _SQL_FORMAL_QUEUE = (
     "SELECT operation_id, job_id, state, claim_expires_at, created_at, updated_at "
     "FROM trustforge.formal_analysis_projection_queue"
 )
 _SQL_FORMAL_RECEIPTS = (
-    "SELECT job_id, provider_operation_id, reservation_id, actual_cost_micros, call_count, state, updated_at "
+    "SELECT job_id, actual_cost_micros, call_count, state, updated_at "
     "FROM trustforge.formal_analysis_accounting_receipts"
 )
-_SQL_FORMAL_CALLS = (
-    "SELECT accounting_token, job_id, actual_cost_micros, created_at "
-    "FROM trustforge.formal_analysis_accounting_calls"
-)
+_SQL_FORMAL_CALLS = "SELECT job_id, actual_cost_micros, created_at FROM trustforge.formal_analysis_accounting_calls"
 _SQL_RESULTS = "SELECT result_id, job_id, snapshot_id, coin, mode, published_at FROM trustforge.analysis_results"
 _SQL_DEAD_LETTERS = "SELECT job_id, failed_at FROM trustforge.analysis_dead_letters"
 
 
 class ConsistencySchemaError(RuntimeError):
-    """Required authority/projection table is absent; gate must fail closed."""
+    """Required authority/projection table or column is absent (fail closed)."""
 
 
 @dataclass(frozen=True)
@@ -115,20 +108,48 @@ class ConsistencyFinding:
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"code": self.code, "detail": self.detail}
         if self.batch_id is not None:
-            payload["batch_id"] = self.batch_id
+            payload["batch_id"] = _safe_ref(self.batch_id)
         if self.job_id is not None:
-            payload["job_id"] = self.job_id
+            payload["job_id"] = _safe_ref(self.job_id)
         if self.mode is not None:
-            payload["mode"] = self.mode
+            payload["mode"] = _safe_mode(self.mode)
         return payload
 
 
-def _val(row: Any, key: str, index: int) -> Any:
+def _safe_ref(value: Any) -> str:
+    text = str(value)
+    if _ID_RE.fullmatch(text):
+        return text
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _safe_mode(value: Any) -> str:
+    text = str(value)
+    return text if text in ANGLE_MODES or text == "multi_angle" else "<unexpected>"
+
+
+def _safe_state(value: Any, allowed: frozenset[str]) -> str:
+    text = str(value)
+    return text if text in allowed else "<unexpected>"
+
+
+def _safe_slot(value: Any) -> str:
+    text = str(value)
+    return text if text in SLOTS else "<unexpected>"
+
+
+def _op_ref(operation_id: Any) -> str:
+    return "sha256:" + hashlib.sha256(str(operation_id).encode("utf-8")).hexdigest()[:12]
+
+
+def _val(row: Any, key: str, index: int | None = None) -> Any:
     if isinstance(row, Mapping):
         return row[key]
     try:
         return row[key]
     except (KeyError, TypeError, IndexError):
+        if index is None:
+            raise
         return row[index]
 
 
@@ -142,18 +163,37 @@ def _decimal(value: Any) -> Decimal:
     return parsed
 
 
-def _select(conn: Any, sql: str, params: Sequence[Any] = ()) -> list[Any]:
+def _select(conn: Any, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
     if not _SELECT_ONLY.match(sql):
         raise ValueError("consistency gate only permits SELECT statements")
     cursor = conn.cursor()
     try:
         cursor.execute(sql, tuple(params))
-        return list(cursor.fetchall())
-    except Exception as exc:  # noqa: BLE001 - normalize missing schema across drivers
-        if _MISSING_TABLE.search(str(exc)):
-            match = re.search(r"trustforge\.([a-z0-9_]+)", str(exc))
+        raw_rows = list(cursor.fetchall())
+        description = getattr(cursor, "description", None) or ()
+        cols = [d.name if hasattr(d, "name") else d[0] for d in description]
+        if cols:
+            return [
+                dict(row) if isinstance(row, Mapping) else dict(zip(cols, row, strict=True))
+                for row in raw_rows
+            ]
+        return [dict(row) for row in raw_rows]
+    except Exception as exc:  # noqa: BLE001 - classify schema drift via SQLSTATE first
+        sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+        diag = getattr(exc, "diag", None)
+        if sqlstate == "42P01":
+            table = getattr(diag, "table_name", None) or "unknown"
+            raise ConsistencySchemaError(f"missing required table trustforge.{table}") from exc
+        if sqlstate == "42703":
+            column = getattr(diag, "column_name", None) or "unknown"
+            raise ConsistencySchemaError(f"missing required column {column}") from exc
+        message = str(exc)
+        if _MISSING_TABLE.search(message):
+            match = re.search(r"trustforge\.([a-z0-9_]+)", message)
             table = match.group(1) if match else "unknown"
             raise ConsistencySchemaError(f"missing required table trustforge.{table}") from exc
+        if _MISSING_COLUMN.search(message):
+            raise ConsistencySchemaError("missing required column (undefined column)") from exc
         raise
     finally:
         close = getattr(cursor, "close", None)
@@ -161,27 +201,33 @@ def _select(conn: Any, sql: str, params: Sequence[Any] = ()) -> list[Any]:
             close()
 
 
-def _with_filter(
-    sql: str, column: str, values: Sequence[str] | None, *, has_where: bool = False,
-) -> tuple[str, tuple[Any, ...]]:
-    if values is None:
-        return sql, ()
+def _in_clause(column: str, values: Sequence[str], *, has_where: bool = False) -> tuple[str, tuple[Any, ...]]:
     keyword = "AND" if has_where else "WHERE"
     if not values:
-        return f"{sql} {keyword} 1=0", ()
+        return f" {keyword} 1=0", ()
     placeholders = ", ".join(["%s"] * len(values))
-    return f"{sql} {keyword} {column} IN ({placeholders})", tuple(values)
+    return f" {keyword} {column} IN ({placeholders})", tuple(values)
 
 
-def _group(rows: Sequence[Any], key: str, index: int) -> dict[str, list[Any]]:
-    grouped: dict[str, list[Any]] = defaultdict(list)
+def _filtered(sql: str, column: str, values: Sequence[str] | None, *, has_where: bool = False) -> tuple[str, tuple[Any, ...]]:
+    if values is None:
+        return sql, ()
+    clause, params = _in_clause(column, values, has_where=has_where)
+    return sql + clause, params
+
+
+def _group(rows: Sequence[Mapping[str, Any]], key: str) -> dict[str, list[Mapping[str, Any]]]:
+    grouped: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in rows:
-        grouped[str(_val(row, key, index))].append(row)
+        grouped[str(row[key])].append(row)
     return grouped
 
 
 def _parse_batch_payload(raw: Any) -> dict[str, Any]:
-    payload = json.loads(str(raw))
+    if isinstance(raw, Mapping):
+        payload = dict(raw)
+    else:
+        payload = json.loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("batch payload must be an object")
     cost = _decimal(payload["batch_cost_usd"])
@@ -206,12 +252,21 @@ def verify_consistency(
     stale_seconds: int = DEFAULT_STALE_SECONDS,
     now: float | None = None,
     limit: int = 100,
+    daily_budget_usd: Decimal | None = None,
 ) -> dict[str, Any]:
-    """Run all read-only consistency checks inside a ``READ ONLY`` transaction."""
+    """Run all consistency checks inside one ``REPEATABLE READ READ ONLY`` snapshot.
+
+    ``batch_ids`` and ``snapshot_ids`` are mutually exclusive. Scoped runs skip
+    unrelated global formal/legacy scans while keeping daily budget checks exact.
+    """
     if stale_seconds < 1:
         raise ValueError("stale_seconds must be at least 1")
     if limit < 1:
         raise ValueError("limit must be at least 1")
+    if batch_ids and snapshot_ids:
+        raise ValueError("batch_ids and snapshot_ids are mutually exclusive")
+    if daily_budget_usd is not None:
+        daily_budget_usd = _decimal(daily_budget_usd)
     current_time = time.time() if now is None else float(now)
     cutoff = current_time - stale_seconds
     findings: list[ConsistencyFinding] = []
@@ -222,64 +277,87 @@ def verify_consistency(
 
     in_txn = False
     try:
-        cursor = conn.cursor()
-        try:
-            cursor.execute("BEGIN READ ONLY")
-        finally:
-            cursor.close()
+        begin_readonly_snapshot(conn)
         in_txn = True
 
-        effective_batch_ids = tuple(batch_ids) if batch_ids else None
-        preloaded_proj_jobs: list[Any] | None = None
-        if not effective_batch_ids and snapshot_ids:
-            snap_placeholders = ", ".join(["%s"] * len(snapshot_ids))
-            preloaded_proj_jobs = _select(
+        effective_batch_ids: tuple[str, ...] | None = tuple(sorted(set(batch_ids))) if batch_ids else None
+        if snapshot_ids:
+            batches = _select(
                 conn,
-                f"{_SQL_PROJECTION_JOBS} AND snapshot_id IN ({snap_placeholders})",
-                tuple(snapshot_ids),
+                *_filtered(
+                    _SQL_BATCHES, "payload_json::jsonb ->> 'snapshot_id'", tuple(snapshot_ids)
+                ),
             )
-            effective_batch_ids = tuple(sorted({
-                str(_val(r, "atomic_batch_id", 5)) for r in preloaded_proj_jobs
-            }))
-        batches_sql, batches_params = _with_filter(_SQL_BATCHES, "batch_id", effective_batch_ids)
-        batches = _select(conn, batches_sql, batches_params)
-        req_sql, req_params = _with_filter(_SQL_REQUESTS, "batch_id", effective_batch_ids)
-        requests = _select(conn, req_sql, req_params)
-        jobs_sql, jobs_params = _with_filter(_SQL_JOBS, "batch_id", effective_batch_ids)
-        auth_jobs = _select(conn, jobs_sql, jobs_params)
-        alloc_sql, alloc_params = _with_filter(_SQL_ALLOCS, "batch_id", effective_batch_ids)
-        allocs = _select(conn, alloc_sql, alloc_params)
-        call_sql, call_params = _with_filter(_SQL_CALLS, "batch_id", effective_batch_ids)
-        calls = _select(conn, call_sql, call_params)
-        out_sql, out_params = _with_filter(_SQL_OUTCOMES, "batch_id", effective_batch_ids)
-        outcomes = _select(conn, out_sql, out_params)
-        settle_sql, settle_params = _with_filter(_SQL_SETTLEMENTS, "batch_id", effective_batch_ids)
-        settlements = _select(conn, settle_sql, settle_params)
-        syn_sql, syn_params = _with_filter(_SQL_SYNTHESES, "batch_id", effective_batch_ids)
-        syntheses = _select(conn, syn_sql, syn_params)
+            found_snapshots = set()
+            for row in batches:
+                try:
+                    found_snapshots.add(_parse_batch_payload(row["payload_json"])["snapshot_id"])
+                except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+                    continue
+            for missing_snap in sorted(set(snapshot_ids) - found_snapshots):
+                add("snapshot_not_found", f"snapshot_id={_safe_ref(missing_snap)} has no authority batch")
+            effective_batch_ids = tuple(sorted({str(r["batch_id"]) for r in batches}))
+        elif effective_batch_ids is not None:
+            batches_sql, batches_params = _filtered(_SQL_BATCHES, "batch_id", effective_batch_ids)
+            batches = _select(conn, batches_sql, batches_params)
+            found_ids = {str(r["batch_id"]) for r in batches}
+            for missing_id in sorted(set(effective_batch_ids) - found_ids):
+                add("batch_not_found", f"batch_id={_safe_ref(missing_id)} not found in atomic_batches")
+        else:
+            batches = _select(conn, _SQL_BATCHES)
+
+        scoped = effective_batch_ids is not None
+        batch_meta: dict[str, dict[str, Any]] = {}
+        for row in batches:
+            try:
+                batch_meta[str(row["batch_id"])] = _parse_batch_payload(row["payload_json"])
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+                continue
+        target_job_ids = sorted({
+            _job_id(bid, mode) for bid in (effective_batch_ids or ()) for mode in ANGLE_MODES
+        })
+        target_snapshots = sorted({m["snapshot_id"] for m in batch_meta.values()})
+
+        requests = _select(conn, *_filtered(_SQL_REQUESTS, "batch_id", effective_batch_ids))
+        auth_jobs = _select(conn, *_filtered(_SQL_JOBS, "batch_id", effective_batch_ids))
+        allocs = _select(conn, *_filtered(_SQL_ALLOCS, "batch_id", effective_batch_ids))
+        calls = _select(conn, *_filtered(_SQL_CALLS, "batch_id", effective_batch_ids))
+        outcomes = _select(conn, *_filtered(_SQL_OUTCOMES, "batch_id", effective_batch_ids))
+        settlements = _select(conn, *_filtered(_SQL_SETTLEMENTS, "batch_id", effective_batch_ids))
+        syntheses = _select(conn, *_filtered(_SQL_SYNTHESES, "batch_id", effective_batch_ids))
         budgets = _select(conn, _SQL_BUDGETS)
         unsettled_rows = _select(conn, _SQL_UNSETTLED)
+        settled_cost_rows = _select(conn, _SQL_SETTLED_COSTS)
 
-        if preloaded_proj_jobs is not None:
-            proj_jobs = preloaded_proj_jobs
-        else:
-            proj_jobs_sql, proj_jobs_params = _with_filter(
-                _SQL_PROJECTION_JOBS, "atomic_batch_id", effective_batch_ids, has_where=True,
+        if snapshot_ids:
+            proj_jobs = _select(
+                conn,
+                *_filtered(
+                    _SQL_PROJECTION_JOBS, "snapshot_id", tuple(snapshot_ids), has_where=True
+                ),
             )
-            proj_jobs = _select(conn, proj_jobs_sql, proj_jobs_params)
-        proj_queue = _select(conn, _SQL_PROJECTION_QUEUE)
-        proj_owners_sql, proj_owners_params = _with_filter(
-            _SQL_PROJECTION_OWNERS, "batch_id", effective_batch_ids
-        )
-        proj_owners = _select(conn, proj_owners_sql, proj_owners_params)
-        terminal_failures = _select(conn, _SQL_TERMINAL_FAILURES)
-        multi_runs = _select(conn, _SQL_MULTI_RUNS)
-        multi_requests = _select(conn, _SQL_MULTI_REQUESTS)
-        formal_queue = _select(conn, _SQL_FORMAL_QUEUE)
-        formal_receipts = _select(conn, _SQL_FORMAL_RECEIPTS)
-        formal_calls = _select(conn, _SQL_FORMAL_CALLS)
-        results = _select(conn, _SQL_RESULTS)
-        dead_letters = _select(conn, _SQL_DEAD_LETTERS)
+        else:
+            proj_jobs = _select(conn, *_filtered(_SQL_PROJECTION_JOBS, "atomic_batch_id", effective_batch_ids, has_where=True))
+        proj_queue = _select(conn, *_filtered(_SQL_PROJECTION_QUEUE, "batch_id", effective_batch_ids))
+        proj_owners = _select(conn, *_filtered(_SQL_PROJECTION_OWNERS, "batch_id", effective_batch_ids))
+        if scoped:
+            terminal_failures = _select(conn, *_filtered(_SQL_TERMINAL_FAILURES, "job_id", target_job_ids))
+            results = _select(conn, *_filtered(_SQL_RESULTS, "snapshot_id", target_snapshots))
+            dead_letters = _select(conn, *_filtered(_SQL_DEAD_LETTERS, "job_id", target_job_ids))
+            multi_runs = _select(conn, *_filtered(_SQL_MULTI_RUNS, "snapshot_id", target_snapshots))
+            multi_requests: list[dict[str, Any]] = []
+            formal_queue: list[dict[str, Any]] = []
+            formal_receipts: list[dict[str, Any]] = []
+            formal_calls: list[dict[str, Any]] = []
+        else:
+            terminal_failures = _select(conn, _SQL_TERMINAL_FAILURES)
+            results = _select(conn, _SQL_RESULTS)
+            dead_letters = _select(conn, _SQL_DEAD_LETTERS)
+            multi_runs = _select(conn, _SQL_MULTI_RUNS)
+            multi_requests = _select(conn, _SQL_MULTI_REQUESTS)
+            formal_queue = _select(conn, _SQL_FORMAL_QUEUE)
+            formal_receipts = _select(conn, _SQL_FORMAL_RECEIPTS)
+            formal_calls = _select(conn, _SQL_FORMAL_CALLS)
     finally:
         if in_txn:
             cursor = conn.cursor()
@@ -288,71 +366,75 @@ def verify_consistency(
             finally:
                 cursor.close()
 
-    reqs_by_batch = _group(requests, "batch_id", 3)
-    jobs_by_batch = _group(auth_jobs, "batch_id", 1)
-    allocs_by_batch = _group(allocs, "batch_id", 0)
-    calls_by_batch = _group(calls, "batch_id", 2)
-    outcomes_by_batch = _group(outcomes, "batch_id", 1)
-    settlements_by_batch = {str(_val(r, "batch_id", 0)): r for r in settlements}
-    synth_by_batch = {str(_val(r, "batch_id", 0)): r for r in syntheses}
-    proj_by_batch = _group(proj_jobs, "atomic_batch_id", 5)
-    owners_by_batch = _group(proj_owners, "batch_id", 1)
-    queue_by_batch = _group(proj_queue, "batch_id", 0)
-    results_by_job = _group(results, "job_id", 1)
-    dead_by_job = {str(_val(r, "job_id", 0)) for r in dead_letters}
-    failed_by_job = {str(_val(r, "job_id", 0)) for r in terminal_failures}
-    runs_by_snapshot = {
-        (str(_val(r, "snapshot_id", 0)), str(_val(r, "coin", 1))) for r in multi_runs
-    }
+    reqs_by_batch = _group(requests, "batch_id")
+    jobs_by_batch = _group(auth_jobs, "batch_id")
+    allocs_by_batch = _group(allocs, "batch_id")
+    calls_by_batch = _group(calls, "batch_id")
+    outcomes_by_batch = _group(outcomes, "batch_id")
+    settlements_by_batch = {str(r["batch_id"]): r for r in settlements}
+    synth_by_batch = {str(r["batch_id"]): r for r in syntheses}
+    proj_by_batch = _group(proj_jobs, "atomic_batch_id")
+    owners_by_batch = _group(proj_owners, "batch_id")
+    queue_by_batch = _group(proj_queue, "batch_id")
+    results_by_job = _group(results, "job_id")
+    dead_by_job = {str(r["job_id"]) for r in dead_letters}
+    failed_by_job = {str(r["job_id"]) for r in terminal_failures}
+    runs_by_snapshot = {(str(r["snapshot_id"]), str(r["coin"])) for r in multi_runs}
     result_modes_by_snapshot: dict[tuple[str, str], set[str]] = defaultdict(set)
     for row in results:
-        result_modes_by_snapshot[(str(_val(row, "snapshot_id", 2)), str(_val(row, "coin", 3)))].add(
-            str(_val(row, "mode", 4))
-        )
+        result_modes_by_snapshot[(str(row["snapshot_id"]), str(row["coin"]))].add(str(row["mode"]))
 
-    authority_ids = {str(_val(r, "batch_id", 0)) for r in batches}
+    authority_ids = {str(r["batch_id"]) for r in batches}
     unsettled_by_day: dict[str, Decimal] = defaultdict(lambda: Decimal(0))
     unsettled_count = 0
     for row in unsettled_rows:
         try:
-            meta = _parse_batch_payload(_val(row, "payload_json", 1))
+            meta = _parse_batch_payload(row["payload_json"])
         except (ValueError, KeyError, TypeError, json.JSONDecodeError):
             continue
         unsettled_by_day[meta["day"]] += meta["batch_cost_usd"]
         unsettled_count += 1
+    settled_actual_by_day: dict[str, Decimal] = defaultdict(lambda: Decimal(0))
+    for row in settled_cost_rows:
+        try:
+            meta = _parse_batch_payload(row["payload_json"])
+            settled_actual_by_day[meta["day"]] += _decimal(row["actual_cost_usd"])
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            continue
 
-    # 1. Daily authoritative budget: reserved_total must equal live unsettled reservations.
-    if not budgets:
-        add("missing_budget_bootstrap", "atomic_budget has no daily counter row")
-    else:
-        today = datetime.fromtimestamp(current_time, UTC).date().isoformat()
-        budget_days = {str(_val(r, "day", 0)) for r in budgets}
-        if today not in budget_days:
-            add("missing_daily_budget", f"no atomic_budget counter bootstrapped for UTC day {today}")
+    # 1. Daily authoritative budget: reserved_total == live unsettled reservations,
+    #    every day with live reservations has a budget row, and conservation holds.
+    budget_days = {str(r["day"]) for r in budgets}
+    for day, expected in sorted(unsettled_by_day.items()):
+        if expected > 0 and day not in budget_days:
+            add("missing_daily_budget", f"UTC day {_safe_ref(day)} has unsettled reservations but no atomic_budget row")
     for row in budgets:
-        day = str(_val(row, "day", 0))
-        remaining = _decimal(_val(row, "remaining_usd", 1))
-        reserved_total = _decimal(_val(row, "reserved_total", 2))
+        day = str(row["day"])
+        remaining = _decimal(row["remaining_usd"])
+        reserved_total = _decimal(row["reserved_total"])
         expected = unsettled_by_day.get(day, Decimal(0))
         if reserved_total != expected:
             code = "nonzero_reserved_total" if expected == 0 else "reserved_total_mismatch"
-            add(
-                code,
-                f"day={day} reserved_total={reserved_total} expected={expected}",
-            )
+            add(code, f"day={_safe_ref(day)} reserved_total={reserved_total} expected={expected}")
         if remaining < 0:
-            add("negative_remaining_budget", f"day={day} remaining_usd={remaining}")
+            add("negative_remaining_budget", f"day={_safe_ref(day)} remaining_usd={remaining}")
+        settled_actual = settled_actual_by_day.get(day, Decimal(0))
+        if daily_budget_usd is not None and remaining + reserved_total + settled_actual > daily_budget_usd:
+            add(
+                "budget_conservation_violation",
+                f"day={_safe_ref(day)} remaining+reserved+settled={remaining + reserved_total + settled_actual} exceeds bootstrap {daily_budget_usd}",
+            )
 
     # 2. Authority admission, 5-job manifest, allocations, receipts, settlement.
     in_flight = 0
+    pending_terminal_sync = 0
     for batch in batches:
-        batch_id = str(_val(batch, "batch_id", 0))
-        fingerprint = str(_val(batch, "fingerprint", 1))
-        try:
-            meta = _parse_batch_payload(_val(batch, "payload_json", 2))
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        batch_id = str(batch["batch_id"])
+        fingerprint = str(batch["fingerprint"])
+        if batch_id not in batch_meta:
             add("malformed_batch_payload", "cannot parse atomic_batches payload", batch_id=batch_id)
             continue
+        meta = batch_meta[batch_id]
         reserved = meta["batch_cost_usd"]
         snapshot_id = meta["snapshot_id"]
         coin = meta["coin"]
@@ -363,73 +445,82 @@ def verify_consistency(
         elif not reqs:
             add("orphan_batch_without_request", "admitted batch has no atomic_requests row", batch_id=batch_id)
         for req in reqs:
-            if str(_val(req, "fingerprint", 2)) != fingerprint:
+            if str(req["fingerprint"]) != fingerprint:
                 add("admission_fingerprint_mismatch", "request fingerprint differs from batch", batch_id=batch_id)
-            if str(_val(req, "state", 4)) != "active":
-                add("unexpected_request_state", f"request state={_val(req, 'state', 4)}", batch_id=batch_id)
+            if str(req["state"]) != "active":
+                add(
+                    "unexpected_request_state",
+                    f"request state={_safe_state(req['state'], frozenset({'active', 'settled', 'cancelled'}))}",
+                    batch_id=batch_id,
+                )
 
         jobs = jobs_by_batch.get(batch_id, [])
-        job_modes = [str(_val(j, "mode", 2)) for j in jobs]
+        job_modes = [str(j["mode"]) for j in jobs]
         if len(jobs) < 5 or set(job_modes) != set(ANGLE_MODES):
             missing = sorted(set(ANGLE_MODES) - set(job_modes))
             add("missing_job", f"expected 5 jobs, found {len(jobs)}; missing modes={missing}", batch_id=batch_id)
         if len(jobs) > 5 or len(set(job_modes)) != len(job_modes):
             add("duplicate_job", f"duplicate or extra authority jobs count={len(jobs)}", batch_id=batch_id)
-        auth_job_by_mode = {str(_val(j, "mode", 2)): j for j in jobs if str(_val(j, "mode", 2)) in ANGLE_MODES}
+        auth_job_by_mode = {str(j["mode"]): j for j in jobs if str(j["mode"]) in ANGLE_MODES}
         for mode, job in auth_job_by_mode.items():
-            job_id = str(_val(job, "job_id", 0))
+            job_id = str(job["job_id"])
             if job_id != _job_id(batch_id, mode):
                 add("invalid_job_identity", "job_id does not match deterministic batch:mode hash", batch_id=batch_id, job_id=job_id, mode=mode)
-            if str(_val(job, "state", 3)) not in {"pending", "claimed", *TERMINAL_AUTHORITY_STATES}:
-                add("invalid_authority_job_state", f"state={_val(job, 'state', 3)}", batch_id=batch_id, job_id=job_id, mode=mode)
+            if str(job["state"]) not in {"pending", "claimed", *TERMINAL_AUTHORITY_STATES}:
+                add("invalid_authority_job_state", f"state={_safe_state(job['state'], KNOWN_JOB_STATES)}", batch_id=batch_id, job_id=job_id, mode=mode)
 
         batch_allocs = allocs_by_batch.get(batch_id, [])
-        alloc_modes = [str(_val(a, "mode", 1)) for a in batch_allocs]
+        alloc_modes = [str(a["mode"]) for a in batch_allocs]
         if len(batch_allocs) != 5 or set(alloc_modes) != set(ANGLE_MODES):
             add("allocation_cardinality_mismatch", f"expected 5 allocations, found {len(batch_allocs)}", batch_id=batch_id)
         if len(set(alloc_modes)) != len(alloc_modes):
             add("duplicate_allocation", "multiple allocations for the same mode", batch_id=batch_id)
         try:
-            alloc_total = sum((_decimal(_val(a, "amount_usd", 3)) for a in batch_allocs), Decimal(0))
+            alloc_total = sum((_decimal(a["amount_usd"]) for a in batch_allocs), Decimal(0))
             if alloc_total != reserved:
                 add("allocation_amount_mismatch", f"sum={alloc_total} batch_cost={reserved}", batch_id=batch_id)
         except ValueError:
             add("allocation_amount_mismatch", "invalid allocation amount_usd", batch_id=batch_id)
-        alloc_by_mode = {str(_val(a, "mode", 1)): a for a in batch_allocs}
+        alloc_by_mode = {str(a["mode"]): a for a in batch_allocs}
         for mode, alloc in alloc_by_mode.items():
-            job_id = str(_val(alloc, "job_id", 2))
+            job_id = str(alloc["job_id"])
             if job_id != _job_id(batch_id, mode):
                 add("allocation_identity_mismatch", "allocation job_id mismatch", batch_id=batch_id, job_id=job_id, mode=mode)
-            for slot_idx, slot in ((6, "claim_extraction"), (7, "evidence_narrative")):
-                if str(_val(alloc, f"{slot}_slot", slot_idx)) not in {"available", "consumed"}:
+            for slot in SLOTS:
+                if str(alloc[f"{slot}_slot"]) not in {"available", "consumed"}:
                     add("invalid_call_slot_state", f"{slot} slot state invalid", batch_id=batch_id, job_id=job_id, mode=mode)
 
         batch_calls = calls_by_batch.get(batch_id, [])
-        call_slots = [(str(_val(c, "job_id", 0)), str(_val(c, "slot", 1))) for c in batch_calls]
+        call_slots = [(str(c["job_id"]), str(c["slot"])) for c in batch_calls]
         if len(set(call_slots)) != len(call_slots) or len(batch_calls) > 10:
             add("duplicate_call_receipt", "duplicate (job_id, slot) receipt or >10 receipts", batch_id=batch_id)
         receipts_by_job: dict[str, dict[str, Any]] = defaultdict(dict)
         for call in batch_calls:
-            c_job = str(_val(call, "job_id", 0))
-            c_slot = str(_val(call, "slot", 1))
-            c_mode = str(_val(call, "mode", 3))
-            if c_slot not in SLOTS or c_job != _job_id(batch_id, c_mode):
-                add("call_receipt_identity_mismatch", f"invalid slot={c_slot}", batch_id=batch_id, job_id=c_job, mode=c_mode)
+            c_job = str(call["job_id"])
+            c_slot = str(call["slot"])
+            c_mode = str(call["mode"])
+            if c_mode not in ANGLE_MODES or c_slot not in SLOTS or c_job != _job_id(batch_id, c_mode):
+                add(
+                    "call_receipt_identity_mismatch",
+                    f"invalid slot={_safe_slot(c_slot)} mode={_safe_mode(c_mode)}",
+                    batch_id=batch_id, job_id=c_job, mode=c_mode,
+                )
+                continue
             receipts_by_job[c_job][c_slot] = call
             alloc = alloc_by_mode.get(c_mode)
-            if alloc is not None and str(_val(alloc, f"{c_slot}_slot", 6 if c_slot == "claim_extraction" else 7)) != "consumed":
+            if alloc is not None and str(alloc[f"{c_slot}_slot"]) != "consumed":
                 add("receipt_without_consumed_slot", f"{c_slot} receipt exists while slot is available", batch_id=batch_id, job_id=c_job, mode=c_mode)
         for mode, alloc in alloc_by_mode.items():
-            job_id = str(_val(alloc, "job_id", 2))
-            for slot, idx in (("claim_extraction", 6), ("evidence_narrative", 7)):
-                if str(_val(alloc, f"{slot}_slot", idx)) == "consumed" and slot not in receipts_by_job.get(job_id, {}):
+            job_id = str(alloc["job_id"])
+            for slot in SLOTS:
+                if str(alloc[f"{slot}_slot"]) == "consumed" and slot not in receipts_by_job.get(job_id, {}):
                     add("consumed_slot_missing_receipt", f"{slot} consumed without durable receipt (uncertain spend)", batch_id=batch_id, job_id=job_id, mode=mode)
 
         batch_outcomes = outcomes_by_batch.get(batch_id, [])
-        outcome_by_mode = {str(_val(o, "mode", 2)): o for o in batch_outcomes}
+        outcome_by_mode = {str(o["mode"]): o for o in batch_outcomes}
         for mode, job in auth_job_by_mode.items():
-            state = str(_val(job, "state", 3))
-            job_id = str(_val(job, "job_id", 0))
+            state = str(job["state"])
+            job_id = str(job["job_id"])
             if state in TERMINAL_AUTHORITY_STATES:
                 job_receipts = receipts_by_job.get(job_id, {})
                 for slot in SLOTS:
@@ -441,10 +532,10 @@ def verify_consistency(
                 else:
                     try:
                         receipt_sum = sum(
-                            (_decimal(_val(r, "actual_cost_usd", 6)) for r in job_receipts.values()),
+                            (_decimal(r["actual_cost_usd"]) for r in job_receipts.values()),
                             Decimal(0),
                         )
-                        if _decimal(_val(outcome, "actual_cost_usd", 4)) != receipt_sum:
+                        if _decimal(outcome["actual_cost_usd"]) != receipt_sum:
                             add("job_outcome_cost_mismatch", "outcome cost differs from call receipts", batch_id=batch_id, job_id=job_id, mode=mode)
                     except ValueError:
                         add("job_outcome_cost_mismatch", "invalid outcome/receipt cost", batch_id=batch_id, job_id=job_id, mode=mode)
@@ -461,9 +552,9 @@ def verify_consistency(
             if len(batch_outcomes) != 5 or set(outcome_by_mode) != set(ANGLE_MODES):
                 add("settlement_cardinality_mismatch", f"settled batch has {len(batch_outcomes)} outcomes", batch_id=batch_id)
             try:
-                actual = _decimal(_val(settlement, "actual_cost_usd", 1))
-                released = _decimal(_val(settlement, "released_usd", 2))
-                outcome_sum = sum((_decimal(_val(o, "actual_cost_usd", 4)) for o in batch_outcomes), Decimal(0))
+                actual = _decimal(settlement["actual_cost_usd"])
+                released = _decimal(settlement["released_usd"])
+                outcome_sum = sum((_decimal(o["actual_cost_usd"]) for o in batch_outcomes), Decimal(0))
                 if actual != outcome_sum or actual + released != reserved:
                     add("settlement_amount_mismatch", f"actual={actual} released={released} reserved={reserved}", batch_id=batch_id)
                 if actual > reserved:
@@ -471,51 +562,68 @@ def verify_consistency(
             except ValueError:
                 add("settlement_amount_mismatch", "invalid settlement/outcome amount", batch_id=batch_id)
             all_completed = len(batch_outcomes) == 5 and all(
-                str(_val(o, "state", 3)) == "completed" for o in batch_outcomes
+                str(o["state"]) == "completed" for o in batch_outcomes
             )
-            synth_flag = bool(_val(settlement, "synthesis_claimed", 3))
+            synth_flag = bool(settlement["synthesis_claimed"])
             if synth_flag != all_completed:
                 add("synthesis_cardinality_mismatch", f"synthesis_claimed={synth_flag} all_completed={all_completed}", batch_id=batch_id)
-            synth = synth_by_batch.get(batch_id)
-            if synth_flag and synth is None:
-                add("synthesis_cardinality_mismatch", "synthesis_claimed=1 but atomic_synthesis_claims row missing", batch_id=batch_id)
-            elif synth_flag and synth is not None:
-                s_state = str(_val(synth, "state", 1))
-                s_claimed_at = _val(synth, "claimed_at", 3)
-                if s_state == "claimed" and (s_claimed_at is None or float(s_claimed_at) <= cutoff):
-                    add("stale_synthesis_claim", "synthesis lease expired without completion", batch_id=batch_id)
-                elif s_state not in {"available", "claimed", "completed"}:
-                    add("invalid_synthesis_state", f"state={s_state}", batch_id=batch_id)
 
         # 3. Projection vs authority state for this batch.
         pjobs = proj_by_batch.get(batch_id, [])
-        pj_modes = [str(_val(p, "atomic_mode", 6)) for p in pjobs]
+        pj_modes = [str(p["atomic_mode"]) for p in pjobs]
         if len(pjobs) < 5 or set(pj_modes) != set(ANGLE_MODES):
             add("projection_missing_job", f"expected 5 projection jobs, found {len(pjobs)}", batch_id=batch_id)
         if len(pjobs) > 5 or len(set(pj_modes)) != len(pj_modes):
             add("projection_duplicate_job", f"duplicate/extra projection jobs count={len(pjobs)}", batch_id=batch_id)
-        pj_by_job = {str(_val(p, "job_id", 0)): p for p in pjobs}
+        pj_by_job = {str(p["job_id"]): p for p in pjobs}
+        modes_present = result_modes_by_snapshot.get((snapshot_id, coin), set())
+        has_synthesis_result = "multi_angle" in modes_present
+
+        if settlement is not None:
+            synth = synth_by_batch.get(batch_id)
+            synth_flag = bool(settlement["synthesis_claimed"])
+            if synth_flag and synth is None:
+                add("synthesis_cardinality_mismatch", "synthesis_claimed=1 but atomic_synthesis_claims row missing", batch_id=batch_id)
+            elif synth_flag and synth is not None:
+                s_state = str(synth["state"])
+                s_claimed_at = synth["claimed_at"]
+                if (
+                    s_state == "claimed"
+                    and not has_synthesis_result
+                    and (s_claimed_at is None or float(s_claimed_at) <= cutoff)
+                ):
+                    add("stale_synthesis_claim", "synthesis lease expired without durable multi_angle result", batch_id=batch_id)
+                elif s_state not in KNOWN_SYNTH_STATES:
+                    add("invalid_synthesis_state", f"state={_safe_state(s_state, KNOWN_SYNTH_STATES)}", batch_id=batch_id)
+
         for mode, job in auth_job_by_mode.items():
-            job_id = str(_val(job, "job_id", 0))
-            auth_state = str(_val(job, "state", 3))
+            job_id = str(job["job_id"])
+            auth_state = str(job["state"])
             pj = pj_by_job.get(job_id)
             if pj is None:
                 add("projection_missing_job", "authority job absent from analysis_jobs", batch_id=batch_id, job_id=job_id, mode=mode)
                 continue
             if (
-                str(_val(pj, "mode", 3)) != mode
-                or str(_val(pj, "atomic_mode", 6)) != mode
-                or str(_val(pj, "snapshot_id", 1)) != snapshot_id
-                or str(_val(pj, "coin", 2)) != coin
+                str(pj["mode"]) != mode
+                or str(pj["atomic_mode"]) != mode
+                or str(pj["snapshot_id"]) != snapshot_id
+                or str(pj["coin"]) != coin
             ):
                 add("projection_job_mismatch", "projection mode/snapshot/coin differs from authority", batch_id=batch_id, job_id=job_id, mode=mode)
-            pj_state = str(_val(pj, "state", 4))
+            pj_state = str(pj["state"])
+            pj_updated = float(pj["updated_at"] or 0)
+            # Authority terminal ahead of projection is always an immediate error.
             if auth_state == "completed" and pj_state != "completed":
-                add("projection_state_divergence", f"authority=completed projection={pj_state}", batch_id=batch_id, job_id=job_id, mode=mode)
+                add("projection_state_divergence", f"authority=completed projection={_safe_state(pj_state, KNOWN_JOB_STATES)}", batch_id=batch_id, job_id=job_id, mode=mode)
             elif auth_state in {"failed", "timeout"} and pj_state != "failed":
-                add("projection_state_divergence", f"authority={auth_state} projection={pj_state}", batch_id=batch_id, job_id=job_id, mode=mode)
+                add("projection_state_divergence", f"authority={auth_state} projection={_safe_state(pj_state, KNOWN_JOB_STATES)}", batch_id=batch_id, job_id=job_id, mode=mode)
             elif auth_state in {"pending", "claimed"} and pj_state in {"completed", "failed"}:
-                add("projection_state_divergence", f"authority={auth_state} projection={pj_state}", batch_id=batch_id, job_id=job_id, mode=mode)
+                # Projection COMMIT precedes authority.record_job_terminal; allow
+                # #885 recovery within stale_seconds before alerting.
+                if pj_updated <= cutoff:
+                    add("projection_state_divergence", f"projection={pj_state} ahead of authority={auth_state} past stale cutoff", batch_id=batch_id, job_id=job_id, mode=mode)
+                else:
+                    pending_terminal_sync += 1
             if pj_state == "completed" and job_id not in results_by_job:
                 add("projection_missing_result", "completed job has no analysis_results row", batch_id=batch_id, job_id=job_id, mode=mode)
             if pj_state == "failed" and job_id not in dead_by_job and job_id not in failed_by_job:
@@ -524,76 +632,89 @@ def verify_consistency(
             add("projection_missing_run", "analysis_multi_angle_runs row missing", batch_id=batch_id)
 
         synth = synth_by_batch.get(batch_id)
-        synth_completed = synth is not None and str(_val(synth, "state", 1)) == "completed"
+        synth_completed = synth is not None and str(synth["state"]) == "completed"
         owners = owners_by_batch.get(batch_id, [])
-        if synth_completed and owners:
-            add("projection_owner_residue", f"{len(owners)} analysis_atomic_owners rows remain after completed synthesis", batch_id=batch_id)
+        last_projection_activity = max(
+            [float(p["updated_at"] or 0) for p in pjobs] or [float(meta["created_at"])]
+        )
+        if (
+            (settlement is not None or synth_completed)
+            and owners
+            and last_projection_activity <= cutoff
+        ):
+            add(
+                "projection_owner_residue",
+                f"{len(owners)} analysis_atomic_owners rows remain on settled batch past stale cutoff",
+                batch_id=batch_id,
+            )
         for owner in owners:
-            o_mode = str(_val(owner, "mode", 2))
-            o_job = str(_val(owner, "job_id", 0))
+            o_mode = str(owner["mode"])
+            o_job = str(owner["job_id"])
             alloc = alloc_by_mode.get(o_mode)
-            if alloc is None or str(_val(alloc, "owner_token", 5)) != str(_val(owner, "owner_token", 3)):
+            if alloc is None or str(alloc["owner_token"]) != str(owner["owner_token"]):
                 add("projection_owner_mismatch", "analysis_atomic_owners token differs from authority", batch_id=batch_id, job_id=o_job, mode=o_mode)
         if synth_completed and (snapshot_id, coin) in runs_by_snapshot:
-            modes_present = result_modes_by_snapshot.get((snapshot_id, coin), set())
-            if not set(ANGLE_MODES) <= modes_present or "multi_angle" not in modes_present:
+            if not set(ANGLE_MODES) <= modes_present or not has_synthesis_result:
                 add("projection_missing_synthesis", "completed synthesis lacks 5 angle results or multi_angle result", batch_id=batch_id)
 
-    # 4. Orphan projection batches / queue residue.
+    # 4. Orphan projection batches / queue residue (with recovery grace window).
     for orphan_id in sorted(set(proj_by_batch) - authority_ids):
-        if effective_batch_ids and orphan_id not in effective_batch_ids:
-            continue
         add("orphan_projection_batch", "projection jobs reference a batch absent from authority", batch_id=orphan_id)
     for batch_id, rows in queue_by_batch.items():
-        if effective_batch_ids and batch_id not in effective_batch_ids:
-            continue
         for row in rows:
-            q_state = str(_val(row, "state", 2))
-            updated_at = float(_val(row, "updated_at", 3) or 0)
+            q_state = str(row["state"])
+            updated_at = float(row["updated_at"] or 0)
+            if updated_at > cutoff:
+                continue  # create_batch / materialize cleanup still within grace
             has_projection = len(proj_by_batch.get(batch_id, [])) == 5
             if q_state == "admitted" and has_projection:
-                add("projection_queue_residue", "admitted batch already materialized but queue row remains", batch_id=batch_id)
+                add("projection_queue_residue", "admitted batch already materialized but queue row remains past stale cutoff", batch_id=batch_id)
             elif q_state == "pending_authority" and batch_id in authority_ids:
-                add("projection_queue_residue", "authority batch exists but queue row still pending_authority", batch_id=batch_id)
-            elif q_state == "pending_authority" and updated_at <= cutoff:
+                add("projection_queue_residue", "authority batch exists but queue row still pending_authority past stale cutoff", batch_id=batch_id)
+            elif q_state == "pending_authority":
                 add("dangling_pre_reserved", "projection queue stuck in pending_authority past stale cutoff", batch_id=batch_id)
 
-    # 5. Dangling formal pre-reserved / accounting receipts / legacy processing requests.
-    formal_jobs_seen: dict[str, str] = {}
-    for row in formal_queue:
-        op_id = str(_val(row, "operation_id", 0))
-        job_id = str(_val(row, "job_id", 1))
-        state = str(_val(row, "state", 2))
-        expires_at = _val(row, "claim_expires_at", 3)
-        created_at = float(_val(row, "created_at", 4) or 0)
-        updated_at = float(_val(row, "updated_at", 5) or 0)
-        if job_id in formal_jobs_seen and formal_jobs_seen[job_id] != op_id:
-            add("duplicate_formal_job_admission", "formal job_id bound to multiple operations", job_id=job_id)
-        formal_jobs_seen[job_id] = op_id
-        if state == "pending_authority" and created_at <= cutoff:
-            add("dangling_pre_reserved", f"formal operation stuck in pending_authority (operation_ref={op_id[:11]}…)")
-        elif state in {"claiming", "collecting"} and (
-            (expires_at is not None and float(expires_at) <= current_time)
-            or updated_at <= cutoff
-        ):
-            add("dangling_pre_reserved", f"formal operation lease expired in {state} (operation_ref={op_id[:11]}…)", job_id=job_id)
-        elif state == "execution_uncertain":
-            add("uncertain_formal_execution", "formal operation in execution_uncertain state", job_id=job_id)
+    # 5. Global formal pre-reserved / accounting / legacy checks (unscoped runs only).
+    if not scoped:
+        formal_jobs_seen: dict[str, str] = {}
+        for row in formal_queue:
+            op_id = str(row["operation_id"])
+            job_id = str(row["job_id"])
+            state = str(row["state"])
+            expires_at = row["claim_expires_at"]
+            created_at = float(row["created_at"] or 0)
+            updated_at = float(row["updated_at"] or 0)
+            if job_id in formal_jobs_seen and formal_jobs_seen[job_id] != op_id:
+                add("duplicate_formal_job_admission", "formal job_id bound to multiple operations", job_id=job_id)
+            formal_jobs_seen[job_id] = op_id
+            if state == "pending_authority" and created_at <= cutoff:
+                add("dangling_pre_reserved", f"formal operation stuck in pending_authority (operation_ref={_op_ref(op_id)})")
+            elif state in {"claiming", "collecting"} and (
+                (expires_at is not None and float(expires_at) <= current_time)
+                or updated_at <= cutoff
+            ):
+                add(
+                    "dangling_pre_reserved",
+                    f"formal operation lease expired in {_safe_state(state, KNOWN_FORMAL_STATES)} (operation_ref={_op_ref(op_id)})",
+                    job_id=job_id,
+                )
+            elif state == "execution_uncertain":
+                add("uncertain_formal_execution", "formal operation in execution_uncertain state", job_id=job_id)
 
-    formal_calls_count = Counter(str(_val(c, "job_id", 1)) for c in formal_calls)
-    for receipt in formal_receipts:
-        job_id = str(_val(receipt, "job_id", 0))
-        state = str(_val(receipt, "state", 6))
-        updated_at = float(_val(receipt, "updated_at", 7) or 0)
-        call_count = int(_val(receipt, "call_count", 5) or 0)
-        if state == "collecting" and updated_at <= cutoff:
-            add("dangling_pre_reserved", "formal accounting receipt stuck in collecting", job_id=job_id)
-        if call_count != formal_calls_count.get(job_id, 0):
-            add("formal_accounting_cardinality_mismatch", f"call_count={call_count} actual_calls={formal_calls_count.get(job_id, 0)}", job_id=job_id)
+        formal_calls_count = Counter(str(c["job_id"]) for c in formal_calls)
+        for receipt in formal_receipts:
+            job_id = str(receipt["job_id"])
+            state = str(receipt["state"])
+            updated_at = float(receipt["updated_at"] or 0)
+            call_count = int(receipt["call_count"] or 0)
+            if state == "collecting" and updated_at <= cutoff:
+                add("dangling_pre_reserved", "formal accounting receipt stuck in collecting", job_id=job_id)
+            if call_count != formal_calls_count.get(job_id, 0):
+                add("formal_accounting_cardinality_mismatch", f"call_count={call_count} actual_calls={formal_calls_count.get(job_id, 0)}", job_id=job_id)
 
-    for req in multi_requests:
-        if str(_val(req, "state", 3)) == "processing" and float(_val(req, "expires_at", 6) or 0) <= current_time:
-            add("dangling_processing_request", "legacy multi-angle request stuck in processing past expiry")
+        for req in multi_requests:
+            if str(req["state"]) == "processing" and float(req["expires_at"] or 0) <= current_time:
+                add("dangling_processing_request", "legacy multi-angle request stuck in processing past expiry")
 
     findings.sort(key=lambda f: (f.code, f.batch_id or "", f.job_id or "", f.mode or ""))
     truncated = len(findings) > limit
@@ -604,14 +725,16 @@ def verify_consistency(
         "status": "ok" if not findings else "inconsistent",
         "mode": "dry-run",
         "read_only": True,
+        "isolation": "REPEATABLE READ READ ONLY",
         "mutations_performed": 0,
         "sanitization": (
-            "Only pseudonymous batch_id/job_id/mode and difference codes are emitted; "
+            "Only allowlisted pseudonymous batch_id/job_id/mode/state and difference codes are emitted; "
             "caller/key hashes, owner tokens, questions, payloads and ledger receipts are excluded."
         ),
         "summary": {
             "batches_checked": len(batches),
             "in_flight_batches": in_flight,
+            "pending_terminal_sync": pending_terminal_sync,
             "unsettled_batches": unsettled_count,
             "finding_count": len(findings),
             "findings_by_code": dict(sorted(by_code.items())),

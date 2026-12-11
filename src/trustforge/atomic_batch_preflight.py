@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import os
 import re
 from typing import Any
 
@@ -68,7 +69,8 @@ SQL_TABLES = (
     "WHERE n.nspname = 'trustforge' AND c.relkind IN ('r', 'p')"
 )
 SQL_COLUMNS = (
-    "SELECT c.relname AS table_name, a.attname AS column_name "
+    "SELECT c.relname AS table_name, a.attname AS column_name, "
+    "pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type "
     "FROM pg_catalog.pg_class c "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
     "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
@@ -88,13 +90,17 @@ SQL_INDEXES = (
     "WHERE n.nspname = 'trustforge' AND ix.indisvalid "
     "GROUP BY t.relname, i.relname, ix.indisunique, ix.indisprimary"
 )
+# pg_trigger.tgtype bitmask: ROW=0x01, BEFORE=0x02, INSERT=0x04, DELETE=0x08,
+# UPDATE=0x10, TRUNCATE=0x20. Exact bitmask comparison avoids matching the
+# event name inside a trigger's identifier (e.g. *_no_update on BEFORE DELETE).
 SQL_TRIGGERS = (
     "SELECT c.relname AS table_name, tg.tgname AS trigger_name, "
-    "tg.tgenabled AS enabled, "
-    "pg_catalog.pg_get_triggerdef(tg.oid) AS trigger_def "
+    "tg.tgenabled AS enabled, tg.tgtype AS trigger_type, "
+    "p.proname AS function_name "
     "FROM pg_catalog.pg_trigger tg "
     "JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "JOIN pg_catalog.pg_proc p ON p.oid = tg.tgfoid "
     "WHERE n.nspname = 'trustforge' AND NOT tg.tgisinternal"
 )
 SQL_TABLE_PRIVILEGES = (
@@ -102,10 +108,37 @@ SQL_TABLE_PRIVILEGES = (
     "pg_catalog.has_table_privilege(current_user, c.oid, 'SELECT') AS can_select, "
     "pg_catalog.has_table_privilege(current_user, c.oid, 'INSERT') AS can_insert, "
     "pg_catalog.has_table_privilege(current_user, c.oid, 'UPDATE') AS can_update, "
-    "pg_catalog.has_table_privilege(current_user, c.oid, 'DELETE') AS can_delete "
+    "pg_catalog.has_table_privilege(current_user, c.oid, 'DELETE') AS can_delete, "
+    "pg_catalog.has_table_privilege(current_user, c.oid, 'TRUNCATE') AS can_truncate, "
+    "pg_catalog.has_table_privilege(current_user, c.oid, 'REFERENCES') AS can_references, "
+    "pg_catalog.has_table_privilege(current_user, c.oid, 'TRIGGER') AS can_trigger "
     "FROM pg_catalog.pg_class c "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
     "WHERE n.nspname = 'trustforge' AND c.relkind IN ('r', 'p')"
+)
+SQL_PUBLIC_TABLE_PRIVILEGES = (
+    "SELECT c.relname AS table_name, a.privilege_type AS privilege_type "
+    "FROM pg_catalog.pg_class c "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) AS a "
+    "WHERE n.nspname = 'trustforge' AND c.relkind IN ('r', 'p') "
+    "AND a.grantee = 0"
+)
+SQL_SEQUENCE_PRIVILEGES = (
+    "SELECT t.relname AS table_name, s.relname AS sequence_name, "
+    "pg_catalog.has_sequence_privilege(current_user, s.oid, 'USAGE') AS has_usage, "
+    "pg_catalog.has_sequence_privilege(current_user, s.oid, 'UPDATE') AS has_update, "
+    "pg_catalog.has_sequence_privilege('PUBLIC', s.oid, 'USAGE') AS public_usage "
+    "FROM pg_catalog.pg_class s "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = s.relnamespace "
+    "JOIN pg_catalog.pg_depend d ON d.objid = s.oid AND d.deptype IN ('i', 'a') "
+    "JOIN pg_catalog.pg_class t ON t.oid = d.refobjid "
+    "JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid "
+    "WHERE n.nspname = 'trustforge' AND s.relkind = 'S'"
+)
+SQL_TRANSACTION_STATE = (
+    "SELECT pg_catalog.current_setting('transaction_read_only') AS transaction_read_only, "
+    "pg_catalog.current_setting('transaction_isolation') AS transaction_isolation"
 )
 
 # (table, required columns, required unique column tuples, required non-unique
@@ -228,8 +261,16 @@ _PRIVILEGE_COLUMNS = {
     "INSERT": "can_insert",
     "UPDATE": "can_update",
     "DELETE": "can_delete",
+    "TRUNCATE": "can_truncate",
+    "REFERENCES": "can_references",
+    "TRIGGER": "can_trigger",
 }
-_READ_ONLY_START = re.compile(r"^\s*(SELECT\b|BEGIN\s+READ\s+ONLY\b|ROLLBACK\b|COMMIT\b)", re.IGNORECASE)
+_TRIGGER_EVENT_BITS = {"INSERT": 1 << 2, "DELETE": 1 << 3, "UPDATE": 1 << 4}
+_EXPECTED_PAYLOAD_TYPES = frozenset({"text", "jsonb", "json"})
+_READ_ONLY_START = re.compile(
+    r"^\s*(SELECT\b|BEGIN\s+ISOLATION\s+LEVEL\s+REPEATABLE\s+READ\s+READ\s+ONLY\b|ROLLBACK\b)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -264,6 +305,35 @@ def _execute_readonly(conn: Any, sql: str) -> list[Any]:
         close = getattr(cursor, "close", None)
         if callable(close):
             close()
+
+
+def begin_readonly_snapshot(conn: Any) -> None:
+    """Start a REPEATABLE READ READ ONLY snapshot, failing closed if impossible.
+
+    psycopg with ``autocommit=False`` automatically sends a read-write ``BEGIN``
+    before any statement, which turns a subsequent ``BEGIN ... READ ONLY`` into
+    a no-op warning. Real psycopg connections must therefore be ``autocommit``
+    and idle; already-open transactions are rejected rather than downgraded.
+    """
+    info = getattr(conn, "info", None)
+    if info is not None:
+        if not bool(getattr(conn, "autocommit", False)):
+            raise RuntimeError("read-only snapshot requires an autocommit connection")
+        if int(getattr(info, "transaction_status", 0)) != 0:  # 0 = TransactionStatus.IDLE
+            raise RuntimeError("connection is already inside a transaction")
+    elif getattr(conn, "_in_txn", False):
+        raise RuntimeError("connection is already inside a transaction")
+
+    _execute_readonly(conn, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    rows = _execute_readonly(conn, SQL_TRANSACTION_STATE)
+    if len(rows) != 1:
+        raise RuntimeError("cannot verify transaction read-only/isolation state")
+    read_only = str(_row_value(rows[0], "transaction_read_only", 0)).strip().lower()
+    isolation = re.sub(r"\s+", "", str(_row_value(rows[0], "transaction_isolation", 1))).lower()
+    if read_only != "on" or isolation != "repeatableread":
+        raise RuntimeError(
+            f"expected READ ONLY REPEATABLE READ transaction, got read_only={read_only!r} isolation={isolation!r}"
+        )
 
 
 def check_backend_environment(env: Mapping[str, str]) -> list[PreflightIssue]:
@@ -302,17 +372,35 @@ def check_connection_contract(env: Mapping[str, str]) -> list[PreflightIssue]:
     """Validate pg_connect env contract without ever exposing the password."""
     try:
         params = connection_params_from_env(
-            dbname=EXPECTED_DATABASE, user=EXPECTED_RUNTIME_USER,
+            dbname=EXPECTED_DATABASE, user=EXPECTED_RUNTIME_USER, env=env,
         )
     except RuntimeError as exc:
         return [PreflightIssue("pg_connect_invalid", "connection", str(exc))]
-    issues: list[PreflightIssue] = []
-    if params.get("dbname") != EXPECTED_DATABASE or params.get("user") != EXPECTED_RUNTIME_USER:
-        issues.append(PreflightIssue(
-            "pg_connect_identity_mismatch", "connection",
-            f"pg_connect must target dbname={EXPECTED_DATABASE} user={EXPECTED_RUNTIME_USER}",
-        ))
-    return issues
+    options = str(params.get("options", ""))
+    if (
+        params.get("dbname") != EXPECTED_DATABASE
+        or not params.get("host")
+        or "statement_timeout" not in options
+        or "lock_timeout" not in options
+    ):
+        return [PreflightIssue(
+            "pg_connect_contract_incomplete", "connection",
+            "pg_connect parameters must pin trustforge_db, host, and statement/lock timeouts",
+        )]
+    return []
+
+
+def connect_readonly_from_env(env: Mapping[str, str] | None = None) -> Any:
+    """Open an autocommit psycopg connection pinned to session read-only mode."""
+    import psycopg
+
+    params = connection_params_from_env(
+        dbname=EXPECTED_DATABASE, user=EXPECTED_RUNTIME_USER, env=env,
+    )
+    params["options"] = (
+        params.get("options", "") + " -c default_transaction_read_only=on"
+    ).strip()
+    return psycopg.connect(**params, autocommit=True)
 
 
 def check_database_identity(
@@ -395,10 +483,12 @@ def check_schema_readiness(conn: Any) -> list[PreflightIssue]:
         for row in _execute_readonly(conn, SQL_TABLES)
     }
     columns: dict[str, set[str]] = {}
+    column_types: dict[tuple[str, str], str] = {}
     for row in _execute_readonly(conn, SQL_COLUMNS):
-        columns.setdefault(str(_row_value(row, "table_name", 0)), set()).add(
-            str(_row_value(row, "column_name", 1))
-        )
+        table_name = str(_row_value(row, "table_name", 0))
+        col_name = str(_row_value(row, "column_name", 1))
+        columns.setdefault(table_name, set()).add(col_name)
+        column_types[(table_name, col_name)] = str(_row_value(row, "data_type", 2))
     unique_keys: dict[str, set[tuple[str, ...]]] = {}
     indexes: dict[str, set[tuple[str, ...]]] = {}
     for row in _execute_readonly(conn, SQL_INDEXES):
@@ -452,6 +542,48 @@ def check_schema_readiness(conn: Any) -> list[PreflightIssue]:
                 "insufficient_table_privilege", "privileges",
                 f"runtime role lacks {', '.join(missing_privs)} on {SCHEMA}.{table}",
             ))
+        excess_privs = [
+            priv for priv in _PRIVILEGE_COLUMNS
+            if priv not in required_privs and granted.get(priv, False)
+        ]
+        if excess_privs:
+            issues.append(PreflightIssue(
+                "excessive_table_privilege", "privileges",
+                f"runtime role has over-broad {', '.join(excess_privs)} on {SCHEMA}.{table} "
+                f"(contract allows only {', '.join(required_privs)})",
+            ))
+
+    payload_type = column_types.get(("atomic_batches", "payload_json"))
+    if "atomic_batches" in tables and payload_type is not None and payload_type not in _EXPECTED_PAYLOAD_TYPES:
+        issues.append(PreflightIssue(
+            "invalid_column_type", "schema",
+            f"{SCHEMA}.atomic_batches.payload_json must be text or jsonb, got {payload_type!r}",
+        ))
+
+    public_grants: dict[str, set[str]] = {}
+    for row in _execute_readonly(conn, SQL_PUBLIC_TABLE_PRIVILEGES):
+        public_grants.setdefault(str(_row_value(row, "table_name", 0)), set()).add(
+            str(_row_value(row, "privilege_type", 1))
+        )
+    for table, privs in sorted(public_grants.items()):
+        issues.append(PreflightIssue(
+            "public_table_privilege", "privileges",
+            f"PUBLIC holds {', '.join(sorted(privs))} on {SCHEMA}.{table}; revoke all PUBLIC grants",
+        ))
+
+    for row in _execute_readonly(conn, SQL_SEQUENCE_PRIVILEGES):
+        table = str(_row_value(row, "table_name", 0))
+        seq = str(_row_value(row, "sequence_name", 1))
+        if not bool(_row_value(row, "has_usage", 2)):
+            issues.append(PreflightIssue(
+                "missing_sequence_usage", "privileges",
+                f"runtime role lacks USAGE on identity sequence {SCHEMA}.{seq} (table {table})",
+            ))
+        if bool(_row_value(row, "has_update", 3)) or bool(_row_value(row, "public_usage", 4)):
+            issues.append(PreflightIssue(
+                "excessive_sequence_privilege", "privileges",
+                f"identity sequence {SCHEMA}.{seq} must not grant UPDATE/setval to runtime or USAGE to PUBLIC",
+            ))
 
     for table, trigger_name, event, function_name in REQUIRED_APPEND_ONLY_TRIGGERS:
         trigger = triggers.get((table, trigger_name))
@@ -462,11 +594,22 @@ def check_schema_readiness(conn: Any) -> list[PreflightIssue]:
             ))
             continue
         enabled = str(_row_value(trigger, "enabled", 2))
-        trigger_def = str(_row_value(trigger, "trigger_def", 3))
-        if enabled not in {"O", "A"} or event not in trigger_def.upper() or function_name not in trigger_def:
+        tgtype = int(_row_value(trigger, "trigger_type", 3))
+        bound_function = str(_row_value(trigger, "function_name", 4))
+        event_bit = _TRIGGER_EVENT_BITS[event]
+        # Must be enabled, FOR EACH ROW (0x01) BEFORE (0x02), exactly one DML
+        # event matching the contract (0x04/0x08/0x10, no TRUNCATE 0x20), and
+        # bound to the exact reject_*_mutation function.
+        if (
+            enabled not in {"O", "A"}
+            or (tgtype & 0x03) != 0x03
+            or (tgtype & 0x3C) != event_bit
+            or bound_function != function_name
+        ):
             issues.append(PreflightIssue(
                 "invalid_append_only_trigger", "triggers",
-                f"trigger {trigger_name} on {SCHEMA}.{table} is disabled or does not enforce {function_name} on {event}",
+                f"trigger {trigger_name} on {SCHEMA}.{table} must be enabled BEFORE {event} "
+                f"FOR EACH ROW executing {function_name}",
             ))
     return issues
 
@@ -483,8 +626,6 @@ def run_preflight(
     ``infrastructure_ready`` only means the runtime may start against Cloud SQL;
     it never authorizes enabling ``TRUSTFORGE_ATOMIC_BATCH_EXCLUSIVE``.
     """
-    import os
-
     active_env = os.environ if env is None else env
     issues = check_backend_environment(active_env)
     feature_enabled = active_env.get("TRUSTFORGE_ATOMIC_BATCH_EXCLUSIVE", "").strip() == "1"
@@ -492,10 +633,7 @@ def run_preflight(
     if conn is None and not any(i.check in {"environment", "connection"} for i in issues):
         if connect_factory is None:
             issues.extend(check_connection_contract(active_env))
-            from .pg_connect import connect_from_env
-            connect_factory = lambda: connect_from_env(  # noqa: E731
-                dbname=EXPECTED_DATABASE, user=expected_user,
-            )
+            connect_factory = lambda: connect_readonly_from_env(active_env)  # noqa: E731
         if not issues:
             try:
                 conn = connect_factory()
@@ -508,14 +646,18 @@ def run_preflight(
     if conn is not None and not any(i.check in {"environment", "connection"} for i in issues):
         in_txn = False
         try:
-            _execute_readonly(conn, "BEGIN READ ONLY")
+            begin_readonly_snapshot(conn)
             in_txn = True
             issues.extend(check_database_identity(conn, expected_user=expected_user))
             issues.extend(check_schema_readiness(conn))
         except Exception as exc:  # noqa: BLE001 - fail-closed without leaking DSN/secrets
             issues.append(PreflightIssue(
                 "preflight_query_failed", "schema",
-                f"read-only catalog inspection failed ({type(exc).__name__})",
+                f"read-only catalog inspection failed ({type(exc).__name__}: {exc})"
+                if isinstance(exc, RuntimeError) and str(exc).startswith(
+                    ("read-only snapshot", "connection is already", "expected READ ONLY", "cannot verify")
+                )
+                else f"read-only catalog inspection failed ({type(exc).__name__})",
             ))
         finally:
             if in_txn:
@@ -548,6 +690,8 @@ def run_preflight(
             "expected_runtime_user": expected_user,
             "tables_verified": len(_TABLE_SPECS),
             "append_only_triggers_verified": len(REQUIRED_APPEND_ONLY_TRIGGERS),
+            "atomic_batches_payload_json_accepted_types": sorted(_EXPECTED_PAYLOAD_TYPES),
+            "isolation": "REPEATABLE READ READ ONLY",
             "read_only": True,
         },
         "failure_count": len(deduped),
@@ -560,9 +704,11 @@ __all__ = [
     "EXPECTED_RUNTIME_USER",
     "PreflightIssue",
     "REQUIRED_POSTGRES_BACKENDS",
+    "begin_readonly_snapshot",
     "check_backend_environment",
     "check_connection_contract",
     "check_database_identity",
     "check_schema_readiness",
+    "connect_readonly_from_env",
     "run_preflight",
 ]

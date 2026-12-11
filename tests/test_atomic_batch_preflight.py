@@ -18,7 +18,11 @@ def _healthy_catalog() -> dict:
     for table, cols, uniques, non_uniques, privs in preflight._TABLE_SPECS:
         tables.append({"table_name": table, "owner_name": "trustforge_owner_role"})
         for col in cols:
-            columns.append({"table_name": table, "column_name": col})
+            columns.append({
+                "table_name": table,
+                "column_name": col,
+                "data_type": "jsonb" if (table, col) == ("atomic_batches", "payload_json") else "text",
+            })
         for key in uniques:
             indexes.append({
                 "table_name": table,
@@ -41,20 +45,29 @@ def _healthy_catalog() -> dict:
             "can_insert": "INSERT" in privs,
             "can_update": "UPDATE" in privs,
             "can_delete": "DELETE" in privs,
+            "can_truncate": "TRUNCATE" in privs,
+            "can_references": "REFERENCES" in privs,
+            "can_trigger": "TRIGGER" in privs,
         })
     triggers = [
         {
             "table_name": table,
             "trigger_name": trigger,
             "enabled": "O",
-            "trigger_def": (
-                f"CREATE TRIGGER {trigger} BEFORE {event} ON trustforge.{table} "
-                f"FOR EACH ROW EXECUTE FUNCTION trustforge.{func}()"
-            ),
+            "trigger_type": 0x03 | preflight._TRIGGER_EVENT_BITS[event],
+            "function_name": func,
         }
         for table, trigger, event, func in preflight.REQUIRED_APPEND_ONLY_TRIGGERS
     ]
     return {
+        "public_privileges": [],
+        "sequences": [{
+            "table_name": "cost_ledger",
+            "sequence_name": "cost_ledger_sequence_seq",
+            "has_usage": True,
+            "has_update": False,
+            "public_usage": False,
+        }],
         "identity": [{
             "database_name": "trustforge_db",
             "current_user_name": "trustforge_app",
@@ -99,7 +112,12 @@ class _FakeCursor:
             self._rows = []
             return
         self.description = [("col",)]
-        if sql == preflight.SQL_IDENTITY:
+        if sql == preflight.SQL_TRANSACTION_STATE:
+            self._rows = [{
+                "transaction_read_only": self._conn.tx_read_only,
+                "transaction_isolation": self._conn.tx_isolation,
+            }]
+        elif sql == preflight.SQL_IDENTITY:
             self._rows = copy.deepcopy(self._conn.catalog["identity"])
         elif sql == preflight.SQL_ROLE_ATTRIBUTES:
             self._rows = copy.deepcopy(self._conn.catalog["role"])
@@ -115,6 +133,10 @@ class _FakeCursor:
             self._rows = copy.deepcopy(self._conn.catalog["triggers"])
         elif sql == preflight.SQL_TABLE_PRIVILEGES:
             self._rows = copy.deepcopy(self._conn.catalog["privileges"])
+        elif sql == preflight.SQL_PUBLIC_TABLE_PRIVILEGES:
+            self._rows = copy.deepcopy(self._conn.catalog["public_privileges"])
+        elif sql == preflight.SQL_SEQUENCE_PRIVILEGES:
+            self._rows = copy.deepcopy(self._conn.catalog["sequences"])
         else:
             raise AssertionError(f"unexpected SQL in preflight: {sql}")
 
@@ -130,6 +152,8 @@ class _FakePgConnection:
         self.catalog = catalog
         self.executed: list[str] = []
         self.closed = False
+        self.tx_read_only = "on"
+        self.tx_isolation = "repeatable read"
 
     def cursor(self) -> _FakeCursor:
         return _FakeCursor(self)
@@ -273,7 +297,7 @@ def test_append_only_trigger_enforced(pg_env, mutation):
     elif mutation == "disabled":
         next(t for t in catalog["triggers"] if t["trigger_name"] == "trust_features_no_delete")["enabled"] = "D"
     else:
-        next(t for t in catalog["triggers"] if t["trigger_name"] == "analysis_lineage_no_delete")["trigger_def"] = "EXECUTE FUNCTION trustforge.other()"
+        next(t for t in catalog["triggers"] if t["trigger_name"] == "analysis_lineage_no_delete")["function_name"] = "other"
     report = preflight.run_preflight(env=pg_env, conn=_FakePgConnection(catalog))
     codes = {f["code"] for f in report["failures"]}
     assert codes & {"missing_append_only_trigger", "invalid_append_only_trigger"}
@@ -305,6 +329,7 @@ def test_cli_exit_codes_and_exclusive_expectation(pg_env, capsys):
     assert cli.main([], connect_factory=lambda: conn, env=pg_env) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["infrastructure_ready"] is True
+    assert payload["gate_passed"] is True
     assert payload["cutover_authorized"] is False
 
     assert cli.main(["--expect-no-exclusive"], connect_factory=lambda: conn, env=pg_env) == 0
@@ -312,10 +337,141 @@ def test_cli_exit_codes_and_exclusive_expectation(pg_env, capsys):
 
     pg_env["TRUSTFORGE_ATOMIC_BATCH_EXCLUSIVE"] = "1"
     assert cli.main(["--expect-no-exclusive"], connect_factory=lambda: conn, env=pg_env) == 1
-    assert json.loads(capsys.readouterr().out)["status"] == "error"
+    mismatch = json.loads(capsys.readouterr().out)
+    assert mismatch["status"] == "error"
+    assert mismatch["infrastructure_ready"] is True
+    assert mismatch["gate_passed"] is False
     assert cli.main(["--expect-exclusive"], connect_factory=lambda: conn, env=pg_env) == 0
-    capsys.readouterr()
+    assert json.loads(capsys.readouterr().out)["gate_passed"] is True
 
     pg_env["ANALYSIS_BACKEND"] = "sqlite"
     assert cli.main([], connect_factory=lambda: conn, env=pg_env) == 1
-    assert json.loads(capsys.readouterr().out)["infrastructure_ready"] is False
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["infrastructure_ready"] is False
+    assert failed["gate_passed"] is False
+
+
+@pytest.mark.parametrize("event_bit", [1 << 3, (1 << 2) | (1 << 4), 1 << 2])
+def test_trigger_named_no_update_but_wrong_tgtype_fails_closed(pg_env, event_bit):
+    catalog = _healthy_catalog()
+    # Name still contains "update", but actual tgtype is BEFORE DELETE (or multi-event / INSERT).
+    next(t for t in catalog["triggers"] if t["trigger_name"] == "analysis_lineage_no_update")["trigger_type"] = 0x03 | event_bit
+    report = preflight.run_preflight(env=pg_env, conn=_FakePgConnection(catalog))
+    assert "invalid_append_only_trigger" in {f["code"] for f in report["failures"]}
+
+
+def test_trigger_missing_before_or_row_bit_fails_closed(pg_env):
+    catalog = _healthy_catalog()
+    next(t for t in catalog["triggers"] if t["trigger_name"] == "trust_features_no_update")["trigger_type"] = 0x01 | (1 << 4)
+    report = preflight.run_preflight(env=pg_env, conn=_FakePgConnection(catalog))
+    assert "invalid_append_only_trigger" in {f["code"] for f in report["failures"]}
+
+
+@pytest.mark.parametrize(
+    ("table", "flag"),
+    [
+        ("cost_ledger", "can_delete"),
+        ("cost_ledger", "can_update"),
+        ("atomic_jobs", "can_delete"),
+        ("atomic_budget", "can_truncate"),
+        ("analysis_jobs", "can_truncate"),
+        ("analysis_jobs", "can_references"),
+        ("analysis_jobs", "can_trigger"),
+    ],
+)
+def test_over_broad_table_privileges_fail_closed(pg_env, table, flag):
+    catalog = _healthy_catalog()
+    next(p for p in catalog["privileges"] if p["table_name"] == table)[flag] = True
+    report = preflight.run_preflight(env=pg_env, conn=_FakePgConnection(catalog))
+    assert "excessive_table_privilege" in {f["code"] for f in report["failures"]}
+
+
+def test_public_table_privileges_fail_closed(pg_env):
+    catalog = _healthy_catalog()
+    catalog["public_privileges"] = [{"table_name": "cost_ledger", "privilege_type": "SELECT"}]
+    report = preflight.run_preflight(env=pg_env, conn=_FakePgConnection(catalog))
+    assert "public_table_privilege" in {f["code"] for f in report["failures"]}
+
+
+def test_identity_sequence_usage_and_excess_fail_closed(pg_env):
+    catalog = _healthy_catalog()
+    catalog["sequences"][0]["has_usage"] = False
+    report = preflight.run_preflight(env=pg_env, conn=_FakePgConnection(catalog))
+    assert "missing_sequence_usage" in {f["code"] for f in report["failures"]}
+
+    catalog = _healthy_catalog()
+    catalog["sequences"][0]["has_update"] = True
+    catalog["sequences"][0]["public_usage"] = True
+    report = preflight.run_preflight(env=pg_env, conn=_FakePgConnection(catalog))
+    assert "excessive_sequence_privilege" in {f["code"] for f in report["failures"]}
+
+
+def test_invalid_payload_json_column_type_fails_closed(pg_env):
+    catalog = _healthy_catalog()
+    next(
+        c for c in catalog["columns"]
+        if c["table_name"] == "atomic_batches" and c["column_name"] == "payload_json"
+    )["data_type"] = "integer"
+    report = preflight.run_preflight(env=pg_env, conn=_FakePgConnection(catalog))
+    assert "invalid_column_type" in {f["code"] for f in report["failures"]}
+
+
+def test_non_autocommit_in_transaction_or_read_write_conn_fails_closed(pg_env):
+    class _Info:
+        def __init__(self, status):
+            self.transaction_status = status
+
+    non_autocommit = _FakePgConnection(_healthy_catalog())
+    non_autocommit.autocommit = False
+    non_autocommit.info = _Info(0)
+    report = preflight.run_preflight(env=pg_env, conn=non_autocommit)
+    assert report["infrastructure_ready"] is False
+    assert "autocommit" in report["failures"][0]["message"]
+
+    in_txn = _FakePgConnection(_healthy_catalog())
+    in_txn.autocommit = True
+    in_txn.info = _Info(2)  # INTRANS
+    report = preflight.run_preflight(env=pg_env, conn=in_txn)
+    assert report["infrastructure_ready"] is False
+    assert "already inside a transaction" in report["failures"][0]["message"]
+
+    read_write = _FakePgConnection(_healthy_catalog())
+    read_write.tx_read_only = "off"
+    report = preflight.run_preflight(env=pg_env, conn=read_write)
+    assert report["infrastructure_ready"] is False
+    assert "READ ONLY" in report["failures"][0]["message"]
+
+    wrong_iso = _FakePgConnection(_healthy_catalog())
+    wrong_iso.tx_isolation = "read committed"
+    report = preflight.run_preflight(env=pg_env, conn=wrong_iso)
+    assert report["infrastructure_ready"] is False
+
+
+def test_check_connection_contract_uses_explicit_env(tmp_path):
+    pw = tmp_path / "pw"
+    pw.write_text("secret\n", encoding="utf-8")
+    good_env = {
+        "TRUSTFORGE_DATABASE_HOST": "cloudsql.internal",
+        "TRUSTFORGE_DATABASE_PASSWORD_FILE": str(pw),
+    }
+    assert preflight.check_connection_contract(good_env) == []
+    assert preflight.check_connection_contract({})[0].code == "pg_connect_invalid"
+
+
+def test_connect_readonly_from_env_sets_autocommit_and_readonly_option(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+
+    pw = tmp_path / "pw"
+    pw.write_text("secret\n", encoding="utf-8")
+    captured = {}
+    fake = ModuleType("psycopg")
+    fake.connect = lambda **kwargs: captured.update(kwargs) or object()
+    monkeypatch.setitem(sys.modules, "psycopg", fake)
+    preflight.connect_readonly_from_env({
+        "TRUSTFORGE_DATABASE_HOST": "cloudsql.internal",
+        "TRUSTFORGE_DATABASE_PASSWORD_FILE": str(pw),
+    })
+    assert captured["autocommit"] is True
+    assert captured["user"] == "trustforge_app"
+    assert "-c default_transaction_read_only=on" in captured["options"]

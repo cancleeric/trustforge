@@ -80,7 +80,14 @@ class _SqlitePgCursor:
             self.description = [("c",)]
             self._rows = []
             return
-        translated = sql.replace("%s", "?")
+        if sql == preflight.SQL_TRANSACTION_STATE:
+            self.description = [("c",)]
+            self._rows = [("on", "repeatable read")]
+            return
+        translated = sql.replace("%s", "?").replace(
+            "payload_json::jsonb ->> 'snapshot_id'",
+            "json_extract(payload_json, '$.snapshot_id')",
+        )
         cur = self._conn._db.execute(translated, tuple(params))
         self.description = cur.description
         self._rows = cur.fetchall()
@@ -258,7 +265,7 @@ def test_projection_owner_mismatch_and_queue_residue_fail(pg):
     )
     pg._db.execute(
         "INSERT INTO trustforge.analysis_atomic_projection_queue(batch_id,locale,state,updated_at) VALUES(?,?,?,?)",
-        (BATCH_ID, "zh-Hant", "admitted", NOW - 100),
+        (BATCH_ID, "zh-Hant", "admitted", NOW - 3600),
     )
     report = verify_consistency(pg, now=NOW)
     assert "projection_owner_residue" in _codes(report)
@@ -266,9 +273,13 @@ def test_projection_owner_mismatch_and_queue_residue_fail(pg):
 
 
 def test_batch_and_snapshot_filters(pg):
-    assert verify_consistency(pg, batch_ids=["ma-missing"], now=NOW)["status"] == "ok"
+    missing_batch = verify_consistency(pg, batch_ids=["ma-missing"], now=NOW)
+    assert missing_batch["status"] == "inconsistent"
+    assert "batch_not_found" in _codes(missing_batch)
     assert verify_consistency(pg, snapshot_ids=[SNAPSHOT_ID], now=NOW)["status"] == "ok"
     missing_snap = verify_consistency(pg, snapshot_ids=["snap-other"], now=NOW)
+    assert missing_snap["status"] == "inconsistent"
+    assert "snapshot_not_found" in _codes(missing_snap)
     assert missing_snap["summary"]["batches_checked"] == 0
 
 
@@ -321,3 +332,236 @@ def test_decimal_batch_cost_sums_exactly(pg):
     # 0.1 + 0.2 style float drift must never produce false positives.
     assert Decimal("0.10") * 5 == Decimal("0.50")
     assert verify_consistency(pg, now=NOW)["status"] == "ok"
+
+
+def test_snapshot_filter_with_zero_projection_jobs_reports_missing_job(pg):
+    pg._db.execute("DELETE FROM trustforge.analysis_jobs WHERE atomic_batch_id=?", (BATCH_ID,))
+    report = verify_consistency(pg, snapshot_ids=[SNAPSHOT_ID], now=NOW)
+    assert report["status"] == "inconsistent"
+    assert "projection_missing_job" in _codes(report)
+
+
+def test_scoped_check_skips_global_scans_and_filters_child_tables(pg):
+    pg._db.execute(
+        "INSERT INTO trustforge.formal_analysis_projection_queue VALUES(?,?,?,?,?,?,?,?,?)",
+        ("op_" + "2" * 32, "unrelated-formal-job", "ns", "a" * 64, "pending_authority", None, None, NOW - 9000, NOW - 9000),
+    )
+    pg._db.execute(
+        "INSERT INTO trustforge.analysis_multi_angle_requests VALUES(?,?,?,?,?,?,?,?,?,?)",
+        ("1" * 64, "2" * 64, "3" * 64, "req-old", "processing", None, None, NOW - 9000, NOW - 9000, NOW - 10),
+    )
+    assert verify_consistency(pg, now=NOW)["status"] == "inconsistent"
+    pg.executed.clear()
+    scoped = verify_consistency(pg, batch_ids=[BATCH_ID], now=NOW)
+    assert scoped["status"] == "ok"
+    for select_sql in pg.executed:
+        if "FROM trustforge.analysis_results" in select_sql:
+            assert "WHERE snapshot_id IN" in select_sql
+        if "FROM trustforge.analysis_dead_letters" in select_sql:
+            assert "WHERE job_id IN" in select_sql
+    assert not any("formal_analysis_" in s or "analysis_multi_angle_requests" in s for s in pg.executed)
+
+
+def test_projection_ahead_of_authority_respects_stale_grace(pg):
+    pg._db.execute("UPDATE trustforge.atomic_jobs SET state='claimed' WHERE mode='risk'")
+    pg._db.execute("UPDATE trustforge.analysis_jobs SET updated_at=? WHERE mode='risk'", (NOW - 5,))
+    fresh = verify_consistency(pg, now=NOW)
+    assert "projection_state_divergence" not in _codes(fresh)
+    assert fresh["summary"]["pending_terminal_sync"] == 1
+
+    pg._db.execute("UPDATE trustforge.analysis_jobs SET updated_at=? WHERE mode='risk'", (NOW - 3600,))
+    stale = verify_consistency(pg, now=NOW)
+    assert "projection_state_divergence" in _codes(stale)
+
+
+def test_authority_terminal_ahead_of_projection_alerts_immediately(pg):
+    pg._db.execute("UPDATE trustforge.analysis_jobs SET state='queued', updated_at=? WHERE mode='news'", (NOW - 1,))
+    report = verify_consistency(pg, now=NOW)
+    assert "projection_state_divergence" in _codes(report)
+
+
+def test_fresh_queue_residue_within_grace_is_not_flagged(pg):
+    pg._db.execute(
+        "INSERT INTO trustforge.analysis_atomic_projection_queue(batch_id,locale,state,updated_at) VALUES(?,?,?,?)",
+        (BATCH_ID, "zh-Hant", "admitted", NOW - 5),
+    )
+    assert "projection_queue_residue" not in _codes(verify_consistency(pg, now=NOW))
+
+
+def test_multi_angle_result_prevents_stale_synthesis_claim_false_positive(pg):
+    pg._db.execute(
+        "UPDATE trustforge.atomic_synthesis_claims SET state='claimed', claimed_at=? WHERE batch_id=?",
+        (NOW - 7200, BATCH_ID),
+    )
+    assert "stale_synthesis_claim" not in _codes(verify_consistency(pg, now=NOW))
+    pg._db.execute("DELETE FROM trustforge.analysis_results WHERE mode='multi_angle'")
+    assert "stale_synthesis_claim" in _codes(verify_consistency(pg, now=NOW))
+
+
+def test_failed_settled_batch_with_stale_owners_flags_residue(pg):
+    pg._db.execute("UPDATE trustforge.atomic_jobs SET state='failed'")
+    pg._db.execute("UPDATE trustforge.atomic_job_outcomes SET state='failed'")
+    pg._db.execute("UPDATE trustforge.atomic_settlements SET synthesis_claimed=0")
+    pg._db.execute("DELETE FROM trustforge.atomic_synthesis_claims")
+    pg._db.execute("DELETE FROM trustforge.analysis_results WHERE mode='multi_angle'")
+    pg._db.execute(
+        "INSERT INTO trustforge.analysis_atomic_owners VALUES(?,?,?,?,?)",
+        (_job_id(BATCH_ID, "risk"), BATCH_ID, "risk", "owner-secret-risk", NOW - 3600),
+    )
+    report = verify_consistency(pg, now=NOW)
+    assert "projection_owner_residue" in _codes(report)
+
+
+def test_empty_db_and_absent_daily_budget_with_zero_expected_pass(pg):
+    empty = _SqlitePgConnection()
+    assert verify_consistency(empty, now=NOW)["status"] == "ok"
+    empty._db.close()
+
+    pg._db.execute("DELETE FROM trustforge.atomic_budget WHERE day=?", (DAY,))
+    assert "missing_daily_budget" not in _codes(verify_consistency(pg, now=NOW))
+    pg._db.execute(
+        "INSERT INTO trustforge.atomic_batches VALUES(?,?,?)",
+        ("ma-" + "7" * 24, FINGERPRINT, json.dumps({
+            "coin": "BTC", "snapshot_id": "snap-x", "day": DAY,
+            "config_version": "v1", "batch_cost_usd": "0.50", "created_at": NOW - 10,
+        })),
+    )
+    assert "missing_daily_budget" in _codes(verify_consistency(pg, now=NOW))
+
+
+def test_jsonb_dict_payload_and_budget_conservation(pg):
+    row = pg._db.execute("SELECT payload_json FROM trustforge.atomic_batches WHERE batch_id=?", (BATCH_ID,)).fetchone()
+    payload_dict = json.loads(row[0])
+
+    class _JsonbCursor(_SqlitePgCursor):
+        def fetchall(self):
+            rows = super().fetchall()
+            if getattr(self, "_is_batches", False):
+                return [
+                    dict(r, payload_json=payload_dict) if isinstance(r, dict)
+                    else (r[0], r[1], payload_dict)
+                    for r in rows
+                ]
+            return rows
+
+    original_execute = _JsonbCursor.execute
+
+    def _tracking_execute(self, sql, params=()):
+        self._is_batches = sql.startswith("SELECT batch_id, fingerprint, payload_json FROM trustforge.atomic_batches")
+        original_execute(self, sql, params)
+
+    _JsonbCursor.execute = _tracking_execute
+    original_cursor = pg.cursor
+    pg.cursor = lambda: _JsonbCursor(pg)
+    try:
+        assert verify_consistency(pg, now=NOW, daily_budget_usd=Decimal("10.00"))["status"] == "ok"
+        violation = verify_consistency(pg, now=NOW, daily_budget_usd=Decimal("9.89"))
+        assert "budget_conservation_violation" in _codes(violation)
+    finally:
+        pg.cursor = original_cursor
+
+
+def test_forged_multi_angle_mode_receipt_rejected(pg):
+    forged_job = _job_id(BATCH_ID, "multi_angle")
+    pg._db.execute(
+        "UPDATE trustforge.atomic_call_costs SET job_id=?, mode='multi_angle' WHERE job_id=? AND slot='claim_extraction'",
+        (forged_job, _job_id(BATCH_ID, "risk")),
+    )
+    report = verify_consistency(pg, now=NOW)
+    assert "call_receipt_identity_mismatch" in _codes(report)
+
+
+def test_sqlstate_error_classification_distinguishes_column_from_table(pg):
+    class _Diag:
+        table_name = "atomic_jobs"
+        column_name = "atomic_batch_id"
+
+    class _PgError(Exception):
+        def __init__(self, sqlstate):
+            super().__init__("db error")
+            self.sqlstate = sqlstate
+            self.diag = _Diag()
+
+    class _ErrCursor:
+        def __init__(self, sqlstate):
+            self.sqlstate = sqlstate
+            self._inner = _SqlitePgCursor(pg)
+            self.description = None
+
+        def execute(self, sql, params=()):
+            if sql.startswith("SELECT batch_id, fingerprint, payload_json FROM trustforge.atomic_batches"):
+                raise _PgError(self.sqlstate)
+            self._inner.execute(sql, params)
+            self.description = self._inner.description
+
+        def fetchall(self):
+            return self._inner.fetchall()
+
+        def close(self):
+            self._inner.close()
+
+    pg.cursor = lambda: _ErrCursor("42703")
+    with pytest.raises(ConsistencySchemaError, match="missing required column atomic_batch_id"):
+        verify_consistency(pg, now=NOW)
+
+    pg.cursor = lambda: _ErrCursor("42P01")
+    with pytest.raises(ConsistencySchemaError, match="missing required table trustforge.atomic_jobs"):
+        verify_consistency(pg, now=NOW)
+
+
+def test_mutually_exclusive_filters_and_cli_validation(pg, capsys):
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        verify_consistency(pg, batch_ids=[BATCH_ID], snapshot_ids=[SNAPSHOT_ID], now=NOW)
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--batch-id", BATCH_ID, "--snapshot-id", SNAPSHOT_ID], connect_factory=lambda: pg)
+    assert exc_info.value.code == 2
+    capsys.readouterr()
+    assert cli.main(["--daily-budget-usd", "not-a-number"], connect_factory=lambda: pg) == 2
+    capsys.readouterr()
+
+
+def test_run_analysis_flow_reconcile_once_invokes_recovery(monkeypatch, capsys):
+    from scripts import run_analysis_flow
+
+    calls = []
+
+    class _Flow:
+        def __init__(self, *args, **kwargs):
+            calls.append("init")
+
+        def start(self):
+            calls.append("start")
+
+        def reconcile_runtime(self):
+            calls.append("reconcile_runtime")
+            return {"atomic_projections": 1}
+
+        def adopt_pending(self):
+            calls.append("adopt_pending")
+
+        def reap_stale_running(self):
+            calls.append("reap_stale_running")
+
+        def adopt_due_retries(self):
+            calls.append("adopt_due_retries")
+
+        def join(self):
+            calls.append("join")
+
+        def stop(self):
+            calls.append("stop")
+
+        def enqueue_matrix(self, *_args):
+            raise AssertionError("reconcile-once must not enqueue scheduled matrices")
+
+    monkeypatch.setattr(run_analysis_flow, "AnalysisFlow", _Flow)
+    monkeypatch.delenv("TRUSTFORGE_SHARED_ANALYSIS_DB_PATH", raising=False)
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_RUN_SQLITE_PATH", raising=False)
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_RUN_DYNAMODB_TABLE", raising=False)
+    monkeypatch.setattr("sys.argv", ["run_analysis_flow.py", "--reconcile-once"])
+    assert run_analysis_flow.main() == 0
+    assert calls == [
+        "init", "start", "reconcile_runtime", "adopt_pending",
+        "reap_stale_running", "adopt_due_retries", "join", "stop",
+    ]
+    assert "reconcile-once complete" in capsys.readouterr().out

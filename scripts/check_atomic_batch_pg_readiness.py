@@ -24,10 +24,7 @@ SRC_ROOT = ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from trustforge.atomic_batch_preflight import (  # noqa: E402
-    EXPECTED_RUNTIME_USER,
-    run_preflight,
-)
+from trustforge.atomic_batch_preflight import run_preflight  # noqa: E402
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -36,11 +33,6 @@ def _parser() -> argparse.ArgumentParser:
             "Verify Cloud Run -> Cloud SQL PostgreSQL readiness for atomic batch "
             "(read-only; never enables cutover)."
         )
-    )
-    parser.add_argument(
-        "--expected-user",
-        default=EXPECTED_RUNTIME_USER,
-        help=f"expected non-owner runtime role (default: {EXPECTED_RUNTIME_USER})",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -62,7 +54,6 @@ def main(argv: list[str] | None = None, *, connect_factory=None, env=None) -> in
     report: dict[str, Any] = run_preflight(
         env=active_env,
         connect_factory=connect_factory,
-        expected_user=args.expected_user,
     )
     flag_ok = True
     if args.expect_exclusive and not report["feature_enabled"]:
@@ -79,11 +70,12 @@ def main(argv: list[str] | None = None, *, connect_factory=None, env=None) -> in
             "check": "feature_flag",
             "message": "TRUSTFORGE_ATOMIC_BATCH_EXCLUSIVE must remain unset/0 before authorized cutover",
         })
-    if not flag_ok:
-        report["status"] = "error"
-        report["failure_count"] = len(report["failures"])
+    gate_passed = bool(report["infrastructure_ready"] and flag_ok)
+    report["gate_passed"] = gate_passed
+    report["status"] = "ok" if gate_passed else "error"
+    report["failure_count"] = len(report["failures"])
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
-    return 0 if report["infrastructure_ready"] and flag_ok else 1
+    return 0 if gate_passed else 1
 
 
 if __name__ == "__main__":

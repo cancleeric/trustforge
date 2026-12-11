@@ -38,8 +38,10 @@
 
 ## 2. 前置 Preflight — PostgreSQL 耐久性與權威就緒（Gap 1）
 
-在受控部署環境（或掛載相同 Cloud SQL 連線與 secret 的臨時 Cloud Run Job）執行，**全部為唯讀 SQL**
-（`BEGIN READ ONLY` + catalog `SELECT`，不建表、不改資料）：
+在受控部署環境（或掛載相同 Cloud SQL 連線與 secret 的臨時 Cloud Run Job）執行，**全部為唯讀 SQL**：
+連線固定使用 `autocommit=True`＋`-c default_transaction_read_only=on`，開啟
+`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` 後先以 `current_setting('transaction_read_only')`
+與 `transaction_isolation` 確認確為 `on`／`repeatable read`，再執行 catalog `SELECT`（不建表、不改資料）：
 
 ```bash
 python3 scripts/check_atomic_batch_pg_readiness.py --expect-no-exclusive
@@ -48,18 +50,25 @@ python3 scripts/check_atomic_batch_pg_readiness.py --expect-no-exclusive
 檢查項目：
 
 1. **組態耐久性**：三個 backend env 明確為 `postgres`；拒絕任何 SQLite／本機路徑與已退役的 AWS 權威 env。
-2. **連線與身分**：符合 `pg_connect` 契約；`current_database() = 'trustforge_db'`；
-   runtime 為 `trustforge_app` 且非 superuser／非 owner／無 `CREATE` schema 權限。
+2. **連線與身分**：符合 `pg_connect` 契約（固定 `trustforge_db`／`trustforge_app`，CLI 不提供覆寫身分的旗標）；
+   `current_database() = 'trustforge_db'`；runtime 非 superuser／非 owner／無 `CREATE` schema 權限。
 3. **Schema 就緒**：32 張必要資料表、欄位（含 `gcp-analysis-flow-2` 補上的 `analysis_jobs.atomic_batch_id`、
-   `atomic_mode`、`formal_*` 等 8 欄）、唯一約束／索引（如 `analysis_atomic_owners(batch_id, mode)`、
-   `atomic_call_costs(accounting_token)`、`idx_formal_projection_state`）皆存在。
-4. **Append-only trigger**：`analysis_lineage_no_update`／`analysis_lineage_no_delete` 與
-   `trust_features_no_update`／`trust_features_no_delete` 皆為 enabled 且綁定正確的 `reject_*_mutation()`。
-5. **DML 權限**：runtime 角色對各表具備最小必要 `SELECT/INSERT/UPDATE/DELETE`（`cost_ledger` 僅 `SELECT/INSERT`）。
+   `atomic_mode`、`formal_*` 等 8 欄）、`atomic_batches.payload_json` 型別（`text`／`jsonb`）、
+   唯一約束／索引（如 `analysis_atomic_owners(batch_id, mode)`、`atomic_call_costs(accounting_token)`、
+   `idx_formal_projection_state`）皆存在。
+4. **Append-only trigger**：以 `pg_trigger.tgtype` 位元遮罩精確驗證 `analysis_lineage_no_update`／
+   `trust_features_no_update` 為 enabled 的 `BEFORE UPDATE FOR EACH ROW`、`no_delete` 為 `BEFORE DELETE`，
+   且綁定正確的 `reject_*_mutation()`（不靠名稱子字串比對）。
+5. **最小權限與序列**：runtime 角色不得缺少必要 DML，也不得持有超出契約的過寬權限
+   （`cost_ledger` 僅 `SELECT/INSERT`、`atomic_*` 僅 `SELECT/INSERT/UPDATE`、無 `TRUNCATE/REFERENCES/TRIGGER`）；
+   所有表不得對 `PUBLIC` 開放任何權限；`cost_ledger` 的 `GENERATED ALWAYS AS IDENTITY` 底層 sequence
+   必須具備 `USAGE` 且不得開放 `UPDATE`（`setval`）或 `PUBLIC` 權限。
 
-輸出為單行 JSON：`infrastructure_ready=true` 且 `cutover_authorized=false` 時 exit code 為 `0`；
-任何缺表、缺欄位、權限不足或組態錯誤皆 exit code `1` 並列出 `failures[].code`。
-若本次變更已獲授權進入 exclusive 階段，可改用 `--expect-exclusive` 驗證旗標狀態。
+輸出為單行 JSON：
+- `infrastructure_ready`：純 Cloud SQL 基礎設施檢查是否通過（永遠伴隨 `cutover_authorized=false`）。
+- `gate_passed`：基礎設施檢查**加上** `--expect-exclusive`／`--expect-no-exclusive` 旗標斷言是否全部通過，
+  與 exit code 完全自洽（`gate_passed=true` ↔ exit code `0`）。
+- 任何缺表、缺欄位、權限不足、過寬權限、非唯讀交易或組態錯誤皆 fail-closed（exit code `1`，列出 `failures[].code`）。
 
 ## 3. Dry-run 雙讀對帳 Gate — Dual-observe / Canary 一致性（Gap 2）
 
@@ -69,31 +78,46 @@ python3 scripts/check_atomic_batch_pg_readiness.py --expect-no-exclusive
 # 全量基線（cutover 前應為 0 batches、reserved_total=0、無殘留）
 python3 scripts/verify_atomic_batch_pg_consistency.py
 
-# 針對單一 canary batch 複核
+# 針對單一 canary batch 複核（--batch-id 與 --snapshot-id 互斥，不可同時給定）
 python3 scripts/verify_atomic_batch_pg_consistency.py --batch-id ma-<24-hex> --stale-seconds 600
+python3 scripts/verify_atomic_batch_pg_consistency.py --snapshot-id snap-btc-<16-hex>
 ```
 
-對帳檢查項目（全部唯讀 `SELECT`，且 SQL 層即排除 `question`、`payload_json`、`owner_token`、`ledger_receipt` 等敏感內容）：
+對帳在單一 `REPEATABLE READ READ ONLY` 快照中執行（避免 19 條 SELECT 各自取快照而把正常並發 admission／settlement
+誤判為預算不一致）。SQL 層不查詢 `analysis_results.payload_json`、`question`、`request_json`／`snapshot_json`／`result_json`
+與 `ledger_receipt`；`atomic_batches.payload_json`（相容 TEXT 與 JSONB dict）及比對 owner 所需的 `owner_token`
+僅在記憶體中解析比對，**絕不寫入報告**。指定 `--batch-id`／`--snapshot-id` 時，子表查詢皆以 `batch_id`／`job_id`／
+`snapshot_id` 在 SQL 層過濾，且跳過全域 formal／legacy 歷史掃描（全域預算守恆檢查仍保留）。
 
+對帳檢查項目：
+
+- **範圍存在性**：`--snapshot-id` 直接從 `atomic_batches.payload_json ->> 'snapshot_id'` 反查權威批次；
+  指定 ID 查無批次時回報 `batch_not_found`／`snapshot_not_found`；權威批次存在但投影為 0 筆時回報 `projection_missing_job`。
 - **Admission 唯一性**：每個 `atomic_batches` 恰好對應 1 筆 `atomic_requests`，fingerprint 一致，無重複 admission。
 - **五方向子任務**：每個 batch 恰好 5 筆 `atomic_jobs` 與 5 筆 `atomic_allocations`，涵蓋
   `risk`、`sentiment`、`fundamentals`、`news`、`catalyst`，且 `job_id = sha256(batch_id:mode)[:32]`、
   配置金額總和等於 `batch_cost_usd`。
-- **呼叫收據與結算基數**：每個 job 的 `claim_extraction`、`evidence_narrative` 兩個 slot 若已 `consumed`
-  必須有對應收據；terminal job 必須有 2 張收據 + 1 筆 `atomic_job_outcomes`；已結算 batch 必須恰好
-  5 筆 outcomes + 1 筆 `atomic_settlements`，且 `actual + released = reserved`、`actual <= reserved`。
-- **預算與懸空預留**：`atomic_budget.reserved_total` 必須等於當日未結算 batch 預留總和（無在途 batch 時必須為 `0`）；
-  不得有過期 `pending_authority`／`collecting`／`claiming` 的 `pre_reserved` 殘留、已消費無收據的 uncertain slot、
-  或已物化卻未清除的 `analysis_atomic_projection_queue` 殘留。
-- **Projection 與權威一致**：`analysis_jobs`（`atomic_batch_id`）恰好 5 筆且 `snapshot_id`／`coin`／`mode`／`state`
-  與權威一致；completed job 有 `analysis_results`；synthesis 完成後有 `multi_angle` 結果且 `analysis_atomic_owners` 已清除。
+- **呼叫收據與結算基數**：收據 `mode` 必須屬於五方向 allowlist；每個 job 的 `claim_extraction`、`evidence_narrative`
+  兩個 slot 若已 `consumed` 必須有對應收據；terminal job 必須有 2 張收據 + 1 筆 `atomic_job_outcomes`；
+  已結算 batch 必須恰好 5 筆 outcomes + 1 筆 `atomic_settlements`，且 `actual + released = reserved`、`actual <= reserved`。
+- **預算守恆與懸空預留**：`atomic_budget.reserved_total` 必須等於當日未結算 batch 預留總和（無在途 batch 時為 `0`；
+  全新 DB 或當日尚無 budget 列且無未結算預留時視為 `0` 通過，有未結算預留卻缺 budget 列則報 `missing_daily_budget`）；
+  提供 `--daily-budget-usd`（或 `TRUSTFORGE_MULTI_ANGLE_DAILY_BUDGET_USD`）時驗證
+  `remaining + reserved + Σ(當日已結算 actual) <= bootstrap`；不得有過期 `pre_reserved` 殘留或 uncertain slot。
+- **Projection 與權威一致（含恢復寬限期）**：
+  - 權威已終態但投影未完成：**立即**報 `projection_state_divergence`。
+  - 投影已 COMMIT `completed`／`failed` 而權威尚未 `record_job_terminal`，或 queue 已 `admitted` 尚未清除：
+    給予 `stale_seconds` 寬限期讓 #885 恢復，超期才告警。
+  - 已有 `multi_angle` 結果的 batch 不因 synthesis lease 過期誤報 `stale_synthesis_claim`；
+    已結算批次（無論成功或失敗）超期仍殘留 `analysis_atomic_owners` 會報 `projection_owner_residue`。
 
 判定與 exit code：
 
 - `0`（`status="ok"`）：一致，可進入下一階段。
-- `1`（`status="inconsistent"`）：發現差異；JSON `findings[]` 僅列出去敏的 `batch_id`／`job_id`／`mode` 與差異代碼
+- `1`（`status="inconsistent"`）：發現差異或指定 ID 不存在；JSON `findings[]` 僅列出經 allowlist 驗證的
+  `batch_id`／`job_id`／`mode`（不符格式則以 SHA-256 雜湊取代）、allowlist `state` 與差異代碼
   （如 `missing_job`、`duplicate_job`、`nonzero_reserved_total`、`dangling_pre_reserved`、`projection_state_divergence`）。
-- `2`（`status="error"`）：組態、身分不符或缺表（如 `atomic_*` 尚未迁移），fail-closed。
+- `2`（`status="error"`）：組態、身分不符、互斥參數同時給定、缺表或缺欄位（依 SQLSTATE `42P01`／`42703` 分類），fail-closed。
 
 ## 4. 手動單次 Canary → 觀察 → 擴大流量
 
@@ -113,7 +137,7 @@ python3 scripts/verify_atomic_batch_pg_consistency.py --batch-id ma-<24-hex> --s
      5 outcomes、1 settlement、1 completed synthesis；`reserved_total=0`；無 projection 分歧。
    - `cost_ledger` 無重複 `run_id`，實際花費不超過保守預留（`llm_mode=off` 時每個 slot 為 `$0 cancelled_offline` 收據）。
    - 佇列無 `queued`/`running` 卡死、`analysis_dead_letters` 無新增、`formal_analysis_projection_queue` 無懸空預留。
-3. **擴大流量**：仅在觀察期全綠、留存 JSON 對帳報告，並取得 CEO＋CPO（gray）＋CISO（harper，涉及金流/預算）書面授權後，
+3. **擴大流量**：僅在觀察期全綠、留存 JSON 對帳報告，並取得 CEO＋CPO（gray）＋CISO（harper，涉及金流/預算）書面授權後，
    才在 `trustforge-api-production` 與 `trustforge-worker-production` 同步設定 `TRUSTFORGE_ATOMIC_BATCH_EXCLUSIVE=1`
    並部署新 revision。擴大後每 15 分鐘重跑全量 dry-run 對帳，連續 4 次為綠才視為穩定。
 
@@ -122,8 +146,15 @@ python3 scripts/verify_atomic_batch_pg_consistency.py --batch-id ma-<24-hex> --s
 1. **立即停止新 atomic 提交**：將 `trustforge-api-production` 流量切回前一個未啟用 atomic 的 revision
    （`gcloud run services update-traffic trustforge-api-production --to-revisions <prior>=100`），
    或在獲授權的維護窗口將 `TRUSTFORGE_ATOMIC_BATCH_EXCLUSIVE` 設回 `0`／移除。
-2. **讓已認領任務完成結算**：已 admitted 的 5 個子 job 由現行 #885 恢復路徑（`reconcile_runtime` →
-   `_recover_atomic_projections`／`_recover_atomic_terminals` → `settle_batch`）跑完；
+2. **讓已認領任務完成結算（一次性恢復入口）**：現行線上 worker 為 one-shot Cloud Run Job
+   （`python scripts/run_analysis_flow.py`，無 `--daemon`），**不會**進入 daemon 的 `reconcile_runtime()` 迴圈。
+   回退或 canary 中斷時，請以一次性 Job 明確執行 `--reconcile-once` 分支（`flow.start()` 後依序執行
+   `reconcile_runtime()` → `adopt_pending()` → `reap_stale_running()` → `adopt_due_retries()` → `flow.join()` 排空佇列後結束，
+   不觸發 5 幣排程刷新）：
+   ```bash
+   gcloud run jobs execute trustforge-worker-production --region asia-east1 \
+     --command python --args scripts/run_analysis_flow.py,--reconcile-once --wait
+   ```
    重複執行第 3 節唯讀對帳直到 `reserved_total=0`。**禁止手動刪除 reservation、job 或偽造 `$0` 收據**；
    consumed-without-receipt 一律維持 `uncertain` 並升級人工成本審查。
 3. **嚴禁雙寫分裂**：在舊有 legacy live 預算 admission 重新開放前，必須確認所有 atomic 提交已關閉且
