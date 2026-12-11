@@ -911,3 +911,204 @@ def test_worker_pre_try_db_error_still_calls_task_done_and_join_returns(tmp_path
         capture_output=True, text=True, timeout=10, check=True,
     )
     assert "watchdog-ok" in completed.stdout
+
+
+def _wait_job_terminal(flow, job_id: str, timeout: float = 10.0) -> str:
+    import time as _time
+
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        flow.adopt_due_retries()
+        flow.reconcile_runtime()
+        flow.adopt_pending()
+        assert flow.join(timeout=0.5) is True
+        row = flow._conn().execute("SELECT state FROM analysis_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is not None and row[0] in {"completed", "failed"}:
+            return str(row[0])
+        _time.sleep(0.05)
+    raise AssertionError(f"job {job_id} did not reach terminal state within {timeout}s")
+
+
+def test_worker_checkpoint_running_one_shot_db_error_first_job_completes(tmp_path, monkeypatch):
+    import sqlite3
+
+    from trustforge.analysis_flow import AnalysisFlow
+    from trustforge.ingestion.base import Document
+
+    db_path = tmp_path / "first-job.db"
+    docs = [Document(id="d1", source="test", kind="news", text="BTC first", meta={})]
+    monkeypatch.setattr("trustforge.analysis_flow.collect", lambda *a, **kw: docs)
+    monkeypatch.setattr("trustforge.web._bedrock_allowed", lambda: False)
+    flow = AnalysisFlow(db_path)
+    snapshot = flow.create_snapshot("BTC")
+    job_id = flow.enqueue_job(snapshot, "risk", "BTC first job")
+    original = AnalysisFlow._checkpoint
+    injected = {"done": False}
+
+    def _flaky_checkpoint(self, jid, stage, state, **kwargs):
+        if state == "running" and not injected["done"]:
+            injected["done"] = True
+            raise sqlite3.OperationalError("database is locked")
+        return original(self, jid, stage, state, **kwargs)
+
+    monkeypatch.setattr(AnalysisFlow, "_checkpoint", _flaky_checkpoint)
+    try:
+        flow.start()
+        assert flow.join(timeout=4.0) is True
+        # First attempt failed before _job(); retry must still be durably queued.
+        assert flow._conn().execute("SELECT count(*) FROM analysis_stage_attempts WHERE job_id=?", (job_id,)).fetchone()[0] >= 1
+        assert flow._conn().execute("SELECT count(*) FROM analysis_retry_queue WHERE job_id=?", (job_id,)).fetchone()[0] == 1
+        assert _wait_job_terminal(flow, job_id) == "completed"
+    finally:
+        flow.stop()
+
+
+def test_worker_job_b_failure_lineage_never_reuses_job_a_snapshot(tmp_path, monkeypatch):
+    import sqlite3
+    import json as _json
+
+    from trustforge.analysis_flow import AnalysisFlow
+    from trustforge.ingestion.base import Document
+
+    db_path = tmp_path / "two-jobs.db"
+    docs = [Document(id="d1", source="test", kind="news", text="multi", meta={})]
+    monkeypatch.setattr("trustforge.analysis_flow.collect", lambda *a, **kw: docs)
+    monkeypatch.setattr("trustforge.web._bedrock_allowed", lambda: False)
+    flow = AnalysisFlow(db_path)
+    snap_a = flow.create_snapshot("BTC", query="job A")
+    job_a = flow.enqueue_job(snap_a, "risk", "question A")
+    original_job = AnalysisFlow._job
+    target = {"job_b": None}
+
+    def _flaky_job(self, jid):
+        if jid == target["job_b"]:
+            target["job_b"] = None  # one-shot failure on job B's _job() lookup
+            raise sqlite3.OperationalError("database is locked")
+        return original_job(self, jid)
+
+    monkeypatch.setattr(AnalysisFlow, "_job", _flaky_job)
+    try:
+        flow.start()
+        assert _wait_job_terminal(flow, job_a) == "completed"
+        snap_b = flow.create_snapshot("ETH", query="job B")
+        job_b = flow.enqueue_job(snap_b, "risk", "question B")
+        target["job_b"] = job_b
+        assert _wait_job_terminal(flow, job_b) == "completed"
+        events = flow._conn().execute(
+            "SELECT snapshot_id, metadata_json FROM analysis_lineage_events WHERE job_id=? AND event_type='stage_failed'",
+            (job_b,),
+        ).fetchall()
+        assert len(events) == 1
+        assert events[0]["snapshot_id"] == snap_b
+        assert events[0]["snapshot_id"] != snap_a
+        meta = _json.loads(events[0]["metadata_json"])
+        assert meta["error_type"] == "OperationalError"
+    finally:
+        flow.stop()
+
+
+def test_reconcile_once_recovers_orphan_when_retry_insert_fails(tmp_path, monkeypatch, capsys):
+    import sqlite3
+
+    from scripts import run_analysis_flow
+    from trustforge.analysis_flow import AnalysisFlow
+    from trustforge.ingestion.base import Document
+
+    db_path = tmp_path / "orphan-retry.db"
+    docs = [Document(id="d1", source="test", kind="news", text="BTC orphan", meta={})]
+    monkeypatch.setattr("trustforge.analysis_flow.collect", lambda *a, **kw: docs)
+    monkeypatch.setattr("trustforge.web._bedrock_allowed", lambda: False)
+    setup = AnalysisFlow(db_path)
+    snapshot = setup.create_snapshot("BTC")
+    job_id = setup.enqueue_job(snapshot, "risk", "BTC orphan retry")
+    setup.close()
+
+    original_claim = AnalysisFlow._stage_claim_extraction
+    original_conn = AnalysisFlow._conn
+    state = {"stage_failed": False, "retry_insert_failed": False}
+
+    def _flaky_claim(self, package):
+        if not state["stage_failed"]:
+            state["stage_failed"] = True
+            raise RuntimeError("transient stage failure")
+        return original_claim(self, package)
+
+    class _ConnProxy:
+        def __init__(self, raw):
+            self._raw = raw
+
+        def execute(self, sql, params=()):
+            if (
+                sql.lstrip().upper().startswith("INSERT INTO ANALYSIS_RETRY_QUEUE")
+                and not state["retry_insert_failed"]
+            ):
+                state["retry_insert_failed"] = True
+                raise sqlite3.OperationalError("database is locked")
+            return self._raw.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self._raw, name)
+
+    def _proxied_conn(self):
+        return _ConnProxy(original_conn(self))
+
+    monkeypatch.setattr(AnalysisFlow, "_stage_claim_extraction", _flaky_claim)
+    monkeypatch.setattr(AnalysisFlow, "_conn", _proxied_conn)
+    monkeypatch.setenv("TRUSTFORGE_SHARED_ANALYSIS_DB_PATH", str(db_path))
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_RUN_SQLITE_PATH", raising=False)
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_RUN_DYNAMODB_TABLE", raising=False)
+    monkeypatch.setattr("sys.argv", [
+        "run_analysis_flow.py", "--reconcile-once", "--reconcile-timeout-seconds", "15",
+    ])
+    assert run_analysis_flow.main() == 0
+    assert state["retry_insert_failed"] is True
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+
+    monkeypatch.setattr(AnalysisFlow, "_conn", original_conn)
+    check = AnalysisFlow(db_path, readonly=True)
+    try:
+        assert check._conn().execute("SELECT state FROM analysis_jobs WHERE job_id=?", (job_id,)).fetchone()[0] == "completed"
+        assert check._conn().execute("SELECT count(*) FROM analysis_retry_queue").fetchone()[0] == 0
+    finally:
+        check.close()
+
+
+def test_pg_thread_local_connection_reset_after_08006(monkeypatch, tmp_path):
+    from trustforge.analysis_flow import AnalysisFlow
+
+    class _PgErr(Exception):
+        sqlstate = "08006"
+
+    class _FakePgConn:
+        def __init__(self, index):
+            self.index = index
+            self.closed = False
+            self._in_txn = False
+
+        def close(self):
+            self.closed = True
+
+    created = []
+
+    def _connect():
+        conn = _FakePgConn(len(created) + 1)
+        created.append(conn)
+        return conn
+
+    monkeypatch.setattr("trustforge.pg_shim.connect_analysis_flow", _connect)
+    flow = AnalysisFlow(tmp_path / "pg-fake.db", readonly=True)
+    flow._pg = True
+    first = flow._conn()
+    assert first is created[0]
+    assert flow._local.conn is first
+    flow._reset_thread_connection(_PgErr("connection reset"))
+    assert first.closed is True
+    assert flow._local.conn is None
+    assert first not in flow._connections
+    second = flow._conn()
+    assert second is created[1]
+    assert second is not first
+    assert first not in flow._connections
+    flow.close()
+    assert second.closed is True
