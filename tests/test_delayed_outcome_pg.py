@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 from typing import Mapping
 
 import pytest
@@ -111,6 +112,13 @@ def _bind_cte_params(sql: str, params: tuple) -> dict:
             assert isinstance(value, str) and value.endswith("Z"), (
                 f"placeholder #{i} expected ISO UTC string, got {type(value).__name__}: {value!r}"
             )
+            following_sql = parts[i + 1] + (parts[i + 2] if i + 2 < len(parts) else "")
+            if re.match(r"^(?:::timestamptz)?\s*[-+]\s*\(", head) and "INTERVAL" in following_sql:
+                # psycopg sends str as `unknown`; without an explicit cast PG
+                # resolves `unknown - interval` to `interval - interval` (42883).
+                assert head.startswith("::timestamptz"), (
+                    f"placeholder #{i} in interval arithmetic requires ::timestamptz cast: {head!r}"
+                )
             parsed = _ts(value)
             timestamps.append(parsed)
             if "p.available_time <= " in tail:
@@ -586,6 +594,17 @@ def test_bucket_query_sql_contract_and_midnight_bucket_zero():
             assert bound["bucket_idx"] == 0
             assert bound["buckets"] == 24
             assert bound["due_cutoff"] == midnight
+
+    # Negative self-test: uncast `unknown - interval` must be rejected by the contract.
+    bad_sql, bad_params = _bucket_query(
+        tenant_id="trustforge", as_of=midnight, horizons=("T+1",),
+        market_data_variant="latest_official", revision_window_days=45,
+        revision_buckets=24, count_only=True,
+    )
+    with pytest.raises(AssertionError, match="requires ::timestamptz"):
+        _bind_cte_params(
+            bad_sql.replace("%s::timestamptz -", "%s -"), bad_params
+        )
 
     # remaining > 0 path at 00:00 UTC through the full runner + store stack.
     calendar = _utc_calendar(days=10)

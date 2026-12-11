@@ -223,7 +223,7 @@ def _bucket_query(
     """
 
     bucket_extra = (
-        " AND p.available_time >= %s - (%s * INTERVAL '1 day') "
+        " AND p.available_time >= %s::timestamptz - (%s * INTERVAL '1 day') "
         "AND MOD(('x' || SUBSTR(MD5(p.identity), 1, 7))::BIT(28)::INT, %s) = %s"
     )
     as_of_iso = _timestamp(as_of)
