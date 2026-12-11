@@ -77,8 +77,13 @@ def build_confidence_calibration_dataset(
     outcome_events: Iterable[LearningEvent],
     *,
     policy: CalibrationDatasetPolicy,
-    trusted_authority_registry: FixtureAuthorityRegistry,
+    trusted_authority_registry: FixtureAuthorityRegistry | None = None,
+    trusted_market_data_authority: Any | None = None,
 ) -> dict[str, Any]:
+    if (trusted_authority_registry is None) == (trusted_market_data_authority is None):
+        raise CalibrationDatasetError(
+            "exactly one trusted fixture registry or production authority is required"
+        )
     policy_dict = policy.canonical()
     dataset_as_of = _parse(policy.dataset_as_of)
     analyses_input = _bounded_visible_events(
@@ -139,6 +144,7 @@ def build_confidence_calibration_dataset(
         group_splits=group_splits,
         group_cutoffs=group_cutoffs,
         trusted_authority_registry=trusted_authority_registry,
+        trusted_market_data_authority=trusted_market_data_authority,
         excluded=excluded,
     )
 
@@ -325,7 +331,8 @@ def _latest_labeled_outcomes(
     source_analyses: dict[str, LearningEvent],
     group_splits: dict[str, str],
     group_cutoffs: dict[str, datetime],
-    trusted_authority_registry: FixtureAuthorityRegistry,
+    trusted_authority_registry: FixtureAuthorityRegistry | None,
+    trusted_market_data_authority: Any | None,
     excluded: Counter[str],
 ) -> dict[str, dict[str, dict[str, Any]]]:
     selected: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
@@ -367,6 +374,7 @@ def _latest_labeled_outcomes(
                 source_analysis=source_analysis,
                 trusted_authority_registry=trusted_authority_registry,
                 predecessor=predecessor,
+                trusted_market_data_authority=trusted_market_data_authority,
             )
         except LearningEventError as exc:
             raise CalibrationDatasetError(

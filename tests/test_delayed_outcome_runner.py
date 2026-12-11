@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import json
 import logging
@@ -14,7 +15,14 @@ import pytest
 
 from scripts.run_delayed_outcomes import main as cli_main
 from trustforge.analysis_quality_event import build_analysis_quality_event
-from trustforge.delayed_outcome_labeler import FixtureAuthorityRegistry
+from trustforge.calibration_dataset import (
+    CalibrationDatasetPolicy,
+    build_confidence_calibration_dataset,
+)
+from trustforge.delayed_outcome_labeler import (
+    FixtureAuthorityRegistry,
+    validate_canonical_delayed_outcome,
+)
 from trustforge.delayed_outcome_runner import (
     CONTRACT_VERSION,
     DELAYED_OUTCOMES_FLAG,
@@ -32,8 +40,13 @@ from trustforge.delayed_outcome_runner import (
     TransientAuthorityError,
     TransientStoreError,
     VenueCalendar,
+    _persist_decimal,
     canonical_price_content_hash,
+    is_transient_error,
     logical_outcome_key,
+    register_market_data_authority,
+    resolve_market_data_authority,
+    validate_production_authority,
 )
 from trustforge.learning_event_contract import (
     LearningEvent,
@@ -260,13 +273,33 @@ class InMemoryOutcomeStore:
         self.current_calls = 0
         self.race_once: LearningEvent | None = None
 
-    def list_predictions(self, *, tenant_id: str, as_of: datetime, limit: int) -> list[LearningEvent]:
+    def list_predictions(
+        self,
+        *,
+        tenant_id: str,
+        as_of: datetime,
+        limit: int,
+        horizons: tuple[str, ...] = ("T+1", "T+7", "T+14"),
+        market_data_variant: str = "as_first_known",
+    ) -> list[LearningEvent]:
         self.list_calls += 1
-        visible = [
-            ev for ev in self.predictions
-            if ev.tenant_id == tenant_id and _ts(ev.available_time) <= as_of
-        ]
-        visible.sort(key=lambda ev: (ev.available_time, ev.identity))
+        visible = []
+        for ev in self.predictions:
+            if ev.tenant_id != tenant_id or _ts(ev.available_time) > as_of:
+                continue
+            terminal = sum(
+                1
+                for h in horizons
+                if (prev := self.current_outcome(
+                    tenant_id=tenant_id, analysis_id=str(ev.payload["analysis_id"]),
+                    horizon=h, contract_version=CONTRACT_VERSION,
+                    market_data_variant=market_data_variant,
+                )) is not None and _is_terminal_event(prev, market_data_variant)
+            )
+            if terminal < len(horizons):
+                visible.append(ev)
+        visible.sort(key=lambda ev: ev.identity)
+        visible.sort(key=lambda ev: ev.available_time, reverse=True)
         return visible[:limit]
 
     def current_outcome(
@@ -314,6 +347,17 @@ class InMemoryOutcomeStore:
                 raise TransientStoreError("concurrent_outcome_revision")
         self.events[event.identity] = event
         return "created"
+
+
+def _is_terminal_event(previous: LearningEvent, variant: str) -> bool:
+    maturity = previous.payload.get("maturity")
+    if maturity == "labeled":
+        return variant == "as_first_known"
+    if maturity == "unavailable":
+        if variant == "as_first_known":
+            return True
+        return previous.payload.get("reason_code") == "INVALID_PREDICTION_TIMELINE"
+    return False
 
 
 def _enabled_env(**extra: str) -> dict[str, str]:
@@ -601,9 +645,11 @@ def test_rerun_idempotency_and_monotonic_revision_chain():
     assert v2.payload["return_pct"] == "10.00000000"
 
     # Provider revision arrives later: as_first_known stays terminal and immutable.
+    # Store-level terminal filtering excludes it from the scan budget entirely.
     authority.prices.append(revised_target)
     terminal = runner.run(as_of=_ts("2026-07-03T04:00:00Z"), horizons=("T+1",))
-    assert terminal["already_terminal"] == 1
+    assert terminal["predictions_scanned"] == 0
+    assert terminal["created"] == 0
     assert len(store.events) == 2
     assert max(store.events.values(), key=lambda ev: ev.revision).payload["return_pct"] == "10.00000000"
 
@@ -649,7 +695,8 @@ def test_72h_late_cutoff_and_d8_recovery_revision():
 
     authority.prices.append(late_target)
     terminal = first_known.run(as_of=_ts("2026-07-06T02:00:00Z"), horizons=("T+1",))
-    assert terminal["already_terminal"] == 1
+    assert terminal["predictions_scanned"] == 0
+    assert terminal["created"] == 0
     assert len(first_known_store.events) == 2
 
     # latest_official recovers via an immutable labeled successor (D8).
@@ -986,7 +1033,7 @@ def test_postgres_store_sql_idempotency_and_error_mapping():
         )
 
     list_conn = _FakePgConn([
-        ("SELECT event_json", _FakeCursor(rows=[(serialize_learning_event(_analysis()),)]))
+        ("SELECT p.event_json", _FakeCursor(rows=[(serialize_learning_event(_analysis()),)]))
     ])
     predictions = PostgresDelayedOutcomeStore(lambda: list_conn).list_predictions(
         tenant_id="trustforge", as_of=_ts("2026-07-03T00:00:00Z"), limit=10
@@ -1001,7 +1048,7 @@ def test_postgres_store_sql_idempotency_and_error_mapping():
         ("42501", "store_unconfigured", False),
         ("XX000", "store_error", False),
     ):
-        err_conn = _FakePgConn([("SELECT event_json", _SqlError(sqlstate))])
+        err_conn = _FakePgConn([("SELECT p.event_json", _SqlError(sqlstate))])
         with pytest.raises(DelayedOutcomeRunnerError) as exc_info:
             PostgresDelayedOutcomeStore(lambda: err_conn).list_predictions(
                 tenant_id="trustforge", as_of=_ts("2026-07-03T00:00:00Z"), limit=10
@@ -1046,3 +1093,512 @@ def test_dockerfile_worker_packages_delayed_outcomes_entrypoint():
     assert (ROOT / "scripts" / "run_delayed_outcomes.py").is_file()
     assert "COPY scripts/run_delayed_outcomes.py ./scripts/run_delayed_outcomes.py" in dockerfile
     assert 'CMD ["python", "scripts/run_analysis_flow.py", "--daemon"]' in dockerfile
+
+
+def test_backlog_over_limit_with_terminal_old_predictions_still_closes_new_ones():
+    calendar = _xnys_calendar()
+    prices = [
+        _price(calendar, "2026-07-01", "100.00000000", "2026-07-01T21:00:00Z"),
+        _price(calendar, "2026-07-02", "110.00000000", "2026-07-02T21:00:00Z"),
+    ]
+    authority = InMemoryAuthority({"XYZ": calendar}, prices)
+    old_predictions = [
+        _analysis(analysis_id=f"old-{i:03d}") for i in range(250)
+    ]
+    store = InMemoryOutcomeStore(old_predictions)
+    # Old predictions already closed on T+1 before the new batch arrives.
+    for ev in old_predictions:
+        runner = _runner(store, authority)
+        runner._observe_one(ev, horizon="T+1", as_of=_ts("2026-07-03T00:00:00Z"), dry_run=False)
+    assert len(store.events) == 250
+
+    new_predictions = [
+        _analysis(analysis_id=f"new-{i:03d}", available="2026-07-01T19:44:59Z")
+        for i in range(5)
+    ]
+    store.predictions.extend(new_predictions)
+    summary = _runner(store, authority).run(
+        as_of=_ts("2026-07-03T00:00:00Z"), limit=200, horizons=("T+1",)
+    )
+    assert summary["failed"] == 0
+    assert summary["predictions_scanned"] == 5
+    assert summary["created"] == 5
+    assert summary["closed"] == 5
+
+    # Verify PostgreSQL SQL filters event_type and excludes all-terminal predictions.
+    conn = _FakePgConn([("SELECT p.event_json", _FakeCursor(rows=[]))])
+    PostgresDelayedOutcomeStore(lambda: conn).list_predictions(
+        tenant_id="trustforge", as_of=_ts("2026-07-03T00:00:00Z"), limit=200, horizons=("T+1",)
+    )
+    sql, params = conn.calls[0]
+    assert "p.event_json->'payload'->>'event_type' = 'analysis-quality.v1'" in sql
+    assert "COUNT(DISTINCT o.event_json->'payload'->>'horizon')" in sql
+    assert "ORDER BY p.available_time DESC" in sql
+    assert params[-1] == 200
+
+
+def test_non_analysis_quality_historical_event_does_not_abort_batch():
+    calendar = _xnys_calendar()
+    prices = [
+        _price(calendar, "2026-07-01", "100.00000000", "2026-07-01T21:00:00Z"),
+        _price(calendar, "2026-07-02", "110.00000000", "2026-07-02T21:00:00Z"),
+    ]
+    authority = InMemoryAuthority({"XYZ": calendar}, prices)
+    valid = _analysis(analysis_id="an-valid")
+    store = InMemoryOutcomeStore([valid])
+    runner = _runner(store, authority)
+    runner._observe_one(valid, horizon="T+1", as_of=_ts("2026-07-03T00:00:00Z"), dry_run=False)
+    legacy_event = replace(valid, payload={**valid.payload, "event_type": "legacy-note.v1"})
+    store.predictions.append(legacy_event)
+
+    # Even if a store returns the legacy row, Python skips it instead of aborting the batch.
+    class _PermissiveStore(InMemoryOutcomeStore):
+        def list_predictions(self, **kwargs):
+            return [legacy_event, valid]
+
+    permissive = _PermissiveStore([legacy_event, valid])
+    permissive.events = store.events
+    summary = _runner(permissive, authority).run(
+        as_of=_ts("2026-07-03T00:00:00Z"), horizons=("T+1",)
+    )
+    assert summary["status"] == "completed"
+    assert summary["failed"] == 0
+    assert summary["skipped_ineligible"] == 1
+    assert summary["already_terminal"] == 1
+
+    list_conn = _FakePgConn([
+        ("SELECT p.event_json", _FakeCursor(rows=[
+            (serialize_learning_event(legacy_event),),
+            (serialize_learning_event(valid),),
+        ]))
+    ])
+    rows = PostgresDelayedOutcomeStore(lambda: list_conn).list_predictions(
+        tenant_id="trustforge", as_of=_ts("2026-07-03T00:00:00Z"), limit=10
+    )
+    assert [ev.identity for ev in rows] == [valid.identity]
+
+
+class _StatefulPgTable:
+    def __init__(self):
+        self.by_identity: dict[str, str] = {}
+        self.by_logical_rev: dict[tuple[str, int], str] = {}
+
+    def connect(self):
+        table = self
+
+        class _Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, sql, params=None):
+                if sql.startswith("INSERT INTO trustforge.learning_events"):
+                    identity, _, _, _, revision, logical_key, _, event_json = params
+                    if identity in table.by_identity or (logical_key, revision) in table.by_logical_rev:
+                        return _FakeCursor(rowcount=0)
+                    table.by_identity[identity] = event_json
+                    table.by_logical_rev[(logical_key, revision)] = event_json
+                    return _FakeCursor(rowcount=1)
+                if "WHERE identity = %s" in sql:
+                    raw = table.by_identity.get(params[0])
+                    return _FakeCursor(row=(raw,) if raw is not None else None)
+                if "WHERE logical_key = %s AND revision = %s" in sql:
+                    raw = table.by_logical_rev.get((params[0], params[1]))
+                    return _FakeCursor(row=(raw,) if raw is not None else None)
+                if "ORDER BY revision DESC LIMIT 1" in sql:
+                    matches = sorted(
+                        ((rev, raw) for (lk, rev), raw in table.by_logical_rev.items() if lk == params[0]),
+                        reverse=True,
+                    )
+                    return _FakeCursor(row=(matches[0][1],) if matches else None)
+                raise AssertionError(f"unexpected SQL: {sql}")
+
+        return _Conn()
+
+
+class _HybridPgStore(PostgresDelayedOutcomeStore):
+    def __init__(self, connect, predictions, *, stale_reads: int = 0):
+        super().__init__(connect)
+        self._preds = list(predictions)
+        self._stale_reads = stale_reads
+
+    def list_predictions(self, **kwargs):
+        return list(self._preds)
+
+    def current_outcome(self, **kwargs):
+        if self._stale_reads > 0:
+            self._stale_reads -= 1
+            return None
+        return super().current_outcome(**kwargs)
+
+
+def test_concurrent_jobs_with_different_as_of_converge_via_postgres_store():
+    calendar = _xnys_calendar()
+    prices = [
+        _price(calendar, "2026-07-01", "100.00000000", "2026-07-01T21:00:00Z"),
+        _price(calendar, "2026-07-02", "110.00000000", "2026-07-02T21:00:00Z"),
+    ]
+    authority = InMemoryAuthority({"XYZ": calendar}, prices)
+    analysis = _analysis()
+    table = _StatefulPgTable()
+
+    first = _runner(_HybridPgStore(table.connect, [analysis]), authority).run(
+        as_of=_ts("2026-07-03T00:00:00Z"), horizons=("T+1",)
+    )
+    assert first["created"] == 1
+
+    # Second job had a stale pre-commit snapshot and runs 1s later: same identity,
+    # different labeled_at/available_time bytes -> converges as idempotent, zero failures.
+    second = _runner(
+        _HybridPgStore(table.connect, [analysis], stale_reads=1), authority
+    ).run(as_of=_ts("2026-07-03T00:00:01Z"), horizons=("T+1",))
+    assert second["failed"] == 0
+    assert second["idempotent"] == 1
+    assert second["created"] == 0
+    assert len(table.by_identity) == 1
+
+    # A genuinely different payload under the SAME identity still fails closed.
+    stored_event = next(iter(table.by_identity.values()))
+    parsed = json.loads(stored_event)
+    parsed["payload"]["return_pct"] = "99.00000000"
+    tampered = replace(
+        _HybridPgStore(table.connect, [analysis]).current_outcome(
+            tenant_id="trustforge", analysis_id="an-1", horizon="T+1",
+            contract_version=CONTRACT_VERSION, market_data_variant="as_first_known",
+        ),
+        payload=parsed["payload"],
+    )
+    with pytest.raises(LearningEventError, match="identity conflict"):
+        PostgresDelayedOutcomeStore(table.connect).append(tampered)
+
+
+def test_transient_error_classification_psycopg_and_sqlstates():
+    OperationalError = type(
+        "OperationalError", (Exception,), {"__module__": "psycopg", "sqlstate": None}
+    )
+    InterfaceError = type(
+        "InterfaceError", (Exception,), {"__module__": "psycopg", "sqlstate": None}
+    )
+    assert is_transient_error(OperationalError("connection refused"))
+    assert is_transient_error(InterfaceError("socket not ready"))
+    assert is_transient_error(_SqlError("55P03"))
+    assert is_transient_error(_SqlError("57014"))
+    for permanent in ("42P01", "42501", "23514", "23503"):
+        assert not is_transient_error(_SqlError(permanent))
+
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    def flaky(_attempt: int) -> str:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise _SqlError("55P03")
+        return "ok"
+
+    from trustforge.delayed_outcome_runner import execute_with_retry
+
+    result, attempts = execute_with_retry(
+        flaky,
+        policy=RetryPolicy(max_attempts=3, base_delay_seconds=0.1, jitter_ratio=0),
+        sleep=sleeps.append,
+    )
+    assert result == "ok" and attempts == 3 and len(sleeps) == 2
+
+
+def test_batch_deadline_stops_new_work_and_caps_retry_sleep(capsys):
+    calendar = _xnys_calendar()
+    authority = InMemoryAuthority({"XYZ": calendar})
+    predictions = [_analysis(analysis_id=f"an-{i}") for i in range(4)]
+    clock = {"t": 0.0}
+
+    def monotonic() -> float:
+        return clock["t"]
+
+    def advancing_calendar(instrument: str, *, as_of: datetime):
+        clock["t"] += 4.0
+        return calendar
+
+    authority.calendar_for = advancing_calendar  # type: ignore[method-assign]
+    store = InMemoryOutcomeStore(predictions)
+    runner = DelayedOutcomeRunner(
+        store=store, authority=authority, monotonic=monotonic, sleep=lambda _s: None
+    )
+    summary = runner.run(as_of=_ts("2026-07-03T00:00:00Z"), deadline_seconds=10.0)
+    assert summary["status"] == "deadline_exceeded"
+    assert summary["created"] == 1
+    assert summary["unprocessed"] == 9
+    assert clock["t"] == 12.0
+
+    clock["t"] = 0.0
+    code = cli_main(
+        ["--as-of", "2026-07-03T00:00:00Z"],
+        environ=_enabled_env(TRUSTFORGE_DELAYED_OUTCOMES_DEADLINE_SEC="10"),
+        authority=authority,
+        store=InMemoryOutcomeStore(predictions),
+        monotonic=monotonic,
+        sleep=lambda _s: None,
+    )
+    assert code == EXIT_ITEM_FAILURE
+    assert json.loads(capsys.readouterr().out)["status"] == "deadline_exceeded"
+
+    with pytest.raises(ValueError, match="hard cap"):
+        RetryPolicy(total_budget_seconds=121.0)
+    with pytest.raises(DelayedOutcomeRunnerError, match="invalid_configuration"):
+        runner.run(as_of=_ts("2026-07-03T00:00:00Z"), deadline_seconds=541.0)
+
+
+def test_cli_argparse_errors_emit_single_line_json_and_store_unconfigured_exit_code(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["--dry-run", "--limit", "not-an-int"], environ=_enabled_env())
+    assert exc_info.value.code == EXIT_PRECONDITION_FAILED
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    summary = json.loads(out)
+    assert summary["status"] == "invalid_configuration"
+    assert summary["reason"] == "invalid_arguments"
+    assert summary["dry_run"] is True
+    assert "not-an-int" not in out
+
+    calendar = _xnys_calendar()
+    authority = InMemoryAuthority({"XYZ": calendar})
+    missing_table_conn = _FakePgConn([("SELECT p.event_json", _SqlError("42P01"))])
+    code = cli_main(
+        ["--as-of", "2026-07-03T00:00:00Z"],
+        environ=_enabled_env(),
+        authority=authority,
+        store=PostgresDelayedOutcomeStore(lambda: missing_table_conn),
+    )
+    assert code == EXIT_PRECONDITION_FAILED
+    assert json.loads(capsys.readouterr().out)["status"] == "store_unconfigured"
+
+    # Missing table surfacing during per-item current_outcome also maps to exit 2.
+    item_missing_conn = _FakePgConn([("ORDER BY revision DESC", _SqlError("42501"))])
+    code = cli_main(
+        ["--as-of", "2026-07-03T00:00:00Z", "--horizon", "T+1"],
+        environ=_enabled_env(),
+        authority=authority,
+        store=_HybridPgStore(lambda: item_missing_conn, [_analysis()]),
+    )
+    assert code == EXIT_PRECONDITION_FAILED
+    assert json.loads(capsys.readouterr().out)["status"] == "store_unconfigured"
+
+    register_market_data_authority("approved-unit-authority", lambda _env: authority)
+    try:
+        assert resolve_market_data_authority(
+            _enabled_env(TRUSTFORGE_MARKET_DATA_AUTHORITY="approved-unit-authority")
+        ) is authority
+    finally:
+        register_market_data_authority("approved-unit-authority", None)
+    assert resolve_market_data_authority(
+        _enabled_env(TRUSTFORGE_MARKET_DATA_AUTHORITY="approved-unit-authority")
+    ) is None
+
+
+def test_calendar_gap_ignores_historical_unknown_and_latest_official_recovers():
+    def make_calendar(jul1_status: str, jul5_status: str) -> VenueCalendar:
+        base = _xnys_calendar()
+        sessions = []
+        for session in base.sessions:
+            if session.label == "2026-07-01":
+                sessions.append(CalendarSession(
+                    "2026-07-01", jul1_status,
+                    "2026-07-01T20:00:00Z" if jul1_status == "open" else None,
+                ))
+            elif session.label == "2026-07-05":
+                sessions.append(CalendarSession(
+                    "2026-07-05", jul5_status,
+                    "2026-07-05T20:00:00Z" if jul5_status == "open" else None,
+                ))
+            else:
+                sessions.append(session)
+        return replace(base, sessions=tuple(sessions))
+
+    # Historical unknown Jul 1 cannot be the start for a Jul 2 19:00Z prediction.
+    historical_gap = make_calendar("unknown", "open")
+    assert historical_gap.resolve(_ts("2026-07-02T19:00:00Z"), 1)[0].label == "2026-07-02"
+
+    # Future unknown Jul 5 blocks T+7 before Jul 5 local date -> NOT_MATURE (no write).
+    gap_calendar = make_calendar("open", "unknown")
+    analysis = _analysis(available="2026-07-02T19:00:00Z")
+    authority = InMemoryAuthority({"XYZ": gap_calendar})
+    store = InMemoryOutcomeStore([analysis])
+    runner = _runner(store, authority, variant="latest_official")
+    early = runner.run(as_of=_ts("2026-07-04T12:00:00Z"), horizons=("T+7",))
+    assert early["not_due"] == 1
+    assert early["created"] == 0
+
+    confirmed = runner.run(as_of=_ts("2026-07-06T12:00:00Z"), horizons=("T+7",))
+    assert confirmed["created"] == 1
+    v1 = next(iter(store.events.values()))
+    assert v1.payload["maturity"] == "unavailable"
+    assert v1.payload["reason_code"] == "CALENDAR_GAP"
+
+    # Repaired calendar marks Jul 5 closed -> T+7 target is Jul 14 -> labeled v2 once mature.
+    repaired = make_calendar("open", "closed")
+    prices_repaired = [
+        _price(repaired, "2026-07-02", "100.00000000", "2026-07-02T21:00:00Z"),
+        _price(repaired, "2026-07-14", "110.00000000", "2026-07-14T21:00:00Z"),
+    ]
+    repaired_authority = InMemoryAuthority({"XYZ": repaired}, prices_repaired)
+    recovered = _runner(store, repaired_authority, variant="latest_official").run(
+        as_of=_ts("2026-07-15T00:00:00Z"), horizons=("T+7",)
+    )
+    assert recovered["superseded"] == 1
+    v2 = max(store.events.values(), key=lambda ev: ev.revision)
+    assert v2.revision == 2
+    assert v2.payload["maturity"] == "labeled"
+    assert v2.payload["target_session"] == "2026-07-14"
+    assert v2.payload["supersedes_outcome_id"] == v1.payload["outcome_id"]
+
+
+def test_authority_validation_unicode_fixture_subclass_and_snapshot_authority():
+    class DerivedFixtureRegistry(FixtureAuthorityRegistry):
+        pass
+
+    derived = DerivedFixtureRegistry(
+        instrument="XYZ", calendar_manifest_digest="sha256:" + "a" * 64, price_records=()
+    )
+    with pytest.raises(DelayedOutcomeRunnerError) as exc_info:
+        validate_production_authority(derived)
+    assert exc_info.value.code == "authority_unconfigured"
+
+    calendar = _xnys_calendar()
+    analysis = _analysis()
+    for bad_kwargs in (
+        {"provider": "ｆｉｘｔｕｒｅ-provider"},
+        {"provider": "fake-feed"},
+        {"dataset": "sandbox-data"},
+        {"methodology": "stub-adj"},
+        {"methodology": "sample-v1"},
+        {"methodology": "ｓｐｌｉｔ－ｖ１"},
+        {"methodology": "split_v1"},
+    ):
+        bad = _price(calendar, "2026-07-01", "100.00000000", "2026-07-01T21:00:00Z", **bad_kwargs)
+        store = InMemoryOutcomeStore([analysis])
+        summary = _runner(store, InMemoryAuthority({"XYZ": calendar}, [bad])).run(
+            as_of=_ts("2026-07-03T00:00:00Z"), horizons=("T+1",)
+        )
+        assert summary["failed"] == 1
+        assert store.append_calls == 0
+
+    class _WrongAuthoritySnapshot(InMemoryAuthority):
+        def price_snapshot(self, instrument, session_labels, *, as_of):
+            snap = super().price_snapshot(instrument, session_labels, as_of=as_of)
+            return replace(snap, authority_id="another-authority")
+
+    mismatch_store = InMemoryOutcomeStore([analysis])
+    good_prices = [
+        _price(calendar, "2026-07-01", "100.00000000", "2026-07-01T21:00:00Z"),
+        _price(calendar, "2026-07-02", "110.00000000", "2026-07-02T21:00:00Z"),
+    ]
+    mismatch = _runner(mismatch_store, _WrongAuthoritySnapshot({"XYZ": calendar}, good_prices)).run(
+        as_of=_ts("2026-07-03T00:00:00Z"), horizons=("T+1",)
+    )
+    assert mismatch["failed"] == 1
+    assert mismatch_store.append_calls == 0
+
+    leaky = DelayedOutcomeRunnerError("postgresql://user:secret@host/db")
+    assert leaky.code == "unexpected_item_error"
+    assert str(leaky) == "unexpected_item_error"
+
+
+def test_runner_outcome_passes_canonical_and_calibration_dataset_validation():
+    calendar = _xnys_calendar()
+    analysis = _analysis()
+    prices = [
+        _price(calendar, "2026-07-01", "100.00000000", "2026-07-01T21:00:00Z"),
+        _price(calendar, "2026-07-02", "110.00000000", "2026-07-02T21:00:00Z"),
+    ]
+    authority = InMemoryAuthority({"XYZ": calendar}, prices)
+    store = InMemoryOutcomeStore([analysis])
+    _runner(store, authority).run(as_of=_ts("2026-07-03T00:00:00Z"), horizons=("T+1",))
+    outcome = next(iter(store.events.values()))
+
+    validate_canonical_delayed_outcome(
+        outcome, source_analysis=analysis, trusted_market_data_authority=authority
+    )
+    with pytest.raises(LearningEventError):
+        validate_canonical_delayed_outcome(
+            outcome, source_analysis=analysis, trusted_authority_registry=None
+        )
+    with pytest.raises(LearningEventError):
+        validate_canonical_delayed_outcome(
+            replace(outcome, payload={**outcome.payload, "return_pct": "99.00000000"}),
+            source_analysis=analysis,
+            trusted_market_data_authority=authority,
+        )
+
+    policy = CalibrationDatasetPolicy(
+        dataset_as_of="2026-07-10T00:00:00Z",
+        train_end="2026-07-05T00:00:00Z",
+        validation_end="2026-07-07T00:00:00Z",
+        embargo_seconds=0,
+        eligibility_version="elig-v1",
+        split_version="split-v2",
+        producer_version="producer-v1",
+        tenant_id="trustforge",
+        market_data_variant="as_first_known",
+    )
+    manifest = build_confidence_calibration_dataset(
+        [analysis], [outcome], policy=policy, trusted_market_data_authority=authority
+    )
+    assert manifest["row_count"] == 1
+    assert manifest["rows"][0]["ground_truth_direction"] == "bullish"
+    assert manifest["rows"][0]["outcome_pct"] == "10.00000000"
+
+
+def test_negative_zero_partial_analysis_session_local_date_and_early_not_due():
+    assert _persist_decimal(Decimal("-0.000000001")) == "0.00000000"
+    assert _persist_decimal(Decimal("0")) == "0.00000000"
+
+    calendar = _xnys_calendar()
+    partial = replace(
+        _analysis(),
+        payload={**_analysis().payload, "failure": {**_analysis().payload["failure"], "status": "partial"}},
+    )
+    store = InMemoryOutcomeStore([partial])
+    summary = _runner(store, InMemoryAuthority({"XYZ": calendar})).run(
+        as_of=_ts("2026-07-03T00:00:00Z")
+    )
+    assert summary["status"] == "completed"
+    assert summary["skipped_ineligible"] == 1
+    assert summary["created"] == 0
+
+    with pytest.raises(LearningEventError, match="local date must match session label"):
+        VenueCalendar(
+            calendar_id="equity:XNYS:official-2026",
+            timezone="America/New_York",
+            version_available_at="2026-06-01T00:00:00Z",
+            continuous_24_7=False,
+            prediction_cutoff_minutes=15,
+            publication_lag_hours=4,
+            sessions=(CalendarSession("2026-07-01", "open", "2026-07-02T05:00:00Z"),),
+        )
+
+    authority = InMemoryAuthority({"XYZ": calendar})
+    not_due = _runner(InMemoryOutcomeStore([_analysis()]), authority).run(
+        as_of=_ts("2026-07-02T12:00:00Z")
+    )
+    assert not_due["not_due"] == 3
+    assert authority.price_calls == 0
+
+
+def test_learning_events_migration_materials_contract():
+    base = ROOT / "docs" / "db-steps" / "gcp-learning-events"
+    for name in (
+        "pre-check.sql", "migration.sql", "import-verify.sql",
+        "data-check.sql", "rollback.sql", "README.md",
+    ):
+        assert (base / name).is_file(), name
+    migration = (base / "migration.sql").read_text(encoding="utf-8")
+    assert "PRIMARY KEY" in migration
+    assert "UNIQUE (logical_key, revision)" in migration
+    assert "idx_learning_events_predictions" in migration
+    assert "reject_learning_event_mutation" in migration
+    assert "GRANT SELECT, INSERT ON trustforge.learning_events TO trustforge_app_role" in migration
+    assert "GRANT SELECT ON trustforge.learning_events TO trustforge_readonly_role" in migration
+    assert "UPDATE ON trustforge.learning_events TO trustforge_app_role" not in migration
+    rollback = (base / "rollback.sql").read_text(encoding="utf-8")
+    assert "ROLLBACK REFUSED" in rollback

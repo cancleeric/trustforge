@@ -20,6 +20,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from trustforge.delayed_outcome_runner import (
+    DEFAULT_BATCH_DEADLINE_SECONDS,
     DEFAULT_LIMIT,
     DELAYED_OUTCOMES_FLAG,
     EXIT_ITEM_FAILURE,
@@ -49,9 +50,27 @@ _PRECONDITION_STATUSES = frozenset(
 )
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    dry_run_hint = False
+
+    def error(self, message: str) -> None:
+        del message  # never echo caller-supplied argument text into logs/stdout
+        _emit_summary(
+            _precondition_summary(
+                "invalid_configuration",
+                dry_run=self.dry_run_hint,
+                reason="invalid_arguments",
+            )
+        )
+        raise SystemExit(EXIT_PRECONDITION_FAILED)
+
+
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
+    parser = _JsonArgumentParser(
         description="One-shot T+1/T+7/T+14 delayed outcome closer (Cloud Run Job)"
+    )
+    parser.dry_run_hint = (
+        "--dry-run" in tuple(argv) if argv is not None else "--dry-run" in sys.argv[1:]
     )
     parser.add_argument(
         "--dry-run",
@@ -152,6 +171,7 @@ def main(
     connect_factory: Callable[[], Callable[[], Any]] | None = None,
     clock: Callable[[], datetime] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
     rng: random.Random | None = None,
 ) -> int:
     args = _parse_args(argv)
@@ -180,6 +200,9 @@ def main(
         retry_policy = RetryPolicy(
             max_attempts=int(env.get("TRUSTFORGE_DELAYED_OUTCOMES_MAX_ATTEMPTS", "3")),
             total_budget_seconds=float(env.get("TRUSTFORGE_DELAYED_OUTCOMES_RETRY_BUDGET_SEC", "45")),
+        )
+        deadline_seconds = float(
+            env.get("TRUSTFORGE_DELAYED_OUTCOMES_DEADLINE_SEC", str(DEFAULT_BATCH_DEADLINE_SECONDS))
         )
     except (ValueError, TypeError):
         summary = _precondition_summary(
@@ -232,6 +255,7 @@ def main(
         config=config,
         retry_policy=retry_policy,
         sleep=sleep,
+        monotonic=monotonic,
         rng=rng,
     )
     try:
@@ -240,6 +264,7 @@ def main(
             limit=limit,
             dry_run=args.dry_run,
             horizons=tuple(args.horizon) if args.horizon else None,
+            deadline_seconds=deadline_seconds,
         )
     except DelayedOutcomeRunnerError as exc:
         status = exc.code if exc.code in _PRECONDITION_STATUSES else "batch_failed"
@@ -270,9 +295,9 @@ def main(
         return EXIT_ITEM_FAILURE
 
     _emit_summary(summary)
-    if summary.get("status") == "failed" and summary.get("batch_error") == "store_unconfigured":
+    if summary.get("status") == "store_unconfigured" or summary.get("batch_error") == "store_unconfigured":
         return EXIT_PRECONDITION_FAILED
-    return EXIT_OK if summary.get("failed") == 0 else EXIT_ITEM_FAILURE
+    return EXIT_OK if summary.get("status") == "completed" else EXIT_ITEM_FAILURE
 
 
 if __name__ == "__main__":

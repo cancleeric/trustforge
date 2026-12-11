@@ -38,17 +38,19 @@ Cloud Scheduler（UTC cron，建議每小時）
    - `as_first_known`：一旦 `labeled` 或過 72h cutoff 轉 `unavailable` 即為終態（`already_terminal`），後續 provider 修訂不改寫。
    - `latest_official`：官方收盤修訂或晚到資料（D8）到貨時，新增 `outcome_version + 1` 並設 `supersedes_outcome_id = 前一版 outcome_id`；`outcome_version` 從 1 開始嚴格單調遞增（上限 100 版／邏輯鍵）。
    - 晚到資料（`available_at > matures_at + 72h`）不得直接產生 v1 `labeled`，必須先有 `unavailable(LATE_AFTER_CUTOFF)` 前版才能建立 labeled successor。
-5. **資料庫層防分叉**：`INSERT ... ON CONFLICT DO NOTHING` 搭配 `PRIMARY KEY (identity)` 與 `UNIQUE (logical_key, revision)`。若兩個 Job 實例同時分配同一 `outcome_version`，輸家收到 `(logical_key, revision)` 衝突後拋出暫時性錯誤，於重試時重新讀取勝出版本並收斂為 `idempotent`／`already_terminal`，**不需 `fcntl` 或檔案鎖**。
-6. **不可冒充生產权威**：runner 會拒絕 `authority_id`、`calendar_id`、`provider`／`dataset_version`／`methodology_version` 含 `fixture`／`synthetic`／`mock`／`dummy` 的來源，也拒絕 fixture 專用的 `split-v1` methodology；`FixtureAuthorityRegistry` 無法通過 `validate_production_authority`。
+5. **資料庫層防分叉與跨 `as_of` 收斂**：`INSERT ... ON CONFLICT DO NOTHING` 搭配 `PRIMARY KEY (identity)` 與 `UNIQUE (logical_key, revision)`。兩個 Job 以不同牆鐘 `as_of` 產生同一 `outcome_id` 時，`labeled_at`／`available_time` 等執行時戳差異會在衝突後按 `(logical_key, revision)` 重讀勝出事件並驗證語意等價，收斂為 `idempotent`；若為不同語意內容（如 `latest_official` 新行情），則拋出暫時性衝突，於重試時重讀 `current_outcome` 後 supersede 或收斂，**不需檔案鎖**。
+6. **不可冒充生產权威**：runner 會以 NFKC＋`casefold()` 正規化檢查，拒絕 `FixtureAuthorityRegistry`（含子類）及 `authority_id`、`calendar_id`、`provider`／`dataset_version`／`methodology_version` 含 `fixture`／`synthetic`／`mock`／`dummy`／`fake`／`sandbox`／`stub`／`sample` 的來源，也拒絕 `split-v1`／`split_v1` 等變體；並核對 `MarketDataSnapshot.authority_id == authority.authority_id`。
+7. **校準下游銜接**：`delayed_outcome_labeler.validate_canonical_delayed_outcome(..., trusted_market_data_authority=...)` 與 `calibration_dataset.build_confidence_calibration_dataset(..., trusted_market_data_authority=...)` 保留原 fixture 路徑不變，新增向後相容的生產权威驗證分支（向权威重取 PIT 日曆與價格快照並做逐位元 canonical 重算比對）。
 
 ## 2. 啟用前置檢查清單（全部必要）
 
 - [ ] **CEO／Eric 生產排程授權**：Eric 明確核准建立 Cloud Scheduler 與 Cloud Run Job。
 - [ ] **生產價格與日曆权威（#501 §9.1）**：目前 CEO disposition 為 `PRODUCTION SCOPE = EMPTY`。必須先由 CEO/CPO 核准具名 provider、dataset/version、split-adjusted methodology（排除 cash dividend）、授權與 instrument/calendar 對應，並提供通過 `MarketDataAuthorityPort` 契約的 adapter；禁止用 fixture 或 `split-v1` 冒充。
 - [ ] **CDO 受控 migration：`trustforge.learning_events`**（CTO 不建表、不改 schema）：
-  - 必要欄位與約束：`identity TEXT PRIMARY KEY`、`tenant_id TEXT NOT NULL`、`kind TEXT NOT NULL`、`entity_id TEXT NOT NULL`、`revision BIGINT NOT NULL`、`logical_key TEXT NOT NULL`、`available_time TIMESTAMPTZ NOT NULL`、`event_json JSONB NOT NULL`、`UNIQUE (logical_key, revision)`。
-  - 權限：`trustforge_app_role` 僅需 `SELECT, INSERT`（append-only；**不授** `UPDATE`/`DELETE`/`TRUNCATE`，建議加 trigger 拒絕 UPDATE/DELETE）；`trustforge_readonly_role` 僅 `SELECT`。
-  - ⚠️ 若資料表不存在，store 會偵測 SQLSTATE `42P01`／`42501` 並 fail-closed 回報 `store_unconfigured`（exit 2）。
+  - 材料已備妥於 **`docs/db-steps/gcp-learning-events/`**（`pre-check.sql`、`migration.sql`、`import-verify.sql`、`data-check.sql`、`rollback.sql`、`README.md`，**僅材料未執行**），由 CDO 依六步異動流程受控執行。
+  - 必要欄位與約束：`identity TEXT PRIMARY KEY`、`UNIQUE (logical_key, revision)`、`(tenant_id, available_time DESC, entity_id)` 部分索引、envelope 綁定 `CHECK`、拒絕 `UPDATE`/`DELETE`/`TRUNCATE` 的 append-only trigger。
+  - 權限：`trustforge_app_role` 僅 `SELECT, INSERT`；`trustforge_readonly_role` 僅 `SELECT`。
+  - ⚠️ 若資料表不存在或權限不足，store 會偵測 SQLSTATE `42P01`／`42501` 並 fail-closed 回報 `store_unconfigured`（exit 2，含單筆寫入階段發生時）。
 - [ ] **預測事件來源入庫**：runner 從 `trustforge.learning_events` 讀取 `kind='historical_non_evidentiary'` 且 `event_type='analysis-quality.v1'` 的預測。現行 `three_track_wiring.py` 仍寫入容器本機 `FileLearningEventStore`（Cloud Run Job  ephemeral 磁碟），正式啟用前必須先將 `analysis-quality.v1`  emission 接到同一個 Cloud SQL store。
 - [ ] **LLM 路線（#863）與穩定觀察（#1114）**：確認上游預測品質與觀察期結論，避免在管線未穩定時放大結案量。
 - [ ] **安全與成本審查**：依 `AGENTS.md`，涉及安全與成本之變更須完成 harper（CISO）與 gray（CPO）審查及 `/codex-review`。
@@ -86,7 +88,8 @@ Cloud Scheduler（UTC cron，建議每小時）
 | `TRUSTFORGE_DELAYED_OUTCOMES_TENANT` | `trustforge` | 受信 tenant id |
 | `TRUSTFORGE_DELAYED_OUTCOMES_LIMIT` | `200` | 單批預測上限（1..1000） |
 | `TRUSTFORGE_DELAYED_OUTCOMES_MAX_ATTEMPTS` | `3` | 單筆最大嘗試次數（1..10） |
-| `TRUSTFORGE_DELAYED_OUTCOMES_RETRY_BUDGET_SEC` | `45` | 單筆重試總牆鐘預算秒數（指數退避＋jitter 上限） |
+| `TRUSTFORGE_DELAYED_OUTCOMES_RETRY_BUDGET_SEC` | `45` | 單筆重試總牆鐘預算秒數（硬上限 `120`s；指數退避＋jitter 的 sleep 不逾剩餘單筆／批次預算） |
+| `TRUSTFORGE_DELAYED_OUTCOMES_DEADLINE_SEC` | `480` | 批次總牆鐘截止秒數（硬上限 `540`s < Cloud Run `600`s timeout）；到期停止領取新工作 |
 
 ### Exit code 與去敏 summary JSON
 
@@ -94,8 +97,8 @@ Cloud Scheduler（UTC cron，建議每小時）
 |---:|---|---|
 | `0` | `disabled` | 任一開關未開；零副作用，正常結束 |
 | `0` | `completed` | 批次完成且 `failed=0`（含 `dry_run=true` 或 0 筆到期） |
-| `1` | `completed_with_failures` / `failed` | 單筆重試耗盡或驗證失敗（已隔離，其餘筆數仍完成）；需查 Cloud Logging 的 `error_code` |
-| `2` | `authority_unconfigured` / `store_unconfigured` / `invalid_configuration` | 前置未配置或設定錯誤；**絕不编造 outcome**，應停止排程並補齊前置 |
+| `1` | `completed_with_failures` / `failed` / `deadline_exceeded` | 單筆重試耗盡／驗證失敗（已隔離，其餘筆數仍完成），或批次達 `deadline_exceeded`（停止領取新工作，已處理部分保留）；需查 Cloud Logging 的 `error_code` |
+| `2` | `authority_unconfigured` / `store_unconfigured` / `invalid_configuration` | 前置未配置、缺表／權限不足（含單筆 `42P01`／`42501`）或參數／env 錯誤（含 argparse 錯誤，皆輸出單行 JSON）；**絕不编造 outcome**，應停止排程並補齊前置 |
 
 stdout 只輸出一行 JSON summary；日誌僅含 `analysis_digest`（SHA-256 前 16 碼）、`horizon`、`maturity`、`outcome_version`、`attempts`、`error_code`，**不記錄**原始 `analysis_id`、問題文字、DB 密碼／連線字串或原始例外訊息。
 
@@ -107,18 +110,18 @@ REGION=asia-east1
 JOB=trustforge-delayed-outcomes-production
 IMAGE=asia-east1-docker.pkg.dev/${PROJECT}/trustforge/worker:<approved-tag>
 
-# 1) 建立 one-shot Job（先保持雙重開關關閉）
+# 1) 建立 one-shot Job（先保持雙重開關關閉；Secret 掛載為「檔案」，非 env 明文）
 gcloud run jobs create "${JOB}" \
   --project="${PROJECT}" --region="${REGION}" \
   --image="${IMAGE}" \
   --service-account="trustforge-worker-runtime@${PROJECT}.iam.gserviceaccount.com" \
   --set-cloudsql-instances="<project>:${REGION}:squid-postgres-prod" \
-  --set-secrets="TRUSTFORGE_DATABASE_PASSWORD_FILE=trustforge_app:latest" \
-  --set-env-vars="TRUSTFORGE_DATABASE_HOST=/cloudsql/<project>:${REGION}:squid-postgres-prod,CACHE_BACKEND=postgres" \
+  --set-secrets="/var/run/hauth-app/dsn=trustforge_app:latest" \
+  --set-env-vars="TRUSTFORGE_DATABASE_PASSWORD_FILE=/var/run/hauth-app/dsn,TRUSTFORGE_DATABASE_HOST=/cloudsql/<project>:${REGION}:squid-postgres-prod,CACHE_BACKEND=postgres" \
   --command="python" --args="scripts/run_delayed_outcomes.py,--dry-run,--limit,50" \
   --task-timeout=600s --max-retries=0
 
-# 2) Dry-run 驗收：確認雙重開關關閉時 exit 0 且 status=disabled、零 DB 連線
+# 2) 雙重開關關閉時驗收：exit 0、status="disabled"、零 DB 連線
 gcloud run jobs execute "${JOB}" --project="${PROJECT}" --region="${REGION}" --wait
 
 # 3) 前置全部完成後，暫時以 Job 層 args/env 做受控 dry-run（仍不寫入）
@@ -129,10 +132,12 @@ gcloud run jobs update "${JOB}" \
 gcloud run jobs execute "${JOB}" --project="${PROJECT}" --region="${REGION}" --wait
 ```
 
-**Dry-run 驗收標準**：
-- Cloud Logging 無任何 DB 寫入；`trustforge.learning_events` 筆數前後不變。
-- stdout summary：`dry_run=true`、`status="completed"`、`created=0`、`closed=0`，且 `would_create`／`would_close`／`due_by_horizon`（`T+1`／`T+7`／`T+14`）與抽樣預測的預期到期日一致。
-- 日誌與 summary 不含任何密碼、DSN、原始問題或完整 `analysis_id`。
+**Dry-run 分階段驗收標準**：
+- **階段 A（权威 adapter 尚未註冊前）**：`resolve_market_data_authority` 預設無任何內建 adapter（#501 §9.1 scope 仍為 EMPTY），即使設定 `TRUSTFORGE_MARKET_DATA_AUTHORITY=<approved-authority-id>`，預期行為為 **exit 2** 且 stdout 為單行 `{"status":"authority_unconfigured",...}`，在連 DB 前停止、零寫入。程式測試可透過 `register_market_data_authority(name, factory)` 註冊測試用权威驗證完整 dry-run 流程（生產禁用 fixture 註冊）。
+- **階段 B（核准的生產权威 adapter 註冊並完成 CDO migration 後）**：
+  - Cloud Logging 無任何 DB 寫入；`trustforge.learning_events` 筆數前後不變。
+  - stdout summary 為 **exit 0**：`dry_run=true`、`status="completed"`、`created=0`、`closed=0`，且 `would_create`／`would_close`／`due_by_horizon`（`T+1`／`T+7`／`T+14`）與抽樣預測的預期到期日一致。
+- 兩階段的日誌與 summary 皆不得含任何密碼、DSN、原始問題或完整 `analysis_id`。
 
 ## 7. 正式啟用與 Cloud Scheduler 掛載
 

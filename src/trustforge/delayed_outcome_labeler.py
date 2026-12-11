@@ -738,10 +738,27 @@ def validate_canonical_delayed_outcome(
     event: LearningEvent,
     *,
     source_analysis: LearningEvent,
-    trusted_authority_registry: FixtureAuthorityRegistry,
+    trusted_authority_registry: FixtureAuthorityRegistry | None = None,
     predecessor: LearningEvent | None = None,
+    trusted_market_data_authority: Any | None = None,
 ) -> None:
-    """Fail closed unless an event is the exact canonical delayed-outcome schema."""
+    """Fail closed unless an event is the exact canonical delayed-outcome schema.
+
+    Fixture events keep the original ``FixtureAuthorityRegistry`` path.  Events
+    emitted by ``delayed_outcome_runner`` are validated against a production
+    ``MarketDataAuthorityPort`` via ``trusted_market_data_authority``.
+    """
+
+    if trusted_market_data_authority is not None:
+        from .delayed_outcome_runner import validate_production_delayed_outcome
+
+        validate_production_delayed_outcome(
+            event,
+            source_analysis=source_analysis,
+            trusted_authority=trusted_market_data_authority,
+            predecessor=predecessor,
+        )
+        return
 
     payload = event.payload
     provenance = event.provenance
