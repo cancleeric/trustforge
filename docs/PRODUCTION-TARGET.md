@@ -40,7 +40,7 @@ repo 同時有兩套可部署實作，**只有 B 是產品**：
 |---|---|---|---|
 | `trustforge-web-production` | Cloud Run Service | 公開（`https://trustforge.hurricanesoft.com.tw`）| `frontend/Dockerfile.gcp.full`（`App.tsx`，非 manual）|
 | `trustforge-api-production` | Cloud Run Service | 私有（僅 web SA invoker，匿名 403）| 根目錄 `Dockerfile`（`python -m trustforge.web`）|
-| `trustforge-worker-production` | Cloud Run **Job**（one-shot，非 Service）| 無（內部）| `Dockerfile.worker`（image 預設 CMD 為 `--daemon`；**線上 Job spec 覆寫 `command=["python","scripts/run_analysis_flow.py"]`** 去掉 `--daemon`，timeout 600s）|
+| `trustforge-worker-production` | Cloud Run **Job**（one-shot，非 Service）| 無（內部）| `Dockerfile.worker`（image 預設 CMD 為 `--daemon`；**建議 Job 規格統一為 `command=["python"]`、`args=["scripts/run_analysis_flow.py"]`** 去掉 `--daemon`，timeout 600s；若舊規格 `command` 已含腳本路徑，`--args` 只放旗標，勿重複腳本路徑）|
 
 儲存全部使用 Cloud SQL `squid-postgres-prod` 的 `trustforge_db`（`CACHE_BACKEND=postgres`、`COST_LEDGER_BACKEND=postgres`、`ANALYSIS_BACKEND=postgres`）。
 
@@ -53,9 +53,10 @@ repo 同時有兩套可部署實作，**只有 B 是產品**：
 
 - **LLM（#863）**：GCP 生產目前 `llm_mode=off`（規則式信任管線），未接 Bedrock 或 Brain/Anemone；路線待 Eric 決策。
 - **週期排程尚未建立**：`asia-east1` 的 Cloud Scheduler 目前**沒有任何 TrustForge job**；`trustforge-worker-production` 僅手動觸發過 one-shot 驗收。
-- **連接器快取刷新（`fetch_scheduler`）未部署**：worker image 只打包 `scripts/run_analysis_flow.py`，未含 `scripts/fetch_scheduler.py`；線上 `CachedSource` 只讀 `connector_cache`，miss／過期即丟 `CacheMissError`。
+- **連接器快取刷新（`fetch_scheduler`）未部署**：worker image 已打包 `run_analysis_flow.py`／`run_delayed_outcomes*.py`／atomic-batch 閘門腳本，**但仍未含 `scripts/fetch_scheduler.py`**；線上 `CachedSource` 只讀 `connector_cache`，miss／過期即丟 `CacheMissError`。
+- **三軌學習（#1114）與延遲結案（#1115）**：程式已就緒（`PostgresLearningEventStore`／`PostgresDelayedOutcomeStore`），**預設關閉待授權**；上線前需 CDO 完成 `gcp-learning-events` migration 及 Eric／CEO／CPO 核准（見 `docs/runbooks/THREE-TRACK-GCP-ENABLEMENT.md`、`docs/runbooks/DELAYED-OUTCOMES-GCP-JOB.md`）。
 - **每日信任快照（`write_trust_snapshots()`）未由 one-shot Job 寫入**：該函式只在 `--daemon` 分支呼叫；one-shot 只寫 `analysis_snapshots`／`analysis_results`，不更新 `/api/overview` 與 `/api/history` 讀取的信任快照。
-- **Whale Alert／CMC Admin 金鑰管理（#1565）**：`put`/`clear` 僅支援 AWS SSM（#1170 的 SSM epoch 在 GCP 讀取路徑為休眠程式碼），且前端 proxy 未轉發 `X-Admin-Token`／`X-Forwarded-Proto: https`；`etherscan_secret.py` 僅為 SSM 模組，無 `/api/admin/etherscan` 端點或 Admin UI。
+- **Whale Alert／CMC Admin 金鑰管理（#1565）**：程式已支援 PostgreSQL 密鑰後端（AES-256-GCM＋共享撤銷 epoch，見 `docs/db-steps/gcp-connector-credentials/`）與前端 proxy `X-Admin-Token`／fail-closed `X-Forwarded-Proto` 轉發（預設仍 `ssm`）；正式切換待 DBA 執行受控 migration、掛載 KEK、設定 API 後端 env（含 `TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS=1`）與 Eric 生產授權。Etherscan 模組已共用同一 PG 後端，但無 `/api/admin/etherscan` 端點或 Admin UI。
 
 ## 部署紀律
 

@@ -41,7 +41,7 @@ flowchart TB
   subgraph RUN["⑥ GCP Cloud Run 三資源（squid-com-hurricanesoft / asia-east1）"]
     WEB["trustforge-web-production（Service，公開）<br/>Hermes Dashboard（App.tsx）"]
     API["trustforge-api-production（Service，私有）<br/>python -m trustforge.web（僅 web SA invoker）"]
-    WORKER["trustforge-worker-production（Job，one-shot）<br/>Job 覆寫 command=python scripts/run_analysis_flow.py<br/>（去掉 image 預設 --daemon；未掛 Cloud Scheduler）"]
+    WORKER["trustforge-worker-production（Job，one-shot）<br/>建議規格 command=[python]、args=[scripts/run_analysis_flow.py]<br/>（去掉 image 預設 --daemon；未掛 Cloud Scheduler）"]
   end
 
   LLM["LLM（目前關閉 llm_mode=off；路線待 #863 拍板）"]
@@ -84,18 +84,19 @@ query
 |---|---|---|---|
 | **trustforge-web-production** | Cloud Run Service：`frontend/Dockerfile.gcp.full`（`App.tsx`，**非 manual**）＋ `gcp-full-server.mjs` 同源 proxy | 公開（`https://trustforge.hurricanesoft.com.tw`）| Hermes Dashboard UI；以自身 SA 取 ID token 呼叫私有 API |
 | **trustforge-api-production** | Cloud Run Service：根 `Dockerfile`（`python -m trustforge.web`）| 私有（僅 web SA 為 invoker，匿名 403）| 服務儀表板資料：分析、快照、成本、狀態、歷史、admin |
-| **trustforge-worker-production** | Cloud Run **Job**（image `trustforge/worker:v0.29.0`）：**Job spec 覆寫 `command=["python","scripts/run_analysis_flow.py"]`**（timeout 600s、`TRUSTFORGE_ALLOW_PRODUCTION_CONTINUOUS=1`）。⚠️ `Dockerfile.worker` 預設 CMD 其實是 `["python","scripts/run_analysis_flow.py","--daemon"]`，直接跑 image 預設值會進入常駐迴圈直到 Job 逾時 | 無（內部）| one-shot 分支對 5 幣執行 `enqueue_matrix(create_snapshot(coin))`，寫入 `analysis_snapshots`／`analysis_results`／`analysis_stage_runs`；現行 `llm_mode=off` 且非原子批次時 `should_persist=False`，**不寫 `cost_ledger`**（僅 LLM 計費 >0 或原子批次離線收據時才寫入）。**不會**呼叫 `write_trust_snapshots()`，且**尚未掛 Cloud Scheduler**（2026-12-11 實查 `gcloud scheduler jobs list` 無 TrustForge 項目）|
+| **trustforge-worker-production** | Cloud Run **Job**（image `trustforge/worker:v0.29.0`，timeout 600s、`TRUSTFORGE_ALLOW_PRODUCTION_CONTINUOUS=1`）：**建議 Job 規格統一為 `command=["python"]`、`args=["scripts/run_analysis_flow.py"]`**（腳本路徑只放 `args`）。⚠️ `Dockerfile.worker` 預設 CMD 是 `["python","scripts/run_analysis_flow.py","--daemon"]`，直接跑預設值會進入常駐迴圈直到 Job 逾時。**CLI 契約**：`gcloud run jobs execute` **不支援 `--command`**（會 exit 2）；須先 `gcloud run jobs describe` 記錄原始 `command`/`args`，用 `gcloud run jobs update` 修改後再 `gcloud run jobs execute --wait`。若現有線上 Job 的 `command` 已含腳本路徑（`["python","scripts/run_analysis_flow.py"]`），`--args` 只能放旗標／參數（如 `["--coin","BTC"]`），**不可重複放腳本路徑** | 無（內部）| one-shot 分支對 5 幣執行 `enqueue_matrix(create_snapshot(coin))`，寫入 `analysis_snapshots`／`analysis_results`／`analysis_stage_runs`；現行 `llm_mode=off` 且非原子批次時 `should_persist=False`，**不寫 `cost_ledger`**（僅 LLM 計費 >0 或原子批次離線收據時才寫入）。**不會**呼叫 `write_trust_snapshots()`，且**尚未掛 Cloud Scheduler**（2026-12-11 實查 `gcloud scheduler jobs list` 無 TrustForge 項目）|
 
 ## 現行未接項目（2026-12-11 實查，勿誤報為已上線）
 
 - **LLM 關閉中（#863）**：GCP 生產目前 `llm_mode=off`（規則式信任管線），Cloud Run 未設定 AWS 憑證／Bedrock，也未接 Brain／Anemone。啟用 LLM 須由 Eric 決策走跨雲 Bedrock 或集團 Brain／Anemone Gateway。
-- **連接器快取刷新未排程**：`CachedSource.fetch()` 只讀 `connector_cache`（miss／過期即丟 `CacheMissError`，不直打外部 API）。真正寫入快取的 `scripts/fetch_scheduler.py` **未打包進 `Dockerfile.worker`**（僅 `COPY scripts/run_analysis_flow.py`），根 `Dockerfile` 亦未複製 `scripts/`，GCP 上目前沒有刷新 `connector_cache` 的 Job 或排程。
+- **連接器快取刷新未排程**：`CachedSource.fetch()` 只讀 `connector_cache`（miss／過期即丟 `CacheMissError`，不直打外部 API）。`Dockerfile.worker` 已打包 `scripts/run_analysis_flow.py`、`scripts/run_delayed_outcomes.py`／`run_delayed_outcomes_gcp.py` 與 atomic-batch 閘門腳本（`check_atomic_batch_pg_readiness.py`、`verify_atomic_batch_pg_consistency.py`），**但仍未含 `scripts/fetch_scheduler.py`**；根 `Dockerfile` 亦未複製 `scripts/`，GCP 上目前沒有刷新 `connector_cache` 的 Job 或排程。
+- **三軌學習（#1114）與延遲結案（#1115）程式已就緒、預設關閉待授權**：`PostgresLearningEventStore`（設 `ANALYSIS_BACKEND=postgres` 即接線）與 `PostgresDelayedOutcomeStore` 已完成；生產仍需 CDO 執行 `docs/db-steps/gcp-learning-events/` migration，並由 Eric／CEO／CPO 核准後才開啟 `TRUSTFORGE_THREE_TRACK_LEARNING_ENABLED`／`TRUSTFORGE_DELAYED_OUTCOMES_ENABLED`（#1115 另需核准的生產 `MarketDataAuthorityPort`，見 `docs/runbooks/THREE-TRACK-GCP-ENABLEMENT.md`、`docs/runbooks/DELAYED-OUTCOMES-GCP-JOB.md`）。
 - **儀表板每日信任快照未排程**：`/api/overview`（`__trust_snapshot__:{coin}`）與 `/api/history` 所需的 `write_trust_snapshots()` 只在 `run_analysis_flow.py --daemon` 分支內呼叫；線上 one-shot Job 不會執行它，需補 one-shot 快照步驟或獨立排程。
-- **Whale Alert／CMC Admin 金鑰管理在 GCP 未打通（#1565）**：
-  1. `whale_alert_secret.py`／`cmc_secret.py` 的 `put_api_key()`／`clear_api_key()` 僅支援寫入 AWS SSM（env 未設時讀取走 env/file fallback，`resolve_api_key` 不觸發 `-epoch`；但 `put`/`clear` 仍會嘗試寫預設 SSM 參數並 fail-closed）。
-  2. 前端 proxy `frontend/scripts/gcp-full-server.mjs` 的 `FORWARD_REQ_HEADERS` **未轉發 `X-Admin-Token`**（確定性硬阻斷：`web.py` 回 401），且 proxy 本身未設定 `X-Forwarded-Proto: https`（`TRUST_PROXY=1` 時若無上游注入該標頭，`web.py` 會回 426；Cloud Run GFE 對 `*.run.app` 通常會自動注入）。
-  3. #1170（PR #1562）的 SSM `-epoch` 撤銷邏輯在 GCP 讀取路徑為**休眠程式碼**。
-  4. `etherscan_secret.py` 同為 SSM-only 模組，但 `web.py` **沒有 `/api/admin/etherscan` 端點**，前端也無對應 Admin UI，不屬現有 Admin 頁面功能。
+- **Whale Alert／CMC Admin 金鑰管理在 GCP 尚未啟用（#1565，程式缺口已補、待受控上線）**：
+  1. 前端 proxy `frontend/scripts/gcp-full-server.mjs` 已轉發 `X-Admin-Token`，並對 `X-Forwarded-Proto` 採 fail-closed 正規化（取最後非空值且全為 `https` 才轉發 `https`，缺省／多值混雜／非法值一律轉發 `http` 讓後端回 426），不轉發客戶端偽造的 `authorization`/`cookie`/`host`。
+  2. 新增共用後端 `src/trustforge/connector_secret_store.py`：`TRUSTFORGE_CONNECTOR_SECRET_BACKEND=postgres` 時，`whale_alert_secret`／`cmc_secret`／`etherscan_secret` 改走 `trustforge.connector_secrets`（AES-256-GCM 加密，KEK 掛載自 `TRUSTFORGE_CREDENTIAL_KEK_FILE`；共享 `v1:revoked`／`v1:active:<version>` epoch，tombstone 先提交、跨程序立即驅逐快取，單句 MVCC row 讀取先驗 epoch 再解密；`clear` 不需 KEK 以便緊急撤銷）。預設 `ssm` 行為不變，未知 backend 一律 fail-closed。
+  3. **生產尚未切換**：需 DBA 先執行 `docs/db-steps/gcp-connector-credentials/`（`pre-check` → `migration` → `import-verify` → `data-check`），掛載 KEK secret，並於 **API 後端服務**設定 `TRUSTFORGE_CONNECTOR_SECRET_BACKEND=postgres`、`TRUSTFORGE_TRUST_PROXY=1` 與 `TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS=1`（顯式 opt-in 且需 `K_SERVICE` 才綁 `0.0.0.0`），經 Eric 生產授權後於 Admin UI 重新輸入密鑰。
+  4. `web.py` **沒有 `/api/admin/etherscan` 端點**，前端也無對應 Admin UI；Etherscan 模組雖已支援同一 PG 後端，寫入需由受控後端作業呼叫 `etherscan_secret.put_api_key()`。
 
 ## 關鍵邊界
 

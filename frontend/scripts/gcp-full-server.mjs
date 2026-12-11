@@ -28,7 +28,21 @@ const mimeTypes = {
   '.ttf': 'font/ttf',
 }
 // 只轉發安全的客戶端標頭到後端（不轉發 host/cookie/authorization 等）。
-const FORWARD_REQ_HEADERS = ['content-type', 'accept', 'origin', 'sec-fetch-site', 'x-trustforge-run-id', 'x-requested-with']
+const FORWARD_REQ_HEADERS = ['content-type', 'accept', 'origin', 'sec-fetch-site', 'x-trustforge-run-id', 'x-requested-with', 'x-admin-token']
+
+// X-Forwarded-Proto 採 fail-closed：取最後一個非空值（最靠近可信邊界），
+// 且所有非空值皆須為 https 才輸出 https；缺省、空值、多值含非 https 或非法值
+// 一律輸出 http（後端 TRUST_PROXY=1 時對 /api/admin/* 回 426，不 fail-open）。
+function forwardedProto(request) {
+  const raw = request.headers['x-forwarded-proto']
+  const values = (Array.isArray(raw) ? raw : [raw])
+    .flatMap(value => typeof value === 'string' ? value.split(',') : [])
+    .map(value => value.trim().toLowerCase())
+    .filter(Boolean)
+  return values.length > 0 && values.at(-1) === 'https' && values.every(value => value === 'https')
+    ? 'https'
+    : 'http'
+}
 
 function createTokenProvider(audience, fetchRequest) {
   const metadataUrl = new URL(metadataEndpoint)
@@ -96,6 +110,7 @@ async function proxyRequest(request, response, pathWithQuery, backend, getToken,
       return sendJson(response, 413, 'payload_too_large')
     }
   }
+  headers.set('X-Forwarded-Proto', forwardedProto(request))
   headers.set('X-Serverless-Authorization', `Bearer ${await getToken()}`)
   const upstream = await fetchRequest(new URL(pathWithQuery, backend), {
     method: request.method,

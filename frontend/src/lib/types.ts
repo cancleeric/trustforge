@@ -814,7 +814,7 @@ export interface AdminConfigChanges {
 
 export interface WhaleAlertCredentialStatus {
   configured: boolean
-  source: 'ssm' | 'file' | 'environment' | 'unconfigured' | 'unavailable'
+  source: 'ssm' | 'postgres' | 'file' | 'environment' | 'unconfigured' | 'unavailable'
   last_verified_at: string | null
 }
 

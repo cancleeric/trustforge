@@ -22,7 +22,6 @@ Phase3：`/status` 要顯示「最近排程執行」，需要一個跨 run 持�
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import sys
@@ -33,6 +32,8 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+from . import file_locks
 
 
 def _default_run_log_path() -> Path:
@@ -108,7 +109,7 @@ class JsonlSchedulerRunLog(SchedulerRunLog):
     整個讀-比較-寫序列不被打斷**——兩個重疊排程各自進入這段臨界區時，較
     新的一筆若先寫完，較舊的一筆若照著它自己更早讀到的（尚未看到較新一
     筆的）舊狀態判斷「該覆寫」，仍可能把指標蓋回舊值（lost update）。因
-    此整個 compare-and-set 用 `fcntl.flock` 包住（見 `_update_latest_pointer_locked`），
+    此整個 compare-and-set 用 `file_locks` 跨平台檔案鎖包住（見 `_update_pointers_locked`），
     跨行程/跨執行緒序列化，確保最終指標不會倒退。
     """
 
@@ -171,7 +172,7 @@ class JsonlSchedulerRunLog(SchedulerRunLog):
         return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
 
     def _update_pointers_locked(self, record: dict[str, Any]) -> None:
-        """原子 compare-and-set + window 更新：`fcntl.flock` 包住「讀目前指標
+        """原子 compare-and-set + window 更新：`file_locks` 包住「讀目前指標
         → 比較 ts → （可能）覆寫 latest」與「把新記錄併入 recent window
         （依 ts 排序、截斷到 `RECENT_WINDOW_SIZE` 筆）」整段臨界區，跨行程/
         跨執行緒序列化，避免兩個重疊排程交錯造成指標倒退或 window 漏記
@@ -184,8 +185,7 @@ class JsonlSchedulerRunLog(SchedulerRunLog):
         重跑/亂序寫入頂多讓 window 內順序重排，不影響正確性。"""
         self._latest_lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self._latest_lock_path, "a+", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
+            with file_locks.locked(lock_file, exclusive=True):
                 current = self._read_latest_pointer()
                 if current is None or str(record.get("ts", "")) > str(current.get("ts", "")):
                     self._write_latest_pointer(record)
@@ -195,8 +195,6 @@ class JsonlSchedulerRunLog(SchedulerRunLog):
                 window.sort(key=lambda r: str(r.get("ts", "")), reverse=True)
                 window = window[:RECENT_WINDOW_SIZE]
                 self._write_json_atomic(self._recent_path, window)
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def append(self, record: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -382,7 +380,7 @@ class DynamoDBSchedulerRunLog(SchedulerRunLog):
         `append` 動過（`ConditionalCheckFailedException`），代表寫入期間有
         人搶先更新，整個讀-併入-寫循環重試，直到成功或達重試上限——這是
         DynamoDB 上常見的 optimistic concurrency 模式，跟 `JsonlSchedulerRunLog`
-        用 `fcntl.flock` 序列化整個臨界區達到同樣「不會漏記錄」的效果，只是
+        用 `file_locks` 序列化整個臨界區達到同樣「不會漏記錄」的效果，只是
         DynamoDB 沒有跨行程鎖，改用版本號重試取代。
 
         window 內容存整筆原始 record（不只 `source_calls`），格式對齊

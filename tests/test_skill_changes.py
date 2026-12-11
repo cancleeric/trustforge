@@ -9,16 +9,17 @@ def test_locked_log_retries_when_canonical_target_changes_after_lock(tmp_path, m
     resolutions = iter((legacy, persistent, persistent, persistent))
     operations = []
 
-    class RecordingFcntl:
-        LOCK_EX = 1
-        LOCK_UN = 2
+    class RecordingFileLocks:
+        @staticmethod
+        def lock(_handle, *, exclusive=True, blocking=True):
+            operations.append(1)
 
         @staticmethod
-        def flock(_fd, operation):
-            operations.append(operation)
+        def unlock(_handle):
+            operations.append(2)
 
     monkeypatch.setattr(skill_changes, "_canonical_log_path", lambda _path: next(resolutions))
-    monkeypatch.setattr(skill_changes, "fcntl", RecordingFcntl())
+    monkeypatch.setattr(skill_changes, "file_locks", RecordingFileLocks())
 
     with skill_changes._locked_log(legacy) as target:
         assert target == persistent

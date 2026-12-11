@@ -733,6 +733,83 @@ def test_main_respects_bind_host_when_trust_proxy_off(monkeypatch):
     assert captured_addr["addr"][0] == "0.0.0.0"
 
 
+def test_main_cloud_run_managed_ingress_allows_bind_with_explicit_opt_in(monkeypatch):
+    """#1565：Cloud Run 私有 API 服務顯式設 MANAGED_INGRESS=1 且有 K_SERVICE
+    → TRUST_PROXY=1 下允許綁定 0.0.0.0:$PORT（無 nginx sidecar 仍可過健康檢查）。"""
+    monkeypatch.setattr(web, "TRUST_PROXY", True)
+    monkeypatch.setenv("TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS", "1")
+    monkeypatch.setenv("K_SERVICE", "trustforge-api-production")
+    monkeypatch.setenv("TRUSTFORGE_BIND_HOST", "0.0.0.0")
+
+    captured_addr = {}
+
+    class FakeServer:
+        def __init__(self, addr, handler_cls):
+            captured_addr["addr"] = addr
+
+        def serve_forever(self):
+            pass
+
+    monkeypatch.setattr(web, "ThreadingHTTPServer", FakeServer)
+    web.main()
+
+    assert captured_addr["addr"][0] == "0.0.0.0"
+
+
+@pytest.mark.parametrize(
+    ("opt_in", "k_service"),
+    [
+        (None, "trustforge-api-production"),  # 預設關：僅 K_SERVICE 不夠
+        ("", "trustforge-api-production"),
+        ("0", "trustforge-api-production"),
+        ("1", None),                          # 非 Cloud Run（無 K_SERVICE）設旗標無效
+        ("1", ""),
+        ("1", "   "),
+    ],
+)
+def test_main_cloud_run_managed_ingress_requires_opt_in_and_k_service(
+    monkeypatch, opt_in, k_service
+):
+    """缺任一條件即維持強制 127.0.0.1 的 fail-closed 行為。"""
+    monkeypatch.setattr(web, "TRUST_PROXY", True)
+    monkeypatch.delenv("TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS", raising=False)
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    if opt_in is not None:
+        monkeypatch.setenv("TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS", opt_in)
+    if k_service is not None:
+        monkeypatch.setenv("K_SERVICE", k_service)
+    monkeypatch.setenv("TRUSTFORGE_BIND_HOST", "0.0.0.0")
+
+    captured_addr = {}
+
+    class FakeServer:
+        def __init__(self, addr, handler_cls):
+            captured_addr["addr"] = addr
+
+        def serve_forever(self):
+            pass
+
+    monkeypatch.setattr(web, "ThreadingHTTPServer", FakeServer)
+    web.main()
+
+    assert captured_addr["addr"][0] == "127.0.0.1"
+
+
+def test_resolve_bind_host_keeps_explicit_loopback_and_direct_mode():
+    assert web._resolve_bind_host(
+        trust_proxy=True,
+        environ={
+            "TRUSTFORGE_BIND_HOST": "127.0.0.1",
+            "TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS": "1",
+            "K_SERVICE": "svc",
+        },
+    ) == "127.0.0.1"
+    assert web._resolve_bind_host(
+        trust_proxy=False,
+        environ={"TRUSTFORGE_BIND_HOST": "0.0.0.0"},
+    ) == "0.0.0.0"
+
+
 # ── CISO hardening R3（#2a, issue #134）：live token 改為僅接受 Header ────────
 # 移除 query string `?token=` 的支援（過渡期已過）。
 # `web._apply_live_token_header` 行為：

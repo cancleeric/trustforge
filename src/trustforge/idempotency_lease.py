@@ -37,13 +37,12 @@ backend 選擇（env `TRUSTFORGE_IDEMPOTENCY_LEASE_BACKEND`）：
   - `dynamodb`：跨實例共享（多實例部署必須）；用條件式 `PutItem`（owner
     pid 比對 / 過期 / 不存在三態）做原子 acquire，TTL 走 DynamoDB 原生
     ttl 屬性。
-  - `json`（預設，dev/CI/單實例）：本地 JSON 檔案 + `fcntl.flock`；單
+  - `json`（預設，dev/CI/單實例）：本地 JSON 檔案 + `file_locks`；單
     實例下與 in-memory single-flight 重疊，但提供「process 重啟後仍記得
     哪把 key 正在算」的韌性（重啟後不會立刻對同一 key 重複 compute）。
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import os
@@ -55,6 +54,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Literal, Protocol, runtime_checkable
+
+from . import file_locks
 
 # 15 分鐘租約 TTL —— D2.5「15 分鐘 deadline-aware」的具體上界：
 # 重複計費風險窗口 / 單一 key 最多被計算一次的間隔上界（正常結束會立即
@@ -331,7 +332,7 @@ class LeaseBackend(ABC):
 
 
 class JsonLeaseBackend(LeaseBackend):
-    """本地 JSON 檔案實作，靠 `fcntl.flock` 包住整段 read-modify-write
+    """本地 JSON 檔案實作，靠 `file_locks` 包住整段 read-modify-write
     保證跨行程原子（單機多實例也安全）。預設 backend（dev/CI/單實例）。"""
 
     def __init__(
@@ -398,8 +399,7 @@ class JsonLeaseBackend(LeaseBackend):
     def _try_acquire_locked(self, key: str, owner_id: str, ttl_seconds: int) -> bool:
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self._lock_path, "a+", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
+            with file_locks.locked(lock_file, exclusive=True):
                 now = self._clock()
                 data = self._load()
                 existing = data.get(key)
@@ -417,25 +417,21 @@ class JsonLeaseBackend(LeaseBackend):
                 }
                 self._write(data)
                 return True
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def release(self, key: str, owner_id: str) -> None:
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self._lock_path, "a+", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                data = self._load()
-                existing = data.get(key)
-                # 精確比對完整 owner（pid+uuid）：接手後的舊 leader 的 uuid
-                # 與新 leader 不同，不會誤刪新 leader 的租約。
-                if existing is not None and existing.get("owner_id") == owner_id:
-                    data.pop(key, None)
-                    self._write(data)
-            except Exception:  # noqa: BLE001 — reconcile 失敗不 raise
-                pass
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            with file_locks.locked(lock_file, exclusive=True):
+                try:
+                    data = self._load()
+                    existing = data.get(key)
+                    # 精確比對完整 owner（pid+uuid）：接手後的舊 leader 的 uuid
+                    # 與新 leader 不同，不會誤刪新 leader 的租約。
+                    if existing is not None and existing.get("owner_id") == owner_id:
+                        data.pop(key, None)
+                        self._write(data)
+                except Exception:  # noqa: BLE001 — reconcile 失敗不 raise
+                    pass
 
     def is_held(self, key: str) -> bool:
         existing = self._load().get(key)

@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
+from . import file_locks
+
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +160,7 @@ class _DynamoDBActivationLockBackend:
 
 
 # ---------------------------------------------------------------------------
-# Fallback backend: JSON file + fcntl.flock (single-machine durably-atomic)
+# Fallback backend: JSON file + file_locks (single-machine durably-atomic)
 # ---------------------------------------------------------------------------
 
 class _JsonActivationLockBackend:
@@ -210,15 +212,19 @@ class _JsonActivationLockBackend:
     def _lock_fd(self) -> tuple[int, TextIO]:
         self._lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o644)
-        fcntl = __import__("fcntl")
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        return lock_fd, os.fdopen(os.dup(lock_fd), "w+")
+        try:
+            file_locks.lock(lock_fd, exclusive=True)
+            return lock_fd, os.fdopen(os.dup(lock_fd), "w+")
+        except BaseException:
+            os.close(lock_fd)
+            raise
 
     def _unlock_fd(self, lock_fd: int, fh: TextIO) -> None:
-        fcntl = __import__("fcntl")
-        fh.close()
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
+        try:
+            fh.close()
+            file_locks.unlock(lock_fd)
+        finally:
+            os.close(lock_fd)
 
     def acquire(self, target: str, owner_id: str, ttl_seconds: int) -> bool:
         try:

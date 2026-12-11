@@ -66,6 +66,41 @@ def test_connection_params_custom_identity_and_port(
     assert isinstance(params["port"], int)
 
 
+def test_connection_params_explicit_env_overrides_ambient(
+    pg_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TRUSTFORGE_DATABASE_HOST", "ambient-host")
+    pw = tmp_path / "explicit_pw"
+    pw.write_text("explicit-secret\n", encoding="utf-8")
+    params = pg_connect.connection_params_from_env(env={
+        "TRUSTFORGE_DATABASE_HOST": "explicit-host",
+        "TRUSTFORGE_DATABASE_PORT": "5433",
+        "TRUSTFORGE_DATABASE_PASSWORD_FILE": str(pw),
+    })
+    assert params["host"] == "explicit-host"
+    assert params["port"] == 5433
+    assert params["password"] == "explicit-secret"
+    with pytest.raises(RuntimeError, match="^PostgreSQL configuration is required$"):
+        pg_connect.connection_params_from_env(env={})
+
+
+def test_make_connect_accepts_explicit_env(
+    pg_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_psycopg: list[dict]
+) -> None:
+    pw = tmp_path / "explicit_pw"
+    pw.write_text("make-connect-secret\n", encoding="utf-8")
+    connector = pg_connect.make_connect(env={
+        "TRUSTFORGE_DATABASE_HOST": "explicit-pg.internal",
+        "TRUSTFORGE_DATABASE_PASSWORD_FILE": str(pw),
+    })
+    assert fake_psycopg == []
+    assert connector() == {"connection_index": 1}
+    assert fake_psycopg[0]["host"] == "explicit-pg.internal"
+    assert fake_psycopg[0]["password"] == "make-connect-secret"
+    with pytest.raises(RuntimeError, match="^PostgreSQL configuration is required$"):
+        pg_connect.make_connect(env={})
+
+
 def test_connection_params_accepts_max_length_password(
     pg_env: Path,
 ) -> None:
