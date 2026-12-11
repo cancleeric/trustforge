@@ -61,10 +61,9 @@ class FakePostgres:
         self.rows: dict[str, dict] = {}
         self.table_exists = True
         self.fail_sqlstate: str | None = None
-        self.secret_select_count = 0
+        self.row_select_count = 0
         self.epoch_select_count = 0
-        self.on_first_epoch_select = None
-        self.on_secret_select = None
+        self.on_row_select = None
         self.before_activate = None
         self.statements: list[str] = []
 
@@ -101,30 +100,26 @@ class FakeConnection:
                 row = db.rows.get(provider)
                 result = (row["epoch"],) if row is not None else None
                 db.epoch_select_count += 1
-                hook = db.on_first_epoch_select
-                db.on_first_epoch_select = None
-            if hook is not None:
-                hook()
             return FakeCursor([result] if result is not None else [])
 
-        if sql == store._READ_SECRET_SQL:
-            provider, epoch = params
+        if sql == store._READ_ROW_SQL:
+            provider = params[0]
             with db.lock:
                 row = db.rows.get(provider)
-                matched = (
-                    row is not None
-                    and row["epoch"] == epoch
-                    and row["epoch"].startswith("v1:active:")
-                )
+                # Single MVCC row snapshot taken at statement start.
                 result = (
-                    (row["secret_version"], row["ciphertext"], row["nonce"])
-                    if matched
+                    (
+                        row["secret_version"],
+                        row["ciphertext"],
+                        row["nonce"],
+                        row["epoch"],
+                    )
+                    if row is not None
                     else None
                 )
-                if matched:
-                    db.secret_select_count += 1
-                hook = db.on_secret_select
-                db.on_secret_select = None
+                db.row_select_count += 1
+                hook = db.on_row_select
+                db.on_row_select = None
             if hook is not None:
                 hook()
             return FakeCursor([result] if result is not None else [])
@@ -165,8 +160,21 @@ class FakeConnection:
         raise AssertionError(f"unexpected SQL (runtime DDL is forbidden): {sql}")
 
 
+DECRYPT_CALLS: list[str] = []
+
+
 @pytest.fixture(autouse=True)
 def _isolate_secret_modules(monkeypatch):
+    DECRYPT_CALLS.clear()
+    real_decrypt = store.decrypt_secret
+
+    def counting_decrypt(kek, ciphertext, nonce, *, provider, secret_version):
+        DECRYPT_CALLS.append(provider)
+        return real_decrypt(
+            kek, ciphertext, nonce, provider=provider, secret_version=secret_version
+        )
+
+    monkeypatch.setattr(store, "decrypt_secret", counting_decrypt)
     for module, _, _, key_env in MODULES:
         monkeypatch.setattr(module, "_pg_store", None)
         module.invalidate_cache()
@@ -343,9 +351,9 @@ def test_two_independent_stores_share_put_rotate_and_clear_revocation():
     api = _make_pg_store(db)     # 模擬 API 程序
     worker = _make_pg_store(db)  # 模擬 Worker 程序
 
-    # 初始未配置 → unconfigured，且不讀密文
+    # 初始未配置 → unconfigured，且不解密
     assert worker.resolve() == (None, "unconfigured")
-    assert db.secret_select_count == 0
+    assert DECRYPT_CALLS == []
 
     # A 寫入 → B 讀到，DB 只存密文
     assert api.put(SECRET_V1) == store.SecretStatus(True, "postgres", None)
@@ -362,8 +370,8 @@ def test_two_independent_stores_share_put_rotate_and_clear_revocation():
     assert worker._cached_value is None
     assert worker.resolve() == (SECRET_V2, "postgres")
 
-    # A clear → B 暖快取立即撤銷；tombstone 狀態完全不 SELECT 密文
-    selects_before_clear = db.secret_select_count
+    # A clear → B 暖快取立即撤銷；tombstone 狀態絕不解密
+    decrypts_before_clear = len(DECRYPT_CALLS)
     assert api.clear() == store.SecretStatus(False, "unconfigured", None)
     assert db.rows["whale-alert"]["ciphertext"] is None
     assert db.rows["whale-alert"]["nonce"] is None
@@ -374,7 +382,7 @@ def test_two_independent_stores_share_put_rotate_and_clear_revocation():
     assert worker.resolve(force_refresh=True) == (None, "unconfigured")
     fresh_worker = _make_pg_store(db)
     assert fresh_worker.resolve() == (None, "unconfigured")
-    assert db.secret_select_count == selects_before_clear
+    assert len(DECRYPT_CALLS) == decrypts_before_clear
 
     # 撤銷後可重新啟用
     assert api.put(SECRET_V1) == store.SecretStatus(True, "postgres", None)
@@ -382,40 +390,40 @@ def test_two_independent_stores_share_put_rotate_and_clear_revocation():
 
 
 def test_tombstone_never_reads_ciphertext_even_if_row_still_has_ciphertext():
-    """防禦縱深：即使 DB 異常殘留密文，只要 epoch 是 v1:revoked 就絕不 SELECT 密文。"""
+    """防禦縱深：即使 DB 異常殘留密文，只要 epoch 是 v1:revoked 就絕不解密。"""
     db = FakePostgres()
     api = _make_pg_store(db)
     worker = _make_pg_store(db)
     api.put(SECRET_V1)
     assert worker.resolve() == (SECRET_V1, "postgres")
-    selects = db.secret_select_count
+    decrypts = len(DECRYPT_CALLS)
     db.rows["whale-alert"]["epoch"] = store.make_revoked_epoch()
     assert worker.resolve() == (None, "unavailable")
     assert worker.resolve() == (None, "unconfigured")
-    assert db.secret_select_count == selects
+    assert len(DECRYPT_CALLS) == decrypts
 
 
 def test_clear_commits_between_epoch_and_ciphertext_select_aborts_read():
+    """單句 MVCC row 讀取：暖快取期間另一實例 clear → 單句 SELECT 直接看到
+    revoked row（在任何隔離層級都不會新舊混讀），立即驅逐且不解密。"""
     db = FakePostgres()
     api = _make_pg_store(db)
     worker = _make_pg_store(db)
     api.put(SECRET_V1)
-    worker.invalidate_cache()
+    assert worker.resolve() == (SECRET_V1, "postgres")
 
-    selects_before = db.secret_select_count
-
-    def revoke_after_first_epoch():
-        api.clear()
-
-    db.on_first_epoch_select = revoke_after_first_epoch
+    decrypts_before = len(DECRYPT_CALLS)
+    assert api.clear() == store.SecretStatus(False, "unconfigured", None)
     assert worker.resolve() == (None, "unavailable")
     assert worker._cached_value is None
-    # WHERE epoch = before_epoch 擋下，worker 未讀密文
-    assert db.secret_select_count == selects_before
+    assert len(DECRYPT_CALLS) == decrypts_before
     assert worker.resolve() == (None, "unconfigured")
+    assert len(DECRYPT_CALLS) == decrypts_before
 
 
 def test_clear_during_ciphertext_read_is_detected_and_never_cached():
+    """單句 SELECT 取得 active 快照後、解密完成前另一實例 clear → 解密後
+    epoch 複核發現已變更為 revoked，拒絕回傳且不得寫入快取。"""
     db = FakePostgres()
     api = _make_pg_store(db)
     worker = _make_pg_store(db)
@@ -425,7 +433,7 @@ def test_clear_during_ciphertext_read_is_detected_and_never_cached():
     def revoke_mid_read():
         api.clear()
 
-    db.on_secret_select = revoke_mid_read
+    db.on_row_select = revoke_mid_read
     assert worker.resolve() == (None, "unavailable")
     assert worker._cached_value is None and worker._cached_epoch is None
     assert worker.resolve() == (None, "unconfigured")
@@ -440,7 +448,7 @@ def test_local_invalidation_during_read_is_not_overwritten():
     def local_reset():
         api.invalidate_cache()
 
-    db.on_secret_select = local_reset
+    db.on_row_select = local_reset
     assert api.resolve() == (None, "unavailable")
     assert api._cached_value is None
 
@@ -588,14 +596,23 @@ def test_pg_mode_missing_kek_fails_closed_for_put_clear_and_resolve(
 
     assert module.put_api_key(SECRET_V1) == store.SecretStatus(True, "postgres", None)
     assert module.resolve_api_key() == (SECRET_V1, "postgres")
+    worker = store.PostgresConnectorSecretStore(
+        provider, connect=db.connect, kek_loader=lambda: KEK
+    )
+    assert worker.resolve() == (SECRET_V1, "postgres")
 
-    # KEK 掛載消失 → 暖快取也不得發放；put/clear 一律 fail-closed
+    # KEK 掛載消失 → resolve/put 一律 fail-closed（暖快取也不得發放）；
+    # 但 clear 不需 KEK，必須能提交 tombstone，讓 KEK 正常的 worker 立即撤銷。
     kek_path.unlink()
     assert module.resolve_api_key() == (None, "unavailable")
     with pytest.raises(store.ConnectorSecretStoreError):
         module.put_api_key(SECRET_V2)
-    with pytest.raises(store.ConnectorSecretStoreError):
-        module.clear_api_key()
+    assert module.clear_api_key() == store.SecretStatus(False, "unconfigured", None)
+    assert db.rows[provider]["epoch"].startswith("v1:revoked:")
+    assert db.rows[provider]["ciphertext"] is None
+    assert worker.resolve() == (None, "unavailable")
+    assert worker._cached_value is None
+    assert worker.resolve() == (None, "unconfigured")
 
 
 def test_pg_mode_does_not_silently_fallback_to_env_unless_explicitly_enabled(
@@ -624,6 +641,80 @@ def test_pg_mode_does_not_silently_fallback_to_env_unless_explicitly_enabled(
         "env-whale-key-1234567890",
         "environment",
     )
+
+
+def test_clear_with_env_fallback_enabled_reports_active_local_source(monkeypatch):
+    db = FakePostgres()
+    monkeypatch.setenv(store.ALLOW_ENV_FALLBACK_ENV, "1")
+    monkeypatch.setenv("CMC_PRO_API_KEY", "env-cmc-key-still-active-123456")
+    pg = store.PostgresConnectorSecretStore(
+        "cmc",
+        connect=db.connect,
+        kek_loader=lambda: KEK,
+        local_fallback=cmc_secret._fallback_local_or_env,
+    )
+    pg.put(SECRET_V1)
+    assert pg.clear() == store.SecretStatus(True, "environment", None)
+    assert db.rows["cmc"]["ciphertext"] is None
+    assert db.rows["cmc"]["epoch"].startswith("v1:revoked:")
+
+
+def test_read_failure_logs_sanitized_error_type_and_sqlstate(caplog):
+    db = FakePostgres()
+    sensitive_detail = "secret-db-detail /var/run/secrets/kek-path"
+    pg = store.PostgresConnectorSecretStore(
+        "whale-alert",
+        connect=db.connect,
+        kek_loader=lambda: (_ for _ in ()).throw(
+            store.ConnectorSecretStoreError("credential KEK is unavailable")
+        ),
+    )
+    with caplog.at_level(logging.ERROR):
+        assert pg.resolve() == (None, "unavailable")
+    assert "error_type=ConnectorSecretStoreError" in caplog.text
+    assert "sqlstate=-" in caplog.text
+    assert "credential KEK is unavailable" not in caplog.text
+
+    caplog.clear()
+    db.fail_sqlstate = "42501"
+    ok_pg = _make_pg_store(db)
+    with caplog.at_level(logging.ERROR):
+        assert ok_pg.resolve() == (None, "unavailable")
+    assert "error_type=InsufficientPrivilege" in caplog.text
+    assert "sqlstate=42501" in caplog.text
+    assert "permission denied" not in caplog.text
+
+    caplog.clear()
+    db.fail_sqlstate = None
+
+    def broken_connect():
+        raise psycopg.OperationalError(sensitive_detail)
+
+    broken_pg = store.PostgresConnectorSecretStore(
+        "whale-alert", connect=broken_connect, kek_loader=lambda: KEK
+    )
+    with caplog.at_level(logging.ERROR):
+        assert broken_pg.resolve() == (None, "unavailable")
+    assert "error_type=OperationalError" in caplog.text
+    assert sensitive_detail not in caplog.text
+
+
+@pytest.mark.parametrize("module", [m[0] for m in MODULES])
+def test_get_pg_store_singleton_is_thread_safe(module):
+    barrier = threading.Barrier(8)
+    instances = []
+
+    def get_instance():
+        barrier.wait(timeout=5)
+        instances.append(module._get_pg_store())
+
+    threads = [threading.Thread(target=get_instance) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert len(instances) == 8
+    assert all(instance is instances[0] for instance in instances)
 
 
 @pytest.mark.parametrize("provider_module", MODULES)

@@ -44,6 +44,7 @@ test('forwards x-admin-token and defaults x-forwarded-proto to https without lea
       Accept: 'application/json',
       Origin: 'https://trustforge.example',
       'X-Admin-Token': adminToken,
+      'X-Forwarded-Proto': 'https',
       Authorization: 'Bearer spoofed-browser-value',
       Cookie: 'session=spoofed',
       'X-Serverless-Authorization': 'Bearer spoofed',
@@ -74,15 +75,18 @@ test('normalizes inbound x-forwarded-proto to the first http/https value and rej
   const { requests, url } = await start(t)
   const cases = [
     ['https', 'https'],
+    ['HTTPS', 'https'],
+    ['https, https', 'https'],
     ['http', 'http'],
-    ['HTTPS, http', 'https'],
-    [' http , https ', 'http'],
-    ['ftp', 'https'],
-    ['javascript:alert(1)', 'https'],
-    ['https://evil.example', 'https'],
-    ['', 'https'],
+    ['https, http', 'http'],
+    ['http, https', 'http'],
+    ['ftp', 'http'],
+    ['javascript:alert(1)', 'http'],
+    ['https://evil.example', 'http'],
+    ['', 'http'],
+    ['   ', 'http'],
   ]
-  for (const [inbound, expected] of cases) {
+  for (const [inbound] of cases) {
     const result = await fetch(url + '/api/admin/cmc', {
       method: 'POST',
       body: JSON.stringify({ action: 'test' }),
@@ -95,6 +99,19 @@ test('normalizes inbound x-forwarded-proto to the first http/https value and rej
     proxyCalls.map(request => request.headers.get('x-forwarded-proto')),
     cases.map(([, expected]) => expected),
   )
+})
+
+test('fails closed to http when x-forwarded-proto is absent and forwards x-admin-token on GET /api/admin/cmc', async t => {
+  const { requests, url } = await start(t)
+  const adminToken = ['unit', 'test', 'admin', 'token', '0123456789abcdef'].join('-')
+  const result = await fetch(url + '/api/admin/cmc', {
+    headers: { 'X-Admin-Token': adminToken },
+  })
+  assert.equal(result.status, 200)
+  const [, proxy] = requests
+  assert.equal(proxy.url.pathname, '/api/admin/cmc')
+  assert.equal(proxy.headers.get('x-admin-token'), adminToken)
+  assert.equal(proxy.headers.get('x-forwarded-proto'), 'http')
 })
 
 test('forwards GET query and custom run headers on the full /api surface', async t => {

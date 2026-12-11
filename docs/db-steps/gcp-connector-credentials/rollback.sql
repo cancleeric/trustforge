@@ -12,8 +12,7 @@ DO $t$ BEGIN
   END IF;
 END $t$;
 
-REVOKE ALL ON trustforge.connector_secrets FROM trustforge_app_role;
-REVOKE ALL ON trustforge.connector_secrets FROM trustforge_readonly_role;
+-- DROP TABLE 會一併移除表上 ACL；不先 REVOKE 以確保表不存在時也可冪等重跑。
 DROP TABLE IF EXISTS trustforge.connector_secrets;
 
 COMMIT;

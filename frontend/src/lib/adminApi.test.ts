@@ -133,6 +133,24 @@ describe('Whale Alert Admin API', () => {
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.error.code).toBe('parse_error')
   })
+
+  it.each([
+    ['get', undefined],
+    ['set', 'write-only-whale-key-123456'],
+    ['test', undefined],
+    ['clear', undefined],
+  ] as const)('accepts source postgres on %s response', async (action, key) => {
+    const data = { configured: true, source: 'postgres', last_verified_at: null }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(jsonResponse(200, { ok: true, data })),
+    )
+    const result = action === 'get'
+      ? await getWhaleAlertCredentialStatus('admin-token')
+      : await updateWhaleAlertCredential('admin-token', action, key)
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.data).toEqual(data)
+  })
 })
 
 describe('CoinMarketCap Admin API', () => {
@@ -177,6 +195,24 @@ describe('CoinMarketCap Admin API', () => {
     const result = await getCmcCredentialStatus('admin-token')
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.error.code).toBe('parse_error')
+  })
+
+  it.each([
+    ['get', undefined],
+    ['set', 'write-only-cmc-key-123456'],
+    ['test', undefined],
+    ['clear', undefined],
+  ] as const)('accepts source postgres on %s response', async (action, key) => {
+    const data = { configured: true, source: 'postgres', last_verified_at: null }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(jsonResponse(200, { ok: true, data })),
+    )
+    const result = action === 'get'
+      ? await getCmcCredentialStatus('admin-token')
+      : await updateCmcCredential('admin-token', action, key)
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.data).toEqual(data)
   })
 })
 

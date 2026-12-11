@@ -30,6 +30,7 @@ _cached_value: str | None = None
 _cached_at = 0.0
 _last_verified_at: str | None = None
 _pg_store: _store.PostgresConnectorSecretStore | None = None
+_pg_store_lock = threading.Lock()
 
 SecretStatus = _store.SecretStatus
 
@@ -37,10 +38,12 @@ SecretStatus = _store.SecretStatus
 def _get_pg_store() -> _store.PostgresConnectorSecretStore:
     global _pg_store
     if _pg_store is None:
-        _pg_store = _store.PostgresConnectorSecretStore(
-            "etherscan",
-            local_fallback=_fallback_local_or_env,
-        )
+        with _pg_store_lock:
+            if _pg_store is None:
+                _pg_store = _store.PostgresConnectorSecretStore(
+                    "etherscan",
+                    local_fallback=_fallback_local_or_env,
+                )
     return _pg_store
 
 

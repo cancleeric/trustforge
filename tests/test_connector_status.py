@@ -124,6 +124,34 @@ def test_auxiliary_env_pointer_counts_as_configured(clean_env) -> None:
     assert rows["whale-alert"]["credential_present"] is True
 
 
+def test_postgres_secret_backend_with_kek_pointer_counts_as_configured(clean_env) -> None:
+    """#1565：PG 後端 + KEK 掛載指標 → 三個支援的連接器視為已配置；
+    不支援 PG 後端的 arkham-intel 不得被誤判為 ready，且不洩漏 KEK 路徑。"""
+    clean_env["TRUSTFORGE_CONNECTOR_SECRET_BACKEND"] = "postgres"
+    clean_env["TRUSTFORGE_CREDENTIAL_KEK_FILE"] = "/var/run/secrets/connector-kek"
+    rows = _by_name(
+        connector_credential_statuses(clean_env, enabled_fn=lambda name: True)
+    )
+    for name in ("whale-alert", "coinmarketcap-price", "etherscan-whale"):
+        assert rows[name]["credential_present"] is True
+        assert rows[name]["source_state"] == "ready"
+    assert rows["arkham-intel"]["credential_present"] is False
+    assert rows["arkham-intel"]["source_state"] == "credential-gated"
+    assert "/var/run/secrets/connector-kek" not in json.dumps(rows)
+
+
+def test_postgres_secret_backend_without_kek_pointer_stays_credential_gated(
+    clean_env,
+) -> None:
+    clean_env["TRUSTFORGE_CONNECTOR_SECRET_BACKEND"] = "postgres"
+    rows = _by_name(
+        connector_credential_statuses(clean_env, enabled_fn=lambda name: True)
+    )
+    for name in ("whale-alert", "coinmarketcap-price", "etherscan-whale"):
+        assert rows[name]["credential_present"] is False
+        assert rows[name]["source_state"] == "credential-gated"
+
+
 def test_operator_disabled_connector_surfaces_blocked_with_non_secret_reason(
     clean_env,
 ) -> None:

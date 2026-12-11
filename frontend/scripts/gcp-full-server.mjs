@@ -30,13 +30,18 @@ const mimeTypes = {
 // 只轉發安全的客戶端標頭到後端（不轉發 host/cookie/authorization 等）。
 const FORWARD_REQ_HEADERS = ['content-type', 'accept', 'origin', 'sec-fetch-site', 'x-trustforge-run-id', 'x-requested-with', 'x-admin-token']
 
-// X-Forwarded-Proto 只接受入站首值 http/https（Cloud Run HTTPS 入口預設 https），
-// 其餘偽造值一律收斂為 https；絕不原樣轉發未驗證的 forwarded 標頭。
+// X-Forwarded-Proto 採 fail-closed：取最後一個非空值（最靠近可信邊界），
+// 且所有非空值皆須為 https 才輸出 https；缺省、空值、多值含非 https 或非法值
+// 一律輸出 http（後端 TRUST_PROXY=1 時對 /api/admin/* 回 426，不 fail-open）。
 function forwardedProto(request) {
   const raw = request.headers['x-forwarded-proto']
-  const first = (Array.isArray(raw) ? raw[0] : raw)?.split(',', 1)[0]
-  const candidate = first?.trim().toLowerCase()
-  return candidate === 'https' || candidate === 'http' ? candidate : 'https'
+  const values = (Array.isArray(raw) ? raw : [raw])
+    .flatMap(value => typeof value === 'string' ? value.split(',') : [])
+    .map(value => value.trim().toLowerCase())
+    .filter(Boolean)
+  return values.length > 0 && values.at(-1) === 'https' && values.every(value => value === 'https')
+    ? 'https'
+    : 'http'
 }
 
 function createTokenProvider(audience, fetchRequest) {

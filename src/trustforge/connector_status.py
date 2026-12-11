@@ -20,6 +20,11 @@ key file (`whale_alert_secret`). This module reports it configured when the
 env var, the key-file env pointer, or an explicit SSM parameter env override
 is set; deployments relying on the built-in default SSM parameter should set
 ``TRUSTFORGE_WHALE_ALERT_SSM_PARAMETER`` so the status reflects reality.
+For Whale Alert / CMC / Etherscan (#1565), when
+``TRUSTFORGE_CONNECTOR_SECRET_BACKEND=postgres`` and a
+``TRUSTFORGE_CREDENTIAL_KEK_FILE`` pointer is set, the credential boundary is
+treated as configured because the actual key lives in PostgreSQL (pure env
+check: no file or DB read; runtime reads still fail closed if DB/KEK is bad).
 """
 from __future__ import annotations
 
@@ -65,6 +70,9 @@ class ConnectorCredential:
     credential_optional: bool = False
     # Honest reason shown with ``ready`` when running without an optional key.
     optional_reason: str = ""
+    # When set, this connector supports the shared PostgreSQL secret store
+    # (#1565), so backend=postgres + a KEK file pointer counts as configured.
+    pg_secret_provider: str | None = None
 
     def effective_source_names(self) -> tuple[str, ...]:
         return self.source_names or (self.name,)
@@ -79,6 +87,7 @@ CREDENTIALED_CONNECTORS: tuple[ConnectorCredential, ...] = (
             "TRUSTFORGE_WHALE_ALERT_API_KEY_FILE",
             "TRUSTFORGE_WHALE_ALERT_SSM_PARAMETER",
         ),
+        pg_secret_provider="whale-alert",
     ),
     ConnectorCredential(
         name="arkham-intel",
@@ -106,6 +115,7 @@ CREDENTIALED_CONNECTORS: tuple[ConnectorCredential, ...] = (
             "TRUSTFORGE_CMC_API_KEY_FILE",
             "TRUSTFORGE_CMC_SSM_PARAMETER",
         ),
+        pg_secret_provider="cmc",
     ),
     ConnectorCredential(
         name="etherscan-whale",
@@ -115,6 +125,7 @@ CREDENTIALED_CONNECTORS: tuple[ConnectorCredential, ...] = (
             "TRUSTFORGE_ETHERSCAN_API_KEY_FILE",
             "TRUSTFORGE_ETHERSCAN_SSM_PARAMETER",
         ),
+        pg_secret_provider="etherscan",
     ),
     ConnectorCredential(
         name="cryptopanic",
@@ -134,7 +145,14 @@ CREDENTIALED_CONNECTORS: tuple[ConnectorCredential, ...] = (
 def _credential_present(spec: ConnectorCredential, env: Mapping[str, str]) -> bool:
     if env.get(spec.credential_env, "").strip():
         return True
-    return any(env.get(name, "").strip() for name in spec.auxiliary_env)
+    if any(env.get(name, "").strip() for name in spec.auxiliary_env):
+        return True
+    return (
+        spec.pg_secret_provider is not None
+        and env.get("TRUSTFORGE_CONNECTOR_SECRET_BACKEND", "").strip().lower()
+        == "postgres"
+        and bool(env.get("TRUSTFORGE_CREDENTIAL_KEK_FILE", "").strip())
+    )
 
 
 def connector_credential_statuses(

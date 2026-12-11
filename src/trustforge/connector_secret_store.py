@@ -55,9 +55,11 @@ _AAD_PREFIX = "trustforge-connector-secret/v1"
 _READ_EPOCH_SQL = (
     "SELECT epoch FROM trustforge.connector_secrets WHERE provider = %s"
 )
-_READ_SECRET_SQL = (
-    "SELECT secret_version, ciphertext, nonce "
-    "FROM trustforge.connector_secrets WHERE provider = %s AND epoch = %s"
+# Single-statement MVCC row read: (secret_version, ciphertext, nonce, epoch) are
+# always from one consistent row snapshot under any transaction isolation level.
+_READ_ROW_SQL = (
+    "SELECT secret_version, ciphertext, nonce, epoch "
+    "FROM trustforge.connector_secrets WHERE provider = %s"
 )
 _TOMBSTONE_SQL = (
     "INSERT INTO trustforge.connector_secrets "
@@ -362,6 +364,17 @@ class PostgresConnectorSecretStore:
             raise ConnectorSecretStoreError("invalid connector secret epoch")
         return epoch
 
+    def _read_row(self, conn) -> tuple:
+        row = conn.execute(_READ_ROW_SQL, (self._provider,)).fetchone()
+        if row is None:
+            return None, None, None, None
+        if not isinstance(row, (tuple, list)) or len(row) != 4:
+            raise ConnectorSecretStoreError("invalid connector secret row")
+        secret_version, ciphertext, nonce, epoch = row
+        if epoch is not None and (not isinstance(epoch, str) or not epoch.strip()):
+            raise ConnectorSecretStoreError("invalid connector secret epoch")
+        return secret_version, ciphertext, nonce, epoch
+
     def _write_tombstone(self, conn) -> tuple[int, str]:
         epoch = make_revoked_epoch()
         row = conn.execute(_TOMBSTONE_SQL, (self._provider, epoch)).fetchone()
@@ -404,8 +417,10 @@ class PostgresConnectorSecretStore:
         try:
             kek = self._kek_loader()
             with self._open_connection() as conn:
-                before_epoch = self._read_epoch(conn)
-                before_parsed = parse_epoch(before_epoch)
+                secret_version, ciphertext, nonce, epoch = self._read_row(conn)
+                # Parse epoch FIRST: revoked / missing rows never decrypt or
+                # trust ciphertext, even if a corrupted row still carries bytes.
+                parsed = parse_epoch(epoch)
 
                 if cache_hit:
                     with self._lock:
@@ -417,26 +432,18 @@ class PostgresConnectorSecretStore:
                     if not still_current:
                         return None, "unavailable"
                     if (
-                        before_parsed is not None
-                        and before_parsed[0] == STATE_ACTIVE
-                        and before_epoch == cached_epoch
+                        parsed is not None
+                        and parsed[0] == STATE_ACTIVE
+                        and epoch == cached_epoch
                     ):
                         return cached_value, "postgres"
                     self._evict_cached(generation)
                     return None, "unavailable"
 
-                if before_parsed is None or before_parsed[0] == STATE_REVOKED:
-                    # Tombstone (or no row): never SELECT ciphertext.
+                if parsed is None or parsed[0] == STATE_REVOKED:
                     return self._missing_or_revoked(generation, allow_env_fallback)
 
-                secret_row = conn.execute(
-                    _READ_SECRET_SQL, (self._provider, before_epoch)
-                ).fetchone()
-                if secret_row is None:
-                    self._evict_cached(generation)
-                    return None, "unavailable"
-                secret_version, ciphertext, nonce = secret_row
-                if type(secret_version) is not int or secret_version != before_parsed[1]:
+                if type(secret_version) is not int or secret_version != parsed[1]:
                     self._evict_cached(generation)
                     return None, "unavailable"
                 clean = decrypt_secret(
@@ -447,7 +454,7 @@ class PostgresConnectorSecretStore:
                     secret_version=secret_version,
                 )
                 after_epoch = self._read_epoch(conn)
-                if after_epoch != before_epoch:
+                if after_epoch != epoch:
                     # Revoked/rotated while reading: never return or cache it.
                     self._evict_cached(generation)
                     return None, "unavailable"
@@ -460,7 +467,7 @@ class PostgresConnectorSecretStore:
             if generation != self._cache_generation:
                 return None, "unavailable"
             self._cached_value = clean
-            self._cached_epoch = before_epoch
+            self._cached_epoch = epoch
             self._cached_at = now
         return clean, "postgres"
 
@@ -524,8 +531,8 @@ class PostgresConnectorSecretStore:
     def clear(self) -> SecretStatus:
         with self._write_lock:
             self.invalidate_cache()
-            # Parity with put(): missing/invalid KEK fails closed before mutation.
-            self._kek_loader()
+            # Revocation writes only a tombstone and wipes ciphertext; it must NOT
+            # require the KEK, so a lost/corrupted KEK never blocks emergency revoke.
             try:
                 with self._open_connection() as conn:
                     # Atomic tombstone + ciphertext wipe in a single committed UPSERT.
@@ -537,17 +544,24 @@ class PostgresConnectorSecretStore:
                     "connector secret store write failed"
                 ) from None
             self.invalidate_cache()
+            if env_fallback_allowed() and self._local_fallback is not None:
+                value, source = self._local_fallback()
+                return SecretStatus(bool(value), source, None)
             return SecretStatus(False, "unconfigured", None)
 
     def _log_read_failure(self, exc: Exception) -> None:
         sqlstate = getattr(exc, "sqlstate", None)
-        if sqlstate in ("42P01", "42501"):
-            logger.error(
-                "Connector secret store PostgreSQL read denied/unready "
-                "provider=%s sqlstate=%s",
-                self._provider,
-                sqlstate,
-            )
+        safe_sqlstate = (
+            sqlstate if isinstance(sqlstate, str) and sqlstate.isalnum() else "-"
+        )
+        # Sanitized single-line diagnostic only: never str(exc), paths, or key material.
+        logger.error(
+            "Connector secret store read failed "
+            "provider=%s error_type=%s sqlstate=%s",
+            self._provider,
+            type(exc).__name__,
+            safe_sqlstate,
+        )
 
     def _log_write_failure(self, action: str, exc: Exception) -> None:
         sqlstate = getattr(exc, "sqlstate", None)

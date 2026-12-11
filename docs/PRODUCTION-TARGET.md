@@ -55,7 +55,7 @@ repo 同時有兩套可部署實作，**只有 B 是產品**：
 - **週期排程尚未建立**：`asia-east1` 的 Cloud Scheduler 目前**沒有任何 TrustForge job**；`trustforge-worker-production` 僅手動觸發過 one-shot 驗收。
 - **連接器快取刷新（`fetch_scheduler`）未部署**：worker image 只打包 `scripts/run_analysis_flow.py`，未含 `scripts/fetch_scheduler.py`；線上 `CachedSource` 只讀 `connector_cache`，miss／過期即丟 `CacheMissError`。
 - **每日信任快照（`write_trust_snapshots()`）未由 one-shot Job 寫入**：該函式只在 `--daemon` 分支呼叫；one-shot 只寫 `analysis_snapshots`／`analysis_results`，不更新 `/api/overview` 與 `/api/history` 讀取的信任快照。
-- **Whale Alert／CMC Admin 金鑰管理（#1565）**：`put`/`clear` 僅支援 AWS SSM（#1170 的 SSM epoch 在 GCP 讀取路徑為休眠程式碼），且前端 proxy 未轉發 `X-Admin-Token`／`X-Forwarded-Proto: https`；`etherscan_secret.py` 僅為 SSM 模組，無 `/api/admin/etherscan` 端點或 Admin UI。
+- **Whale Alert／CMC Admin 金鑰管理（#1565）**：程式已支援 PostgreSQL 密鑰後端（AES-256-GCM＋共享撤銷 epoch，見 `docs/db-steps/gcp-connector-credentials/`）與前端 proxy `X-Admin-Token`／fail-closed `X-Forwarded-Proto` 轉發（預設仍 `ssm`）；正式切換待 DBA 執行受控 migration、掛載 KEK、設定 API 後端 env（含 `TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS=1`）與 Eric 生產授權。Etherscan 模組已共用同一 PG 後端，但無 `/api/admin/etherscan` 端點或 Admin UI。
 
 ## 部署紀律
 
