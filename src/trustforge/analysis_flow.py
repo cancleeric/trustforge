@@ -9,7 +9,6 @@ worker.  Interrupted packages are safely restarted from their immutable snapshot
 from __future__ import annotations
 
 import dataclasses
-import fcntl
 import hashlib
 import inspect
 import itertools
@@ -32,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from . import budget_guard
+from . import file_locks
 from .agent.narrative_locale import DEFAULT_LOCALE as DEFAULT_NARRATIVE_LOCALE
 from .agent.narrative_locale import normalize_locale
 from .agent.orchestrator import build_report
@@ -233,24 +233,40 @@ def _manual_dedup_lock(db_path: Path, canonical_key: str):
     lock_dir = db_path.parent / ".manual-locks"
     lock_dir.mkdir(mode=0o700, exist_ok=True)
     digest = hashlib.sha256(canonical_key.encode()).hexdigest()
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    dir_fd = os.open(lock_dir, dir_flags)
     fd = -1
+    dir_fd = -1
+    acquired = False
     try:
-        directory = os.fstat(dir_fd)
-        if directory.st_uid != os.getuid():
-            raise PermissionError("manual analysis lock directory has an unexpected owner")
-        os.fchmod(dir_fd, 0o700)
-        file_flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
-        fd = os.open(f"{digest}.lock", file_flags, 0o600, dir_fd=dir_fd)
-        lock_file = os.fstat(fd)
-        if lock_file.st_uid != os.getuid():
-            raise PermissionError("manual analysis lock file has an unexpected owner")
-        os.fchmod(fd, 0o600)
+        if os.name == "posix":
+            dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            dir_fd = os.open(lock_dir, dir_flags)
+            directory = os.fstat(dir_fd)
+            if directory.st_uid != os.getuid():
+                raise PermissionError("manual analysis lock directory has an unexpected owner")
+            os.fchmod(dir_fd, 0o700)
+            file_flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = os.open(f"{digest}.lock", file_flags, 0o600, dir_fd=dir_fd)
+            lock_file = os.fstat(fd)
+            if lock_file.st_uid != os.getuid():
+                raise PermissionError("manual analysis lock file has an unexpected owner")
+            os.fchmod(fd, 0o600)
+        else:
+            # Windows has no dir_fd/O_NOFOLLOW/fchmod; fail closed on symlinked
+            # lock paths and rely on the per-user profile ACL for confidentiality.
+            if lock_dir.is_symlink():
+                raise PermissionError("manual analysis lock directory must not be a symlink")
+            lock_path = lock_dir / f"{digest}.lock"
+            if (
+                lock_path.is_symlink()
+                or lock_path.resolve(strict=False).parent != lock_dir.resolve()
+            ):
+                raise PermissionError("manual analysis lock file must not be a symlink")
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         deadline = time.monotonic() + MANUAL_LOCK_TIMEOUT_SEC
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_locks.lock(fd, exclusive=True, blocking=False)
+                acquired = True
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -260,10 +276,12 @@ def _manual_dedup_lock(db_path: Path, canonical_key: str):
     finally:
         if fd >= 0:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if acquired:
+                    file_locks.unlock(fd)
             finally:
                 os.close(fd)
-        os.close(dir_fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
 
 
 def _question_terms(value: str) -> set[str]:

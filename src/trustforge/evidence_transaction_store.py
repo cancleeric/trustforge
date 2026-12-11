@@ -15,7 +15,6 @@ proved safe.
 from __future__ import annotations
 
 import base64
-import fcntl
 import hashlib
 import json
 import os
@@ -25,6 +24,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+from . import file_locks
 
 STAGING_SCHEMA = "trustforge.release-evidence-staging/v1"
 COMMIT_SCHEMA = "trustforge.release-evidence-commit/v1"
@@ -481,9 +482,9 @@ class EvidenceTransactionStore:
         directory_fd = self._open_directory()
         state_fd = -1
         try:
-            fcntl.flock(directory_fd, fcntl.LOCK_EX)
+            file_locks.lock(directory_fd, exclusive=True)
             state_fd = self._open_state(directory_fd)
-            fcntl.flock(state_fd, fcntl.LOCK_SH)
+            file_locks.lock(state_fd, exclusive=False)
             self._assert_coordination_identity(directory_fd, state_fd)
             return self._canonical_eligibility(
                 directory_fd, state_records=self._state_records(state_fd)
@@ -530,9 +531,9 @@ class EvidenceTransactionStore:
         canonical_created = False
         transaction_started = False
         try:
-            fcntl.flock(directory_fd, fcntl.LOCK_EX)
+            file_locks.lock(directory_fd, exclusive=True)
             state_fd = self._open_state(directory_fd)
-            fcntl.flock(state_fd, fcntl.LOCK_EX)
+            file_locks.lock(state_fd, exclusive=True)
             self._assert_coordination_identity(directory_fd, state_fd)
             records = self._state_records(state_fd)
             current = self._canonical_eligibility(directory_fd, state_records=records)
@@ -703,9 +704,9 @@ class EvidenceTransactionStore:
         directory_fd = self._open_directory()
         state_fd = -1
         try:
-            fcntl.flock(directory_fd, fcntl.LOCK_EX)
+            file_locks.lock(directory_fd, exclusive=True)
             state_fd = self._open_state(directory_fd)
-            fcntl.flock(state_fd, fcntl.LOCK_EX)
+            file_locks.lock(state_fd, exclusive=True)
             self._assert_coordination_identity(directory_fd, state_fd)
             records = self._state_records(state_fd)
             names = os.listdir(directory_fd)

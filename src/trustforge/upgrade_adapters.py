@@ -1,7 +1,6 @@
 """Explicit compatibility adapters for the existing Hermes skill subsystem."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from . import file_locks
 from .safe_fs import SafePathError, pinned_directory, read_regular_file_at
 from .upgrade_ports import (
     ActivationHandler,
@@ -118,10 +118,10 @@ class SandboxAttestationAuthority:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077:
                     raise SafePathError("sandbox journal lock permissions are unsafe")
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                file_locks.lock(fd, exclusive=True)
                 yield parent_fd
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                file_locks.unlock(fd)
                 os.close(fd)
 
     def _read(self, parent_fd: int) -> dict[str, dict[str, Any]]:
@@ -729,10 +729,10 @@ class _HermesReceiptStore:
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise SafePathError("upgrade receipt lock is not a regular file")
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                file_locks.lock(fd, exclusive=True)
                 yield parent_fd
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                file_locks.unlock(fd)
                 os.close(fd)
 
     def _read(self, parent_fd: int) -> dict[str, dict[str, Any]]:

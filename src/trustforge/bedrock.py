@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -159,10 +160,14 @@ class BedrockRpsLimiter:
         self._lock = threading.Lock()
         self._last_call_at: float | None = None
         injected_clock = monotonic is not time.monotonic or sleep is not time.sleep
-        default_lock = (
-            f"/tmp/trustforge-bedrock-rps-test-{id(self)}.lock"
-            if injected_clock
-            else "/tmp/trustforge-bedrock-rps.lock"
+        lock_dir = Path("/tmp") if os.name == "posix" else Path(tempfile.gettempdir())
+        default_lock = str(
+            lock_dir
+            / (
+                f"trustforge-bedrock-rps-test-{id(self)}.lock"
+                if injected_clock
+                else "trustforge-bedrock-rps.lock"
+            )
         )
         # Production always uses one canonical host-local path. ``lock_path`` is
         # constructor-only test injection; environment cannot split the gate.
@@ -196,36 +201,32 @@ class BedrockRpsLimiter:
             raise RuntimeError(
                 "Lambda Bedrock calls require a real shared distributed limiter"
             )
-        try:
-            import fcntl
-        except ModuleNotFoundError as exc:
-            raise RuntimeError(
-                "Bedrock calls require host-local flock support"
-            ) from exc
+        from . import file_locks  # 延遲匯入：未走 host-local 節流時不需載入鎖定後端
+
         with self._lock:
             self._lock_path.parent.mkdir(parents=True, exist_ok=True)
             with self._lock_path.open("a+", encoding="utf-8") as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                lock_file.seek(0)
-                raw = lock_file.read().strip()
-                try:
-                    last_call_at = float(raw) if raw else self._last_call_at
-                except ValueError as exc:
-                    raise RuntimeError("Bedrock limiter state is malformed") from exc
-                now = self._monotonic()
-                if last_call_at is not None and last_call_at > now:
-                    raise RuntimeError("Bedrock limiter timestamp is in the future")
-                wait = 0.0
-                if last_call_at is not None:
-                    wait = self.min_interval - (now - last_call_at)
-                if wait > 0:
-                    self._sleep(wait)
+                with file_locks.locked(lock_file, exclusive=True):
+                    lock_file.seek(0)
+                    raw = lock_file.read().strip()
+                    try:
+                        last_call_at = float(raw) if raw else self._last_call_at
+                    except ValueError as exc:
+                        raise RuntimeError("Bedrock limiter state is malformed") from exc
                     now = self._monotonic()
-                self._last_call_at = now
-                lock_file.seek(0)
-                lock_file.truncate()
-                lock_file.write(f"{now:.9f}\n")
-                lock_file.flush()
+                    if last_call_at is not None and last_call_at > now:
+                        raise RuntimeError("Bedrock limiter timestamp is in the future")
+                    wait = 0.0
+                    if last_call_at is not None:
+                        wait = self.min_interval - (now - last_call_at)
+                    if wait > 0:
+                        self._sleep(wait)
+                        now = self._monotonic()
+                    self._last_call_at = now
+                    lock_file.seek(0)
+                    lock_file.truncate()
+                    lock_file.write(f"{now:.9f}\n")
+                    lock_file.flush()
 
 
 def _default_distributed_lock() -> Any | None:
