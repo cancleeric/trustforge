@@ -568,6 +568,29 @@ def _market_data_revision(
     return canonical_integrity_checksum(manifest)
 
 
+def outcome_logical_key_fields(payload: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """Validate and return ``(analysis_id, horizon, contract_version, market_data_variant)``.
+
+    Shared by both PostgreSQL learning-event writers (#1114/#1115) so missing
+    or non-string ``contract_version`` / ``market_data_variant`` are rejected
+    identically instead of being silently defaulted or coerced via ``str()``.
+    """
+
+    analysis_id = payload.get("analysis_id")
+    horizon = payload.get("horizon")
+    contract_version = payload.get("contract_version")
+    market_data_variant = payload.get("market_data_variant")
+    for name, value in (
+        ("analysis_id", analysis_id),
+        ("horizon", horizon),
+        ("contract_version", contract_version),
+        ("market_data_variant", market_data_variant),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise LearningEventError(f"delayed_outcome {name} must be a non-empty string")
+    return analysis_id, horizon, contract_version, market_data_variant
+
+
 def logical_outcome_key(
     *,
     tenant_id: str,

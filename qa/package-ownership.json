@@ -159,6 +159,7 @@
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/glossary.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/learning_event_contract.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/learning_event_store.py"},
+    {"owner": "agent", "priority": 60, "glob": "src/trustforge/pg_learning_event_store.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/memory_*.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/multi_angle*.py"},
     {"owner": "agent", "priority": 60, "glob": "src/trustforge/preview_*.py"},
