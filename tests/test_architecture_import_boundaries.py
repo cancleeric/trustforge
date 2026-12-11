@@ -92,6 +92,22 @@ def test_repository_obeys_manifest_dependency_dag() -> None:
     assert all(result["package_module_counts"][name] > 0 for name in _packages())
 
 
+def test_file_locks_is_dependency_free_core_infrastructure() -> None:
+    """#865: shared portalocker wrapper stays in minimal-privilege core."""
+    manifest = MODULE.load_manifest(ROOT / "qa" / "package-ownership.json")
+    owners = MODULE.module_owners(ROOT, manifest)
+
+    assert owners["trustforge.file_locks"] == "core"
+    assert manifest["packages"]["core"]["depends_on"] == []
+    path = ROOT / "src" / "trustforge" / "file_locks.py"
+    internal = [
+        edge.imported
+        for edge in MODULE.import_edges(path, ROOT / "src")
+        if edge.imported.split(".", 1)[0] in {"trustforge", "trustforge_core", "agent_platform_kit"}
+    ]
+    assert internal == []
+
+
 def test_stale_and_invalid_bridges_fail_closed() -> None:
     owners = {"pkg.core": "core", "pkg.web": "web"}
     manifest = {"temporary_bridges": [{"importer": "pkg.core", "imported": "pkg.web", "issue": "not-an-issue"}]}

@@ -65,7 +65,10 @@ def main() -> int:
         next_scheduled_refresh = 0.0
         def stop(*_args):
             nonlocal stopping; stopping = True
-        signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
+        for _sig_name in ("SIGTERM", "SIGINT"):
+            _sig = getattr(signal, _sig_name, None)
+            if _sig is not None:
+                signal.signal(_sig, stop)
         while not stopping:
             try:
                 flow.reconcile_runtime()

@@ -104,7 +104,9 @@ def main() -> int:
         if not package_match:
             raise SystemExit("cannot resolve trustforge package version")
         package_version = package_match.group(1)
-        for name in ("trustforge", "cryptography", "cffi"):
+        # portalocker backs trustforge.file_locks (#865), which is imported by
+        # the router runtime's ledger and activation-lock dependency chain.
+        for name in ("trustforge", "cryptography", "cffi", "portalocker"):
             candidates = sorted(
                 source_site.glob(name.replace("-", "_") + "-*.dist-info")
             )
