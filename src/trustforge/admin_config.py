@@ -1,18 +1,26 @@
 """管理控制台運行時設定儲存層（admin console PR-1，計劃 §1/§6）。
 
-存放位置：**既有** `trustforge-connector-cache` DynamoDB 表（PK=`source_id`、
-SK=`coin`）的保留字 item——比照 `ingestion/cache.py` 既有保留字慣例
-（`__trust_snapshot__`/`__trust_snapshot_history__`，同一張表、零建表、
-零 IAM 變更，不是 schema/表異動）：
+存放位置（#1577 起雙後端，env `TRUSTFORGE_ADMIN_CONFIG_BACKEND` 選擇，
+預設 `dynamodb` 向後相容）：
 
-  - 設定 item：`source_id = "__admin_config__"`、`coin = "_"`（沿用
-    `cache_key()` 的 `source:coin` 兩段式慣例；SK 不可空字串，用 `_`
-    sentinel，同 `web._STATUS_PROBE_COIN` 慣例）。**單一 item 整包讀寫**，
-    `version` 欄位做樂觀鎖（CAS，見 `put_config()`）。
-  - 審計 item：`source_id = "__admin_audit__"`、`coin = "{ISO ts}#{uuid8}"`
-    （SK 字典序＝時間序，`list_audit()` 用 Query 降序讀回）。
-  - ⚠️ 兩種 item 都**不寫 `ttl` 屬性**——表級 TTL 只作用於帶 `ttl` 屬性的
-    item，不寫即永存，不會被背景清除（計劃 §1.3）。
+  - **dynamodb**（既有）：`trustforge-connector-cache` DynamoDB 表（PK=
+    `source_id`、SK=`coin`）的保留字 item——比照 `ingestion/cache.py`
+    既有保留字慣例（`__trust_snapshot__`/`__trust_snapshot_history__`，
+    同一張表、零建表、零 IAM 變更，不是 schema/表異動）：
+      - 設定 item：`source_id = "__admin_config__"`、`coin = "_"`（沿用
+        `cache_key()` 的 `source:coin` 兩段式慣例；SK 不可空字串，用 `_`
+        sentinel，同 `web._STATUS_PROBE_COIN` 慣例）。**單一 item 整包讀寫**，
+        `version` 欄位做樂觀鎖（CAS，見 `put_config()`）。
+      - 審計 item：`source_id = "__admin_audit__"`、`coin = "{ISO ts}#{uuid8}"`
+        （SK 字典序＝時間序，`list_audit()` 用 Query 降序讀回）。
+      - ⚠️ 兩種 item 都**不寫 `ttl` 屬性**——表級 TTL 只作用於帶 `ttl`
+        屬性的 item，不寫即永存，不會被背景清除（計劃 §1.3）。
+  - **postgres**（#1577 新增，GCP 生產無 DynamoDB 的替代）：Cloud SQL
+    `trustforge_db`（schema `trustforge`）的 `admin_config`（單列，id PK，
+    `version` int CAS + `payload` jsonb）與 `admin_audit`（`sk` PK＝
+    `{ISO ts}#{uuid8}`，append-only）。schema 由受控 migration 預建
+    （repo `docs/db-steps/gcp-admin-config/`），runtime 不建表。兩後端
+    語意一致：item 不存在＝空 config、CAS 樂觀鎖、審計 best-effort 雙寫。
 
 設計要點（計劃 §1.3/§1.4/§6）：
 
@@ -282,20 +290,228 @@ class AdminConfigStore:
                     ).Table(self.table_name)
         return self._table
 
+    # ---- store 介面（#1577：抽象出 backend 無關操作，PG 後端實作同介面）----
+
+    def read_config_item(self, *, consistent: bool) -> dict[str, Any] | None:
+        """讀 `__admin_config__` item；不存在回 None。"""
+        resp = self._get_table().get_item(
+            Key={"source_id": ADMIN_CONFIG_SOURCE, "coin": ADMIN_CONFIG_COIN},
+            ConsistentRead=consistent,
+        )
+        item = resp.get("Item")
+        return item if isinstance(item, dict) else None
+
+    def write_config(self, item: dict[str, Any], expected_version: int) -> None:
+        """CAS 寫入設定 item；版本衝突 raise `VersionConflictError`。
+
+        條件依 `expected_version` 分兩支（vp-eng review MEDIUM-3/LOW-6，不用
+        OR 合併）：`== 0` → 僅 `attribute_not_exists(version)`；`> 0` → 僅
+        `version = :expected`。
+        """
+        from boto3.dynamodb.conditions import Attr  # 延遲匯入，同 boto3 lazy 慣例
+        from botocore.exceptions import ClientError
+
+        condition = (
+            Attr("version").not_exists()
+            if expected_version == 0
+            else Attr("version").eq(expected_version)
+        )
+        try:
+            self._get_table().put_item(Item=item, ConditionExpression=condition)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise VersionConflictError(expected_version) from exc
+            raise AdminConfigWriteError(f"admin config 寫入失敗: {exc}") from exc
+        except Exception as exc:
+            raise AdminConfigWriteError(f"admin config 寫入失敗: {exc}") from exc
+
+    def append_audit(self, audit_item: dict[str, Any]) -> None:
+        """審計 item 寫入；失敗直接 raise（best-effort 語意由 `put_config` 實現）。"""
+        self._get_table().put_item(Item=audit_item)
+
+    def list_audit_items(self, limit: int) -> list[dict[str, Any]]:
+        """近 `limit` 筆審計 item（SK 字典序＝時間序，降序）。"""
+        from boto3.dynamodb.conditions import Key  # 延遲匯入，同 boto3 lazy 慣例
+
+        resp = self._get_table().query(
+            KeyConditionExpression=Key("source_id").eq(ADMIN_AUDIT_SOURCE),
+            ScanIndexForward=False,
+            Limit=limit,
+        )
+        items = resp.get("Items", []) or []
+        return [it for it in items if isinstance(it, dict)]
+
+
+class PgAdminConfigStore:
+    """PostgreSQL 後端（#1577，GCP 生產無 DynamoDB 的替代儲存）。
+
+    - `trustforge.admin_config`：單列（id PK），`version` int 欄做 CAS、
+      `payload` jsonb 存整包設定 item（金額字串／bool／token hash+last4／
+      disabled/enabled_sources 等，與 DynamoDB item 同形狀）。
+    - `trustforge.admin_audit`：`sk` PK＝`{ISO ts}#{uuid8}`（字典序＝時間序，
+      同 DynamoDB SK 語意），append-only。
+    - **不建表**：schema 由受控 migration 預建
+      （repo `docs/db-steps/gcp-admin-config/`），runtime 零 DDL。
+    - 連線走 `pg_connect.connect_from_env`（密碼才進 secret 契約），模組級
+      singleton 由 `_default_store()` 管理；`connect_factory` 僅供測試注入。
+    """
+
+    _TABLE_CONFIG = "trustforge.admin_config"
+    _TABLE_AUDIT = "trustforge.admin_audit"
+    _READ_SQL = f"SELECT payload, version FROM {_TABLE_CONFIG} WHERE id = %s"
+    _INSERT_SQL = (
+        f"INSERT INTO {_TABLE_CONFIG} (id, version, payload) "
+        "VALUES (%s, %s, %s::jsonb) ON CONFLICT (id) DO NOTHING"
+    )
+    _UPDATE_SQL = (
+        f"UPDATE {_TABLE_CONFIG} SET version = %s, payload = %s::jsonb "
+        "WHERE id = %s AND version = %s"
+    )
+    _AUDIT_INSERT_SQL = (
+        f"INSERT INTO {_TABLE_AUDIT} "
+        "(sk, ts, actor, changes_json, version_from, version_to, user_agent) "
+        "VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s)"
+    )
+    _AUDIT_LIST_SQL = (
+        f"SELECT sk, ts, actor, changes_json, version_from, version_to, user_agent "
+        f"FROM {_TABLE_AUDIT} ORDER BY sk DESC LIMIT %s"
+    )
+
+    def __init__(self, connect_factory=None):
+        self._connect_factory = connect_factory
+
+    def _connect(self):
+        """**每次操作新開連線**（比照 `PostgresLearningEventStore` 慣例）。
+
+        psycopg3 的 `with conn:` 離開時會 commit 後直接 close 連線，且
+        psycopg 連線不可跨執行緒共用（web 是 ThreadingHTTPServer）——
+        cached 連線會在首次操作後作廢，併發請求也會互相干擾。交由呼叫端
+        `with self._connect() as conn:` 逐操作開關。
+        """
+        if self._connect_factory is not None:
+            return self._connect_factory()
+        from .pg_connect import connect_from_env
+
+        return connect_from_env()
+
+    def read_config_item(self, *, consistent: bool) -> dict[str, Any] | None:
+        """單列讀取。PG MVCC 下永遠一致，`consistent` 僅為介面對齊
+        （DynamoDB 的 ConsistentRead 概念）。"""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(self._READ_SQL, (ADMIN_CONFIG_SOURCE,))
+                row = cur.fetchone()
+        if row is None:
+            return None
+        payload, version = row[0], row[1]
+        if not isinstance(payload, dict):
+            return None  # 壞資料保守等同未設定（比照 DynamoDB 逐欄容錯）
+        return {**payload, "version": version}
+
+    def write_config(self, item: dict[str, Any], expected_version: int) -> None:
+        version_to = item.get("version")
+        payload = {k: v for k, v in item.items() if k != "version"}
+        try:
+            with self._connect() as conn:  # with conn = 交易（成 commit、敗 rollback）
+                with conn.cursor() as cur:
+                    if expected_version == 0:
+                        cur.execute(
+                            self._INSERT_SQL,
+                            (ADMIN_CONFIG_SOURCE, version_to, json.dumps(payload)),
+                        )
+                    else:
+                        cur.execute(
+                            self._UPDATE_SQL,
+                            (version_to, json.dumps(payload), ADMIN_CONFIG_SOURCE, expected_version),
+                        )
+                    if cur.rowcount == 0:
+                        raise VersionConflictError(expected_version)
+        except VersionConflictError:
+            raise
+        except Exception as exc:
+            raise AdminConfigWriteError(f"admin config 寫入失敗: {exc}") from exc
+
+    def append_audit(self, audit_item: dict[str, Any]) -> None:
+        changes = audit_item.get("changes_json")
+        if not isinstance(changes, str):
+            changes = json.dumps(changes if changes is not None else [], ensure_ascii=False)
+        user_agent = audit_item.get("user_agent")
+        if user_agent is not None:
+            # 對齊 migration CHECK（length <= 512）：storage 層防禦性截斷，
+            # 超長 UA 不讓整筆審計列被 DB 拒絕（設定已寫入成功的前提下）。
+            user_agent = str(user_agent)[:512]
+        params = (
+            audit_item.get("coin"),
+            audit_item.get("ts"),
+            audit_item.get("actor"),
+            changes,
+            audit_item.get("version_from"),
+            audit_item.get("version_to"),
+            user_agent,
+        )
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(self._AUDIT_INSERT_SQL, params)
+
+    def list_audit_items(self, limit: int) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(self._AUDIT_LIST_SQL, (limit,))
+                rows = cur.fetchall()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            changes = r[3]
+            if not isinstance(changes, str):
+                changes = json.dumps(changes if changes is not None else [], ensure_ascii=False)
+            ts_val = r[1]
+            if isinstance(ts_val, datetime):
+                # timestamptz 回傳 datetime；正規化回 ISO 字串與 DynamoDB
+                # 路徑（sk 文字同形）對等。
+                ts_val = ts_val.isoformat()
+            items.append(
+                {
+                    "ts": ts_val,
+                    "actor": r[2],
+                    "changes_json": changes,
+                    "version_from": r[4],
+                    "version_to": r[5],
+                    "user_agent": r[6],
+                }
+            )
+        return items
+
 
 # ---------------------------------------------------------------------------
-# 預設 store 單例（模組級 lazy；測試用自建 store + mock _table 傳參注入，
-# 不碰這個單例）
+# 預設 store 單例（模組級 lazy；測試用自建 store + mock 傳參注入，不碰這個單例）
 # ---------------------------------------------------------------------------
 _default_store_lock = threading.Lock()
-_default_store_instance: AdminConfigStore | None = None
+_default_store_instance: AdminConfigStore | PgAdminConfigStore | None = None
+
+# #1577：後端選擇（預設 dynamodb 向後相容；postgres 需明確 opt-in 且 schema
+# 已由受控 migration 預建；未知值 fail-safe 回 dynamodb 並警告——不能因設定
+# 打錯字就讓分析熱路徑的設定讀取整個炸掉）。
+_ADMIN_CONFIG_BACKEND_ENV = "TRUSTFORGE_ADMIN_CONFIG_BACKEND"
 
 
-def _default_store() -> AdminConfigStore:
+def _default_store() -> AdminConfigStore | PgAdminConfigStore:
     global _default_store_instance
     with _default_store_lock:
         if _default_store_instance is None:
-            _default_store_instance = AdminConfigStore()
+            backend = (
+                os.getenv(_ADMIN_CONFIG_BACKEND_ENV, "dynamodb").strip().lower()
+                or "dynamodb"
+            )
+            if backend == "postgres":
+                _default_store_instance = PgAdminConfigStore()
+            elif backend == "dynamodb":
+                _default_store_instance = AdminConfigStore()
+            else:
+                _log.warning(
+                    "[admin_config] 未知的 %s=%r，fail-safe 使用 dynamodb",
+                    _ADMIN_CONFIG_BACKEND_ENV,
+                    backend,
+                )
+                _default_store_instance = AdminConfigStore()
         return _default_store_instance
 
 
@@ -472,7 +688,7 @@ def _config_from_item(item: dict[str, Any]) -> AdminConfig:
 
 
 def get_config(
-    store: AdminConfigStore | None = None, *, consistent: bool = False
+    store: AdminConfigStore | PgAdminConfigStore | None = None, *, consistent: bool = False
 ) -> AdminConfig:
     """讀 `__admin_config__` item。
 
@@ -485,17 +701,13 @@ def get_config(
     """
     resolved = store if store is not None else _default_store()
     try:
-        resp = resolved._get_table().get_item(
-            Key={"source_id": ADMIN_CONFIG_SOURCE, "coin": ADMIN_CONFIG_COIN},
-            ConsistentRead=consistent,
-        )
+        item = resolved.read_config_item(consistent=consistent)
     except Exception as exc:
         if _is_local_admin_config_unavailable(exc):
             _log.warning("[admin_config] local admin config unavailable, using empty config: %s", exc)
             return AdminConfig()
         raise AdminConfigReadError(f"admin config 讀取失敗: {exc}") from exc
-    item = resp.get("Item")
-    if not isinstance(item, dict):
+    if item is None:
         return AdminConfig()  # item 不存在：合法的「尚未設定過」狀態
     return _config_from_item(item)
 
@@ -521,7 +733,7 @@ _cache: dict[str, Any] = {"expires_at": 0.0, "config": None, "generation": 0}
 
 
 def get_config_cached(
-    store: AdminConfigStore | None = None, now_fn=time.monotonic
+    store: AdminConfigStore | PgAdminConfigStore | None = None, now_fn=time.monotonic
 ) -> AdminConfig:
     """`get_config()` 的 TTL 快取版（15s），給每請求熱路徑（PR-3 的
     `daily_cap_usd()`）用。
@@ -597,7 +809,7 @@ _fail_window_until = 0.0  # time.monotonic 基準；0.0＝無失敗窗
 
 
 def get_config_cached_failsoft(
-    store: AdminConfigStore | None = None, now_fn=time.monotonic
+    store: AdminConfigStore | PgAdminConfigStore | None = None, now_fn=time.monotonic
 ) -> AdminConfig:
     """`get_config_cached()` 的失敗負快取版（opt-in，budget 熱路徑用）。
 
@@ -739,7 +951,7 @@ def put_config(
     expected_version: int | None,
     actor: str,
     *,
-    store: AdminConfigStore | None = None,
+    store: AdminConfigStore | PgAdminConfigStore | None = None,
     user_agent: str | None = None,
     now_fn=time.monotonic,
 ) -> PutConfigResult:
@@ -771,6 +983,11 @@ def put_config(
         raise ValueError(f"expected_version 不可為負: {expected_version}")
     if not actor or not isinstance(actor, str):
         raise ValueError("actor 必須是非空字串（如 'admin@203.0.113.5'）")
+    if len(actor) > 256:
+        # 對齊 migration CHECK（length(actor) BETWEEN 1 AND 256）：兩後端
+        # 同一輸入須同一結果——DynamoDB 無此上限，不在這裡擋會讓 PG 後端
+        # config 寫入成功但 audit 列被 CHECK 拒絕（審計靜默遺失）。
+        raise ValueError(f"actor 長度不可超過 256 字元: {len(actor)}")
 
     resolved = store if store is not None else _default_store()
 
@@ -874,29 +1091,6 @@ def put_config(
     if new_enabled_sources:  # 同上（空/None 不寫＝各源維持預設狀態）
         item["enabled_sources"] = sorted(new_enabled_sources)
 
-    from boto3.dynamodb.conditions import Attr  # 延遲匯入，同 boto3 lazy 慣例
-    from botocore.exceptions import ClientError
-
-    # CAS 條件依 expected_version 分兩支，不再用 OR 合併（vp-eng review
-    # MEDIUM-3/LOW-6）：`== 0` 代表呼叫端讀到「item 不存在」，只接受
-    # `attribute_not_exists`；`> 0` 代表讀到某個既有 version，只接受
-    # `version` 精確相等——舊版 OR 寫法會讓「對一張空表傳任意正數
-    # expected_version」也因 `not_exists()` 分支通過而誤放行，語意錯誤。
-    condition = (
-        Attr("version").not_exists()
-        if expected_version == 0
-        else Attr("version").eq(expected_version)
-    )
-    try:
-        resolved._get_table().put_item(Item=item, ConditionExpression=condition)
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-            raise VersionConflictError(expected_version) from exc
-        raise AdminConfigWriteError(f"admin config 寫入失敗: {exc}") from exc
-    except Exception as exc:
-        raise AdminConfigWriteError(f"admin config 寫入失敗: {exc}") from exc
-
-    # ---- 審計（設定已寫入成功，以下 best-effort，不回滾）----
     change_entries: list[dict[str, Any]] = []
     if "daily_cap_usd" in changes:
         change_entries.append(
@@ -934,17 +1128,6 @@ def put_config(
             "new": sorted(new_enabled_sources) if new_enabled_sources else [],
         })
 
-    # journal（logging → systemd journal）先寫：最便宜、幾乎不會失敗，
-    # DynamoDB 審計掛了也至少有這一份（計劃 §6-2）
-    _log.info(
-        "[admin_config] %s by %s (version %d -> %d)",
-        "; ".join(f"{c['field']}: {c['old']!r} -> {c['new']!r}" for c in change_entries),
-        actor,
-        expected_version,
-        version_to,
-    )
-
-    audit_warning: str | None = None
     audit_item: dict[str, Any] = {
         "source_id": ADMIN_AUDIT_SOURCE,
         "coin": f"{now_iso}#{uuid.uuid4().hex[:8]}",  # SK 字典序＝時間序
@@ -957,13 +1140,30 @@ def put_config(
     }
     if user_agent:
         audit_item["user_agent"] = str(user_agent)
+
+    # 設定寫入（CAS）——儲存操作收斂到 store 介面（#1577），DynamoDB /
+    # PostgreSQL 兩後端同語意：衝突 raise VersionConflictError、失敗 raise
+    # AdminConfigWriteError。
+    resolved.write_config(item, expected_version)
+
+    # journal（logging → systemd journal）：最便宜、幾乎不會失敗，
+    # 審計側路掛了也至少有這一份（計劃 §6-2）
+    _log.info(
+        "[admin_config] %s by %s (version %d -> %d)",
+        "; ".join(f"{c['field']}: {c['old']!r} -> {c['new']!r}" for c in change_entries),
+        actor,
+        expected_version,
+        version_to,
+    )
+
+    # ---- 審計（設定已寫入成功，以下 best-effort，不回滾）----
+    audit_warning: str | None = None
     try:
-        resolved._get_table().put_item(Item=audit_item)
+        resolved.append_audit(audit_item)
     except Exception as exc:
-        audit_warning = (
-            "設定已寫入成功，但 DynamoDB 審計紀錄寫入失敗（journal 已留痕）: "
-            f"{exc}"
-        )
+        # 不回傳原始 DB 例外文字（不暴露內部 table/constraint 名與查詢形狀），
+        # 細節只進 journal（CISO review 發現二）。
+        audit_warning = "設定已寫入成功，但審計紀錄寫入失敗（詳情見伺服器 journal）"
         _log.error("[admin_config] 審計 item 寫入失敗（設定本身已成功）: %s", exc)
 
     new_config = AdminConfig(
@@ -989,7 +1189,7 @@ def put_config(
 # 審計讀回
 # ---------------------------------------------------------------------------
 def list_audit(
-    limit: int = 50, *, store: AdminConfigStore | None = None
+    limit: int = 50, *, store: AdminConfigStore | PgAdminConfigStore | None = None
 ) -> list[dict[str, Any]]:
     """近 `limit` 筆設定變更審計，時間降序（Query PK=`__admin_audit__`、
     `ScanIndexForward=False`——SK 是 `{ISO ts}#{uuid8}`，字典序＝時間序，
@@ -997,19 +1197,14 @@ def list_audit(
     if limit <= 0:
         return []
     resolved = store if store is not None else _default_store()
-    from boto3.dynamodb.conditions import Key  # 延遲匯入，同 boto3 lazy 慣例
 
     try:
-        resp = resolved._get_table().query(
-            KeyConditionExpression=Key("source_id").eq(ADMIN_AUDIT_SOURCE),
-            ScanIndexForward=False,
-            Limit=limit,
-        )
+        items = resolved.list_audit_items(limit)
     except Exception as exc:
         raise AdminConfigReadError(f"admin audit 讀取失敗: {exc}") from exc
 
     records: list[dict[str, Any]] = []
-    for item in resp.get("Items", []) or []:
+    for item in items:
         if not isinstance(item, dict):
             continue
         try:
