@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.29.3 — 2026-12-12
+
+- release: automatic version preparation.
+
 ## v0.29.2 — 2026-12-12
 
 - release: automatic version preparation.
