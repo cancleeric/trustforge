@@ -21,6 +21,13 @@
     `{ISO ts}#{uuid8}`，append-only）。schema 由受控 migration 預建
     （repo `docs/db-steps/gcp-admin-config/`），runtime 不建表。兩後端
     語意一致：item 不存在＝空 config、CAS 樂觀鎖、審計 best-effort 雙寫。
+  - **json**（僅明確 opt-in 的隔離本機 runtime）：
+    `TRUSTFORGE_ADMIN_CONFIG_JSON_PATH` 必須指定 absolute normalized private
+    file path，parent 預建為本 uid owned 0700；data 與相鄰 lock 僅接受
+    owned 0600 regular single-link file，拒 symlink。跨 process flock 保護
+    CAS，設定與 audit 同一份 atomic replace + fsync，損毀或寫入失敗誠實
+    raise，不連雲端、不從其他 backend 自動 fallback。詳見
+    `docs/LOCAL-ADMIN-JSON.md`。
 
 設計要點（計劃 §1.3/§1.4/§6）：
 
@@ -99,11 +106,14 @@ import json
 import logging
 import math
 import os
+import stat
 import threading
 import time
 import uuid
 from dataclasses import dataclass
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, NamedTuple
 
 _log = logging.getLogger(__name__)
@@ -485,7 +495,208 @@ class PgAdminConfigStore:
 # 預設 store 單例（模組級 lazy；測試用自建 store + mock 傳參注入，不碰這個單例）
 # ---------------------------------------------------------------------------
 _default_store_lock = threading.Lock()
-_default_store_instance: AdminConfigStore | PgAdminConfigStore | None = None
+class JsonAdminConfigStore:
+    """Explicit local-only backend; config and audit commit in one fsynced file.
+
+    The caller provisions an owned 0700 directory. No directory creation, remote
+    service, credential lookup or fallback is performed here. A separate stable
+    lock inode serializes cooperating processes across atomic data replacement.
+    """
+
+    MAX_BYTES = 64 * 1024 * 1024
+
+    def __init__(self, path: str | None = None):
+        raw = path if path is not None else os.getenv("TRUSTFORGE_ADMIN_CONFIG_JSON_PATH", "")
+        if not raw or not os.path.isabs(raw) or os.path.normpath(raw) != raw:
+            raise ValueError("JSON admin config requires an absolute normalized private file path")
+        self.path = Path(raw)
+        if self.path.name in {"", ".", ".."}:
+            raise ValueError("JSON admin config requires a file path")
+
+    @staticmethod
+    def _check_private(info: os.stat_result, *, directory: bool = False) -> None:
+        kind_ok = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+        mode = 0o700 if directory else 0o600
+        if (not kind_ok or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != mode
+                or (not directory and info.st_nlink != 1)):
+            raise ValueError("JSON admin config requires private owned directory/regular files")
+
+    @contextmanager
+    def _locked(self):
+        import fcntl  # POSIX local backend only; default remote backends unaffected.
+
+        parent = self.path.parent
+        if parent.resolve(strict=True) != parent:
+            raise ValueError("JSON admin config refuses symlink parent paths")
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        lock_fd = None
+        try:
+            self._check_private(os.fstat(directory), directory=True)
+            name = self.path.name + ".lock"
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                lock_fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+                os.fchmod(lock_fd, 0o600)
+            except FileExistsError:
+                lock_fd = os.open(name, flags, dir_fd=directory)
+            self._check_private(os.fstat(lock_fd))
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            locked = os.fstat(lock_fd)
+            named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            self._check_private(named)
+            if (locked.st_dev, locked.st_ino) != (named.st_dev, named.st_ino):
+                raise ValueError("JSON admin config lock changed")
+            yield directory
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            os.close(directory)
+
+    @staticmethod
+    def _unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    @staticmethod
+    def _validate_document(document: Any) -> None:
+        if (not isinstance(document, dict) or set(document) != {"format", "config", "audit"}
+                or type(document["format"]) is not int or document["format"] != 1
+                or not isinstance(document["audit"], list)):
+            raise ValueError("invalid JSON admin config document")
+        config = document["config"]
+        if config is not None:
+            allowed = (_ALLOWED_CHANGE_FIELDS - {"live_token"}) | {
+                "source_id", "coin", "version", "updated_at", "updated_by",
+                "live_token_hash", "live_token_last4",
+            }
+            if (not isinstance(config, dict) or not set(config) <= allowed
+                    or config.get("source_id") != ADMIN_CONFIG_SOURCE
+                    or config.get("coin") != ADMIN_CONFIG_COIN
+                    or type(config.get("version")) is not int or config["version"] < 1
+                    or not isinstance(config.get("updated_at"), str)
+                    or not isinstance(config.get("updated_by"), str)):
+                raise ValueError("invalid JSON admin config item")
+            for key in ("bedrock_enabled", "hermes_autonomy_enabled", "multi_angle_narration_enabled"):
+                if key in config and type(config[key]) is not bool:
+                    raise ValueError("invalid JSON admin boolean")
+            if "daily_cap_usd" in config:
+                value = config["daily_cap_usd"]
+                if not isinstance(value, str) or not math.isfinite(float(value)) or float(value) < 0:
+                    raise ValueError("invalid JSON admin cap")
+            for key in ("disabled_sources", "enabled_sources"):
+                if key in config and (not isinstance(config[key], list)
+                                      or not all(isinstance(v, str) for v in config[key])):
+                    raise ValueError("invalid JSON admin sources")
+            digest = config.get("live_token_hash")
+            if digest is not None and (not isinstance(digest, str) or len(digest) != 64
+                                       or any(c not in "0123456789abcdef" for c in digest)):
+                raise ValueError("invalid JSON admin token digest")
+            if "live_token_last4" in config and (not isinstance(config["live_token_last4"], str)
+                                                  or len(config["live_token_last4"]) != 4):
+                raise ValueError("invalid JSON admin token suffix")
+        for audit in document["audit"]:
+            allowed = {"source_id", "coin", "ts", "actor", "changes_json",
+                       "version_from", "version_to", "user_agent"}
+            if (not isinstance(audit, dict) or not set(audit) <= allowed
+                    or audit.get("source_id") != ADMIN_AUDIT_SOURCE
+                    or any(not isinstance(audit.get(k), str) for k in ("coin", "ts", "actor", "changes_json"))
+                    or type(audit.get("version_from")) is not int
+                    or type(audit.get("version_to")) is not int
+                    or audit["version_from"] < 0 or audit["version_to"] != audit["version_from"] + 1
+                    or ("user_agent" in audit and not isinstance(audit["user_agent"], str))):
+                raise ValueError("invalid JSON admin audit item")
+            entries = json.loads(audit["changes_json"])
+            if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+                raise ValueError("invalid JSON admin audit changes")
+
+    def _read(self, directory: int) -> dict[str, Any]:
+        try:
+            fd = os.open(self.path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            return {"format": 1, "config": None, "audit": []}
+        with os.fdopen(fd, "rb") as stream:
+            self._check_private(os.fstat(stream.fileno()))
+            raw = stream.read(self.MAX_BYTES + 1)
+        if len(raw) > self.MAX_BYTES:
+            raise ValueError("JSON admin config exceeds local storage limit")
+        document = json.loads(raw, object_pairs_hook=self._unique_object)
+        self._validate_document(document)
+        return document
+
+    def _write(self, directory: int, document: dict[str, Any]) -> None:
+        self._validate_document(document)
+        raw = (json.dumps(document, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        if len(raw) > self.MAX_BYTES:
+            raise ValueError("JSON admin config exceeds local storage limit")
+        temporary = f".{self.path.name}.{uuid.uuid4().hex}.new"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+
+    def read_config_item(self, *, consistent: bool) -> dict[str, Any] | None:
+        try:
+            with self._locked() as directory:
+                return self._read(directory)["config"]
+        except Exception as exc:
+            # Never include document content/path-derived exception text in logs/API.
+            raise AdminConfigReadError("local JSON admin config read failed") from exc
+
+    def write_config_and_audit(self, item: dict[str, Any], expected_version: int,
+                               audit_item: dict[str, Any] | None) -> None:
+        try:
+            with self._locked() as directory:
+                document = self._read(directory)
+                current = document["config"]
+                if (current["version"] if current is not None else 0) != expected_version:
+                    raise VersionConflictError(expected_version)
+                document["config"] = item
+                if audit_item is not None:
+                    document["audit"].append(audit_item)
+                self._write(directory, document)
+        except VersionConflictError:
+            raise
+        except Exception as exc:
+            raise AdminConfigWriteError("local JSON admin config commit failed") from exc
+
+    def write_config(self, item: dict[str, Any], expected_version: int) -> None:
+        self.write_config_and_audit(item, expected_version, None)
+
+    def append_audit(self, audit_item: dict[str, Any]) -> None:
+        try:
+            with self._locked() as directory:
+                document = self._read(directory)
+                document["audit"].append(audit_item)
+                self._write(directory, document)
+        except Exception as exc:
+            raise AdminConfigWriteError("local JSON admin audit commit failed") from exc
+
+    def list_audit_items(self, limit: int) -> list[dict[str, Any]]:
+        try:
+            with self._locked() as directory:
+                items = self._read(directory)["audit"]
+                return sorted(items, key=lambda item: item["coin"], reverse=True)[:limit]
+        except Exception as exc:
+            raise AdminConfigReadError("local JSON admin audit read failed") from exc
+
+
+_default_store_instance: AdminConfigStore | PgAdminConfigStore | JsonAdminConfigStore | None = None
 
 # #1577：後端選擇（預設 dynamodb 向後相容；postgres 需明確 opt-in 且 schema
 # 已由受控 migration 預建；未知值 fail-safe 回 dynamodb 並警告——不能因設定
@@ -493,7 +704,7 @@ _default_store_instance: AdminConfigStore | PgAdminConfigStore | None = None
 _ADMIN_CONFIG_BACKEND_ENV = "TRUSTFORGE_ADMIN_CONFIG_BACKEND"
 
 
-def _default_store() -> AdminConfigStore | PgAdminConfigStore:
+def _default_store() -> AdminConfigStore | PgAdminConfigStore | JsonAdminConfigStore:
     global _default_store_instance
     with _default_store_lock:
         if _default_store_instance is None:
@@ -503,6 +714,8 @@ def _default_store() -> AdminConfigStore | PgAdminConfigStore:
             )
             if backend == "postgres":
                 _default_store_instance = PgAdminConfigStore()
+            elif backend == "json":
+                _default_store_instance = JsonAdminConfigStore()
             elif backend == "dynamodb":
                 _default_store_instance = AdminConfigStore()
             else:
@@ -688,7 +901,7 @@ def _config_from_item(item: dict[str, Any]) -> AdminConfig:
 
 
 def get_config(
-    store: AdminConfigStore | PgAdminConfigStore | None = None, *, consistent: bool = False
+    store: AdminConfigStore | PgAdminConfigStore | JsonAdminConfigStore | None = None, *, consistent: bool = False
 ) -> AdminConfig:
     """讀 `__admin_config__` item。
 
@@ -733,7 +946,7 @@ _cache: dict[str, Any] = {"expires_at": 0.0, "config": None, "generation": 0}
 
 
 def get_config_cached(
-    store: AdminConfigStore | PgAdminConfigStore | None = None, now_fn=time.monotonic
+    store: AdminConfigStore | PgAdminConfigStore | JsonAdminConfigStore | None = None, now_fn=time.monotonic
 ) -> AdminConfig:
     """`get_config()` 的 TTL 快取版（15s），給每請求熱路徑（PR-3 的
     `daily_cap_usd()`）用。
@@ -809,7 +1022,7 @@ _fail_window_until = 0.0  # time.monotonic 基準；0.0＝無失敗窗
 
 
 def get_config_cached_failsoft(
-    store: AdminConfigStore | PgAdminConfigStore | None = None, now_fn=time.monotonic
+    store: AdminConfigStore | PgAdminConfigStore | JsonAdminConfigStore | None = None, now_fn=time.monotonic
 ) -> AdminConfig:
     """`get_config_cached()` 的失敗負快取版（opt-in，budget 熱路徑用）。
 
@@ -951,7 +1164,7 @@ def put_config(
     expected_version: int | None,
     actor: str,
     *,
-    store: AdminConfigStore | PgAdminConfigStore | None = None,
+    store: AdminConfigStore | PgAdminConfigStore | JsonAdminConfigStore | None = None,
     user_agent: str | None = None,
     now_fn=time.monotonic,
 ) -> PutConfigResult:
@@ -1001,6 +1214,8 @@ def put_config(
         # 往返，直接給 PR-2 一個能明確區分「需人工修復」而非「重試即可」
         # 的訊號。
         raise VersionCorruptError()
+    if isinstance(resolved, JsonAdminConfigStore) and (current.version or 0) != expected_version:
+        raise VersionConflictError(expected_version)
     version_to = expected_version + 1
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -1144,7 +1359,11 @@ def put_config(
     # 設定寫入（CAS）——儲存操作收斂到 store 介面（#1577），DynamoDB /
     # PostgreSQL 兩後端同語意：衝突 raise VersionConflictError、失敗 raise
     # AdminConfigWriteError。
-    resolved.write_config(item, expected_version)
+    atomic_audit = isinstance(resolved, JsonAdminConfigStore)
+    if atomic_audit:
+        resolved.write_config_and_audit(item, expected_version, audit_item)
+    else:
+        resolved.write_config(item, expected_version)
 
     # journal（logging → systemd journal）：最便宜、幾乎不會失敗，
     # 審計側路掛了也至少有這一份（計劃 §6-2）
@@ -1159,7 +1378,8 @@ def put_config(
     # ---- 審計（設定已寫入成功，以下 best-effort，不回滾）----
     audit_warning: str | None = None
     try:
-        resolved.append_audit(audit_item)
+        if not atomic_audit:
+            resolved.append_audit(audit_item)
     except Exception as exc:
         # 不回傳原始 DB 例外文字（不暴露內部 table/constraint 名與查詢形狀），
         # 細節只進 journal（CISO review 發現二）。
@@ -1189,7 +1409,7 @@ def put_config(
 # 審計讀回
 # ---------------------------------------------------------------------------
 def list_audit(
-    limit: int = 50, *, store: AdminConfigStore | PgAdminConfigStore | None = None
+    limit: int = 50, *, store: AdminConfigStore | PgAdminConfigStore | JsonAdminConfigStore | None = None
 ) -> list[dict[str, Any]]:
     """近 `limit` 筆設定變更審計，時間降序（Query PK=`__admin_audit__`、
     `ScanIndexForward=False`——SK 是 `{ISO ts}#{uuid8}`，字典序＝時間序，

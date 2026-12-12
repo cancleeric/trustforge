@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.29.4 — 2026-12-12
+
+- fix: explicitly selected private JSON admin configuration and atomic durable audit for isolated local runtimes.
+
 ## v0.29.3 — 2026-12-12
 
 - release: automatic version preparation.
