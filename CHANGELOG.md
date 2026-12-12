@@ -3,6 +3,7 @@
 ## v0.29.4 — 2026-12-12
 
 - fix: explicitly selected private JSON admin configuration and atomic durable audit for isolated local runtimes.
+- fix: automatic version bumps advance beyond both the current canonical version and release tags, rejecting inconsistent metadata before writes.
 
 ## v0.29.3 — 2026-12-12
 
