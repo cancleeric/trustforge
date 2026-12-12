@@ -10,17 +10,19 @@ DO $t$ BEGIN
     RAISE EXCEPTION 'VERIFY FAILED: trustforge.admin_audit missing';
   END IF;
   -- admin_config 單列約束（id = '__admin_config__' CHECK）
+  -- PG15+ conbin 僅 superuser 可讀（Cloud SQL postgres=cloudsqlsuperuser 無 superuser 位元，
+  -- conbin 回空導致 LIKE 判 NULL 誤判），改用 pg_get_constraintdef（表 owner 可 deparse）。
   IF NOT EXISTS (SELECT 1 FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid
                  JOIN pg_namespace n ON n.oid = r.relnamespace
                  WHERE n.nspname='trustforge' AND r.relname='admin_config'
-                   AND c.contype='c' AND c.conbin LIKE '%__admin_config__%') THEN
+                   AND c.contype='c' AND pg_get_constraintdef(c.oid) LIKE '%__admin_config__%') THEN
     RAISE EXCEPTION 'VERIFY FAILED: admin_config single-row check missing';
   END IF;
   -- admin_audit sk 格式約束（{ts}#{8hex}）
   IF NOT EXISTS (SELECT 1 FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid
                  JOIN pg_namespace n ON n.oid = r.relnamespace
                  WHERE n.nspname='trustforge' AND r.relname='admin_audit'
-                   AND c.contype='c' AND c.conbin LIKE '%#[0-9a-f]{8}%') THEN
+                   AND c.contype='c' AND pg_get_constraintdef(c.oid) LIKE '%#[0-9a-f]{8}%') THEN
     RAISE EXCEPTION 'VERIFY FAILED: admin_audit sk format check missing';
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname='trustforge'
