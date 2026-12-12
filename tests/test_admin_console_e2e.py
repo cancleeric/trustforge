@@ -168,12 +168,19 @@ class TestAdminPageJourney:
         monkeypatch.setattr(web, "ADMIN_TOKEN", TEST_ADMIN_TOKEN)
         server, base = _start_server()
         try:
-            _, _, body = _http_json(base, "/api/admin/config", token=TEST_ADMIN_TOKEN)
-            base_version = body["data"]["version"] or 0
-            _http_json(base, "/api/admin/config", token=TEST_ADMIN_TOKEN, method="PUT",
-                       body={"daily_cap_usd": 3.0, "expected_version": base_version})
+            status, _, body = _http_json(base, "/api/admin/config", token=TEST_ADMIN_TOKEN)
+            assert status == 200 and body["ok"] is True, f"GET config 失敗：{body!r}"
+            current = body["data"]
+            base_version = current["version"] or 0
+            cap = 3.0 if current["daily_cap_usd"]["config"] != 3.0 else 3.1
+            status, _, body = _http_json(
+                base, "/api/admin/config", token=TEST_ADMIN_TOKEN, method="PUT",
+                body={"daily_cap_usd": cap, "expected_version": base_version},
+            )
+            assert status == 200 and body["ok"] is True, f"PUT 寫入失敗：{body!r}"
+            assert body["data"]["version"] == base_version + 1
             status, _, body = _http_json(base, "/api/admin/audit", token=TEST_ADMIN_TOKEN)
-            assert status == 200
+            assert status == 200 and body["ok"] is True, f"audit 失敗：{body!r}"
             entries = body["data"]["records"]
             assert len(entries) >= 1
             # sk 字典序＝時間序：最新在第一筆，且反映剛才的寫入
