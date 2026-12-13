@@ -49,7 +49,10 @@
       },
       "estimate_total_hours": 8,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 27,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/27"
+      }
     },
     {
       "id": "WP02",
@@ -84,7 +87,10 @@
       },
       "estimate_total_hours": 10,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 28,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/28"
+      }
     },
     {
       "id": "WP03",
@@ -119,7 +125,10 @@
       },
       "estimate_total_hours": 10,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 29,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/29"
+      }
     },
     {
       "id": "WP04",
@@ -160,7 +169,10 @@
       },
       "estimate_total_hours": 16,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 30,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/30"
+      }
     },
     {
       "id": "WP05",
@@ -201,7 +213,10 @@
       },
       "estimate_total_hours": 14,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 31,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/31"
+      }
     },
     {
       "id": "WP06",
@@ -236,7 +251,10 @@
       },
       "estimate_total_hours": 10,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 32,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/32"
+      }
     },
     {
       "id": "WP07",
@@ -273,7 +291,10 @@
       },
       "estimate_total_hours": 14,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 33,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/33"
+      }
     },
     {
       "id": "WP08",
@@ -309,7 +330,10 @@
       },
       "estimate_total_hours": 8,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 34,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/34"
+      }
     },
     {
       "id": "WP09",
@@ -347,7 +371,10 @@
       },
       "estimate_total_hours": 8,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 35,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/35"
+      }
     },
     {
       "id": "WP10",
@@ -383,7 +410,10 @@
       },
       "estimate_total_hours": 18,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 36,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/36"
+      }
     },
     {
       "id": "WP11",
@@ -421,7 +451,10 @@
       "hard_dependencies": [
         "WP10"
       ],
-      "issue": null
+      "issue": {
+        "number": 37,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/37"
+      }
     },
     {
       "id": "WP12",
@@ -459,7 +492,10 @@
       },
       "estimate_total_hours": 14,
       "hard_dependencies": [],
-      "issue": null
+      "issue": {
+        "number": 38,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/38"
+      }
     },
     {
       "id": "WP13",
@@ -533,7 +569,10 @@
         "WP11",
         "WP12"
       ],
-      "issue": null
+      "issue": {
+        "number": 39,
+        "url": "http://localhost:3030/hurricanesoft/trustforge/issues/39"
+      }
     }
   ],
   "hard_dependency_edges": [
@@ -762,21 +801,83 @@
       "limited_alternative": "核心已實作，僅入口/結果定位與保留邊界；真key沿Gitea#16/GH#1585。"
     }
   },
-  "issue_mapping": "IDs intentionally null; root creates <=24h issues with real Gitea dependency API only after plan normal push, then separate issue-index commit",
+  "issue_mapping": {
+    "repository": "http://localhost:3030/hurricanesoft/trustforge",
+    "index_path": "docs/plans/UI-UX-ISSUE-INDEX-2026-12-14.md",
+    "milestone": {
+      "id": 13,
+      "title": "UI真值與可用性本機交付 2026-12-14",
+      "url": "http://localhost:3030/hurricanesoft/trustforge/milestone/13"
+    },
+    "issues_created_from_published_plan_sha": "3f55ef8aef8a732d3868b92abaee6a75b8a6b602",
+    "adopted_corrected_plan_sha": "acc1edcf60dfd218f76e131ed382fe92e8d0d1a0",
+    "created_at": "2026-12-13T17:31:05.577503+00:00",
+    "native_dependencies_verified": true,
+    "native_hard_edge_count": 13,
+    "dependency_readback": {
+      "WP01": [],
+      "WP02": [],
+      "WP03": [],
+      "WP04": [],
+      "WP05": [],
+      "WP06": [],
+      "WP07": [],
+      "WP08": [],
+      "WP09": [],
+      "WP10": [],
+      "WP11": [
+        36
+      ],
+      "WP12": [],
+      "WP13": [
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38
+      ]
+    },
+    "scheduling_constraints_are_not_issue_dependencies": true,
+    "evidence": "root API creation/readback receipt reports/trustforge-ux-issue-batch-20261214.json"
+  },
   "goal_definition": {
-    "suggested_title": "TrustForge 0.29.6後UI真值與可用性本機交付",
-    "created": false,
+    "created": true,
     "outcome": "完成WP01–WP13，19項有明確處置；真值與未知可辨、主要任務可用，develop→main本機驗收並讀回本地/Gitea/GitHub同步。",
     "done_when": [
       "所有in-scope包實際通過各自驗收與獨立審查，無blocker。",
       "WP13本機產品旅程與版本一致通過，19項trace及受阻外部項可追溯。",
       "release／生產、真key仍分開標示未完成，不冒稱本Goal已啟用付費或生產能力。"
-    ]
+    ],
+    "title": "TrustForge 0.29.6後UI真值與可用性本機交付",
+    "actual_goal": {
+      "threadId": "01a26a4b-e5e7-7dc2-a3bf-c933b51f764a",
+      "status": "active",
+      "objective": "依2026-12-14兩份TrustForge優化建議與已出版分析3048419／開發計劃，逐單完成Gitea milestone13的WP01–WP13（issues27–39，每單<=24h、真硬依賴已API讀回），落實來源真值、首頁/空狀態/導覽/可讀性及同run能力揭露；作者自檢/Eye/獨立雙審與對抗後PR develop→main，以canonical工具單次自動升版、本機產品驗收與本地/Gitea/GitHub一致，完成知識保存及受控worktree收尾。WP09在acc1edc文件狹修正常推送/新SHA審查前不開工。保留既有GH863、生產release/formal authority及真key付費驗收外部依賴，不改DB/schema/migration/secret/hAuth、不啟用paid或生產、不新增刪除授權；這些不當本輪已完成。先直接實作無外部硬依賴WP01。",
+      "verified_at_utc": "2026-12-13 17:42:46 UTC",
+      "source": "root goals.get_goal; child thread goal:null is not root state",
+      "evidence": "reports/trustforge-ux-root-goal-receipt-20261214.json",
+      "status_scope": "root thread only; child goal:null is not root state"
+    },
+    "wp09_document_condition": {
+      "resolved_by": "acc1edcf60dfd218f76e131ed382fe92e8d0d1a0",
+      "evidence": "root confirmed normal push exit0, Gitea PR40 and GitHub PR1594 merged; three develop refs read back at acc1edc",
+      "current_scheduling": "WP09 issue35 has not started; waits its existing frontend shared-file lane, not a new hard dependency"
+    }
   },
   "first_action_after_issue_creation": {
     "package": "WP01",
-    "action": "建立對應實作工單及owner受控樹，直接修改來源計數渲染與必要回歸測試；不先新增一輪研究文件。",
-    "blocked_by_external_llm": false
+    "action": "WP01 #27已建立並開工，受控實作樹已直接修改來源計數及回歸測試；初步source commit740d11b未合併，待保留本issue-index commit後rebase、正常push及獨立審查。",
+    "blocked_by_external_llm": false,
+    "issue": "http://localhost:3030/hurricanesoft/trustforge/issues/27",
+    "status": "started",
+    "owner": "/root/ux_wp01_author"
   },
   "frozen_scope": [
     "DB schema/migration/SQL/存儲回填",

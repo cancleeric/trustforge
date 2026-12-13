@@ -2,13 +2,13 @@
 
 文件工單：[Gitea #25](http://localhost:3030/hurricanesoft/trustforge/issues/25)。依據：[已出版分析](../reports/UI-UX-ANALYSIS-2026-12-14.md)，分析commit `30484196991bf9a6039050be5d8f9c2fd9c477ab`；root已確認正常push exit0及Gitea exact ref讀回後，才撰寫本計劃。原始source baseline為0.29.6 `abb83b6649618cdf820820bd23cf7c8f75042cd8`。
 
-本計劃與[可機讀工作包／DAG](UI-UX-DEVELOPMENT-PLAN-2026-12-14.json)一起出版。先推計劃，再由主代理建立工單、以Gitea真正依賴API連結、設定Goal，最後另commit issue index；此版WP IDs穩定，issue欄為null，沒有冒填未存在工單或Goal。
+本計劃與[可機讀工作包／DAG](UI-UX-DEVELOPMENT-PLAN-2026-12-14.json)已按「先分析、再計劃、再工單／Goal」順序出版。原計劃`3f55ef8aef8a732d3868b92abaee6a75b8a6b602`正常推送後，主代理建立13單與13條Gitea原生硬依賴；WP09文件狹修`acc1edcf60dfd218f76e131ed382fe92e8d0d1a0`亦已正常推送、三審後合併Gitea PR40／GitHub PR1594，三端develop讀回一致。實際工單、active Goal及出版狀態見[issue索引](UI-UX-ISSUE-INDEX-2026-12-14.md)；WP IDs、scope、估時與DAG不變。
 
 ## 產品目標與交付範圍
 
 讓使用者找到唯一主要任務入口，分辨真實來源／快照格、資料缺口、規則／cache／實際模型能力與個人BYOK解讀；降低裝飾與術語干擾，保留HERMES品牌、既有路由、分數規則及正式確認。先完成可直接修改程式的來源真值包，再逐項改善介面，不把本輪全部轉為研究文件。
 
-Goal建議：**TrustForge 0.29.6後UI真值與可用性本機交付**。完成判定為WP01–13驗收與審查通過、19項全有處置、develop→main本機產品旅程與自動版本一致、本地／Gitea／GitHub讀回，以及知識更新有成功或精確受阻紀錄。Goal尚未建立。release／生產、真key付費驗收不在本Goal成功條件中，不冒稱它們已完成。
+Goal已由主代理建立並以root thread讀回為**active**：**TrustForge 0.29.6後UI真值與可用性本機交付**；實際objective與核實來源見[issue索引](UI-UX-ISSUE-INDEX-2026-12-14.md)。完成判定仍為WP01–13驗收與審查通過、19項全有處置、develop→main本機產品旅程與自動版本一致、本地／Gitea／GitHub讀回，以及知識更新有成功或精確受阻紀錄。release／生產、真key付費驗收不在本Goal成功條件中，不冒稱它們已完成。
 
 ## 工作包、人時與owner
 
@@ -46,7 +46,7 @@ graph LR
 
 共享檔案寫入排程依序：**WP01 → WP02 → WP03 → WP04 → WP05 → WP06 → WP07 → WP08 → WP09 → WP11 → WP12**。原因是Dashboard、LeftRail、RightRail、hermes.css、i18n等共用；這些順序不登記為Gitea硬依賴，不把排程方便誤作產品阻塞。WP10只負責後端公開投影與必要response型別，可在前端lane之外並行；若需同一型別檔寫入，先明確交接，勿還原其他人。WP11排到時仍須WP10已合併或用exact已審契約。
 
-第一個可開工包為**WP01**：工單存在並完成owner／branch／base派工後，直接改計數渲染與回歸測試，沒有先做更多研究文件或等付費LLM的依賴。
+第一個實作包**WP01 [#27](http://localhost:3030/hurricanesoft/trustforge/issues/27)**已由`/root/ux_wp01_author`開工，直接改計數渲染與回歸測試；尚未由此宣稱來源已合併或本機已部署，沒有先做更多研究文件或等付費LLM的依賴。
 
 ## 每包範圍與可重複驗收
 
@@ -398,4 +398,4 @@ PR依feature→develop→main，本地／Gitea／GitHub讀回；main部署本機
 
 明確凍結：DB schema/migration/SQL、Secret/Token產生或輪替、hAuth／外部接線、新diagnostic API、個人quota與單次報價系統、新付費模型／online-stance啟用及正式release缺口。若遇hook阻擋保留原因，走正常修正或回報，不繞過。
 
-計劃推送後主代理才開真實工單與Goal，以API建立硬依賴並讀回無循環，再提交issue index。新工單需帶WP ID、<=24h估時、owner、範圍、驗收、依賴及狀態留言；狀態open→in_progress→pending_review→reviewed→completed按序留證。第一單WP01進in_progress後直接動程式，其餘依排程持續交付。
+主代理已在原計劃正常推送後建立[#27–#39與milestone13](UI-UX-ISSUE-INDEX-2026-12-14.md)、active Goal及API原生硬依賴，讀回確認13邊與本DAG吻合、無循環；本issue-index為後續元資料提交。工單保留WP ID、<=24h估時、owner、範圍、驗收、依賴及狀態留言；狀態open→in_progress→pending_review→reviewed→completed按序留證。WP01已開工；WP09文件阻礙由acc正常推送與新SHA審查解除，仍依前端共享檔案排程等待，不代表已開工。
