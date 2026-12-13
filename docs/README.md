@@ -114,6 +114,7 @@ Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certificatio
 
 | 文件 | 說明 |
 |------|------|
+| [reports/UI-UX-ANALYSIS-2026-12-14.md](reports/UI-UX-ANALYSIS-2026-12-14.md) | #25：0.29.6兩份優化建議去重19項；核對來源數、能力模式、BYOK與安全成本邊界；開發計劃前置分析 |
 | [HERMES-CAPABILITIES-REVIEW.md](HERMES-CAPABILITIES-REVIEW.md) | ⚠️ 2026-07-30 AWS 時代歷史快照（EC2＋Bedrock，非現行 GCP 狀態）：Hermes Agent 能力與當時生產證據 |
 | [plans/AI-AGENT-CONTEXT-GAP-AUDIT-2026-07-27.md](plans/AI-AGENT-CONTEXT-GAP-AUDIT-2026-07-27.md) | AI Agent 新手脈絡三模組缺口稽核：已落地證據、未達標項、P0/P1/P2 改善順序與驗證紀錄 |
 | [reports/OUTER-FRAMEWORK-UPGRADE-GOVERNANCE-2026-07-27.md](reports/OUTER-FRAMEWORK-UPGRADE-GOVERNANCE-2026-07-27.md) | 外框模組與升級治理：31 個控制面模組、5 個 policy family、sandbox、人審 gate、active pointer 與 rollback 邊界 |
