@@ -112,6 +112,9 @@ function LocaleSwitcher() {
 describe('HermesDashboard workspace navigation', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    // Workspace tests exercise a returning user. The first-visit tutorial is
+    // now an accessible modal and is covered explicitly below.
+    document.cookie = 'diandian_onboarding_done=1; path=/'
     vi.mocked(registerAnalysisQuestion).mockResolvedValue({
       ok: true,
       data: dashboardFormalReceipt(),
@@ -130,6 +133,20 @@ describe('HermesDashboard workspace navigation', () => {
       removeListener: vi.fn(),
       dispatchEvent: vi.fn(),
     })))
+  })
+
+  it('opens the first-visit tutorial as a keyboard modal and dismisses it with Escape', () => {
+    document.cookie = 'diandian_onboarding_done=; path=/; max-age=0'
+    render(
+      <MemoryRouter initialEntries={['/?qa=1']}>
+        <HermesI18nProvider><HermesDashboard /></HermesI18nProvider>
+      </MemoryRouter>,
+    )
+    const tutorial = screen.getByRole('dialog', { name: '點點導覽' })
+    expect(tutorial.contains(document.activeElement)).toBe(true)
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: '點點導覽' })).not.toBeInTheDocument()
+    expect(document.cookie).toContain('diandian_onboarding_done=1')
   })
 
   it('keeps Analyze workspace open after top-bar click', async () => {

@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { postHermesUpgradeDecision, type HermesUpgradeData } from '../lib/endpoints'
 import { loadSessionToken } from '../lib/adminConsole'
+import { useDialogFocus } from '../lib/useDialogFocus'
 import { useHermesI18n } from './hermesI18n'
 
 interface Props { data: HermesUpgradeData | null; loading: boolean; onClose: () => void; onRefresh: () => void }
@@ -23,6 +24,7 @@ export default function HermesUpgradeShip({ data, loading, onClose, onRefresh }:
   })), [data?.planes, modules])
   const candidate = active?.proposals[0]
   const durable = candidate ? data?.automation.durable_queue.proposals.find((row) => row.proposal_id === candidate.id) : null
+  const dialog = useDialogFocus<HTMLElement>(true, onClose)
 
   async function decide(decision: 'approve' | 'reject') {
     const token = loadSessionToken()
@@ -37,7 +39,7 @@ export default function HermesUpgradeShip({ data, loading, onClose, onRefresh }:
     if (result.ok) onRefresh()
   }
 
-  return <section className="hermes-upgrade-overlay" role="dialog" aria-modal="true" aria-label={t('shipAriaLabel')}>
+  return <section ref={dialog} className="hermes-upgrade-overlay" role="dialog" aria-modal="true" aria-label={t('shipAriaLabel')} tabIndex={-1}>
     <header className="hermes-upgrade-head">
       <span className="ship-mark">⬡</span><strong>{t('shipTitle')}</strong>
       <small>{t('shipSubtitle')}</small><i />
