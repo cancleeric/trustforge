@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties } from 'react'
+import { useEffect, useId, useRef, type CSSProperties } from 'react'
 import { modeLabel, useHermesI18n } from '../hermes/hermesI18n'
 
 export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCancel }: { coin: string; mode: string; question: string; onConfirm: () => void; onCancel: () => void }) {
@@ -6,6 +6,7 @@ export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCanc
   const dialogRef = useRef<HTMLDivElement>(null)
   const confirmRef = useRef<HTMLButtonElement>(null)
   const confirming = useRef(false)
+  const costHintId = useId()
 
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null
@@ -57,9 +58,10 @@ export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCanc
           </div>
         </dl>
         <p className="mt-4 rounded-md border border-tf-warn/40 bg-tf-warn/10 p-3 text-xs text-tf-text2">{t('fcWarning')}</p>
+        <p id={costHintId} className="mt-3 text-xs text-tf-text2">{t('fcCostNotice')}</p>
         <div className="mt-5 flex flex-wrap justify-end gap-3">
           <button type="button" onClick={onCancel} className="rounded-[8px] border border-tf-border px-4 py-2 text-xs font-semibold text-tf-text2 hover:text-tf-text">{t('fcCancel')}</button>
-          <button type="button" ref={confirmRef} onClick={handleConfirm} className="rounded-[8px] px-5 py-2 text-xs font-bold tracking-wide text-tf-bg hover:opacity-90" style={{ background: 'linear-gradient(135deg,var(--color-tf-accent),#3bc0c8)' }}>{t('fcConfirm')}</button>
+          <button type="button" ref={confirmRef} aria-describedby={costHintId} onClick={handleConfirm} className="rounded-[8px] px-5 py-2 text-xs font-bold tracking-wide text-tf-bg hover:opacity-90" style={{ background: 'linear-gradient(135deg,var(--color-tf-accent),#3bc0c8)' }}>{t('fcConfirm')}</button>
         </div>
       </div>
     </div>

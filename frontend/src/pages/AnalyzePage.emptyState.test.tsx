@@ -58,7 +58,7 @@ describe('AnalyzePage shared result empty state (WP03)', () => {
     expect(screen.queryByText('尚無五角度綜合分析結果')).not.toBeInTheDocument()
     expect(screen.getByText(/請在分析表單選擇幣種與題型/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '執行五角度綜合分析' })).toBeEnabled()
-    expect(screen.getByText(/5×/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '執行五角度綜合分析' })).toHaveAccessibleDescription(/多項分析工作.*未提供本次執行的單次報價/)
     expect(submitAngles).not.toHaveBeenCalled()
     expect(getAnalyze).not.toHaveBeenCalled()
   })

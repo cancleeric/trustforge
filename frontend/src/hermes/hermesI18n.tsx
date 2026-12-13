@@ -208,6 +208,7 @@ const messages = {
     fcTitle: '確認執行正式分析',
     fcAssetLabel: '資產', fcIntentLabel: 'Hermes 意圖', fcQuestionLabel: '問題',
     fcWarning: '正式執行僅一次，送出後無法撤回。',
+    fcCostNotice: '目前未提供本次執行的單次報價；如使用付費模型，費用依模型與用量而定。',
     fcConfirm: '確認執行', fcCancel: '取消',
     reconnectingBanner: '接回既有分析工作',
     reconnectingBannerHint: '頁面重新載入或切換後，正在接回伺服器上仍在執行的同一個工作。',
@@ -229,7 +230,7 @@ const messages = {
     // Multi-angle (#810)
     maTitle: '五角度綜合分析', maConsensus: '共識', maIndependence: '證據獨立性',
     maConflict: '分歧', maAngle: '角度', maDirection: '結論', maConfidence: '資訊完整度', maState: '狀態',
-    maSubmit: '執行五角度綜合分析', maCostWarning: '消耗約 5× 分析預算',
+    maSubmit: '執行五角度綜合分析', maCostWarning: '五角度會執行多項分析工作。目前未提供本次執行的單次報價；如使用付費模型，費用依模型與用量而定。',
     maNoResult: '尚無五角度綜合分析結果',
     maDirectionDivergences: '方向分歧',
     maDirectionDivergenceCount: '{count} 個角度配對',
@@ -724,6 +725,7 @@ const messages = {
     fcTitle: 'Confirm formal analysis run',
     fcAssetLabel: 'Asset', fcIntentLabel: 'Hermes intent', fcQuestionLabel: 'Question',
     fcWarning: 'A formal run executes exactly once and cannot be undone after submission.',
+    fcCostNotice: 'No per-run price quote is provided. If paid models are used, charges depend on the model and usage.',
     fcConfirm: 'Confirm run', fcCancel: 'Cancel',
     reconnectingBanner: 'Reconnecting to an existing analysis run',
     reconnectingBannerHint: 'After a page reload or navigation, the same in-progress server job is being reattached.',
@@ -745,7 +747,7 @@ const messages = {
     // Multi-angle (#810)
     maTitle: 'Multi-angle Analysis', maConsensus: 'Consensus', maIndependence: 'Evidence independence',
     maConflict: 'Conflict', maAngle: 'Angle', maDirection: 'Direction', maConfidence: 'Information completeness', maState: 'State',
-    maSubmit: 'Run multi-angle analysis', maCostWarning: 'Uses ~5× analysis budget',
+    maSubmit: 'Run multi-angle analysis', maCostWarning: 'Multi-angle analysis performs multiple analysis tasks. No per-run price quote is provided. If paid models are used, charges depend on the model and usage.',
     maNoResult: 'No multi-angle result yet',
     maDirectionDivergences: 'Direction divergences',
     maDirectionDivergenceCount: '{count} angle pairs',

@@ -13,6 +13,7 @@ import { pickCompetitionQuestion, type RandomSource } from '../lib/competitionQu
 import type { CoinSymbol } from '../lib/constants'
 import { GoalsContent } from '../pages/GoalsPage'
 import { useNavigationDisclosure } from '../lib/useNavigationDisclosure'
+import { byokMessages } from '../lib/byokI18n'
 
 /** N70（CEO：「把選單功能放到最左邊」「能按的都移到左邊欄」）：
  *  頂欄過去同時承載顯示與操作，一般使用者掃不出哪些能按。導覽與四個開關
@@ -77,6 +78,7 @@ export default function HermesLeftRail({
   random = Math.random,
 }: HermesLeftRailProps) {
   const { t, locale } = useHermesI18n()
+  const byok = byokMessages(locale)
   const navigation = useNavigationDisclosure()
   const [goalsOpen, setGoalsOpen] = useState(false)
   const goalsTriggerRef = useRef<HTMLButtonElement>(null)
@@ -240,7 +242,8 @@ export default function HermesLeftRail({
         <button type="button" className="hermes-mode-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary home-nav-motion-hint" onClick={onReducedMotionToggle} aria-pressed={reducedMotion} title={reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}>
           {reducedMotion ? t('dynamicOff') : t('dynamicOn')}
         </button>
-        <button type="button" className="hermes-help-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary" onClick={onByok} aria-haspopup="dialog" aria-expanded={byokOpen}>{locale === 'zh-TW' ? 'LLM 解讀' : 'LLM interpretation'}</button>
+        <button type="button" className="hermes-help-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary home-nav-byok-boundary" onClick={onByok} aria-haspopup="dialog" aria-expanded={byokOpen}>{locale === 'zh-TW' ? 'LLM 解讀' : 'LLM interpretation'}</button>
+        <p id="home-nav-byok-boundary" style={{ flexBasis: '100%', gridColumn: '1 / -1', margin: '0 8px 4px 12px', fontSize: 12, lineHeight: 1.5, color: 'var(--color-hermes-tx2)' }}>{byok.subtitle}</p>
         <span id="home-nav-motion-hint" hidden>{reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}</span>
         <button type="button" className="hermes-help-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary" onClick={onHelp} aria-label={t('openBeginnerHelp')}>{t('helpToggle')}</button>
         {/* N70（CEO：「一樣改到左邊選單，上方只留狀態」）：艦體升級原本只在完整

@@ -4,7 +4,7 @@
  * Desktop: table layout
  * Mobile: card layout (via CSS grid)
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { jobStateLabel, useHermesI18n } from './hermesI18n'
 import type { MessageKey } from './hermesI18n'
@@ -64,6 +64,7 @@ interface MultiAngleOverviewProps {
 
 export default function MultiAngleOverview({ coin, snapshotId, onAngleClick, emptyState }: MultiAngleOverviewProps) {
   const { t, locale } = useHermesI18n()
+  const costHintId = useId()
   const modeLabels = locale === 'en' ? MODE_LABELS_EN : MODE_LABELS_ZH
   const [report, setReport] = useState<MultiAngleReport | null>(null)
   const [loading, setLoading] = useState(false)
@@ -229,10 +230,11 @@ export default function MultiAngleOverview({ coin, snapshotId, onAngleClick, emp
         className="px-4 py-2 rounded-lg font-medium transition-colors"
         style={{ backgroundColor: submitting ? '#374151' : '#7c3aed', color: '#fff' }}
         aria-label={t('maSubmit')}
+        aria-describedby={costHintId}
       >
         {submitting ? t('maSubmitting') : `⚡ ${t('maSubmit')}`}
       </button>
-      <p className="text-xs text-gray-500 mt-2">{t('maCostWarning')}</p>
+      <p id={costHintId} className="text-xs text-gray-500 mt-2">{t('maCostWarning')}</p>
       {submitting && submittedResult && (
         <div className="mt-4 space-y-2" role="status" aria-live="polite">
           <p className="text-sm text-gray-400">
