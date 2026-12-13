@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import { HERMES_CYAN, HERMES_AMBER, HERMES_RED, STAGE_DEFS, type GalaxyCoin, type SelectedDerivation } from '../lib/hermesData'
 import { modeLabel, useHermesI18n } from './hermesI18n'
 import type { HermesWorkspaceModule } from './HermesModuleDeck'
@@ -15,10 +16,31 @@ interface StageBarProps {
   telemetry?: BridgeHologramData | null
   activity?: { status: 'ready' | 'loading'; coin: string; mode: string; question: string }
   flow?: AnalysisFlowData | null
+  expanded?: boolean
+  onToggle?: () => void
 }
 
-export default function StageBar({ selCoin, selectedStage, onSelectStage, mode = null, telemetry = null, activity, flow }: StageBarProps) {
+// A retained report owns its context, including legacy reports with no run ID.
+function pipelineState(telemetry: BridgeHologramData | null, flow: AnalysisFlowData | null, loading: boolean) {
+  const report = telemetry?.analysis?.report
+  const runId = report ? telemetry?.analysis?.execution?.run_id ?? telemetry?.runId : telemetry?.runId
+  const live = !report && !runId ? flow?.stages : undefined
+  if (telemetry?.pipelineStages?.some(stage => stage.status === 'failed') || live?.some(stage => stage.current?.error)) return 'failed'
+  if (loading || telemetry?.pipelineStages?.some(stage => stage.status === 'pending') || live?.some(stage => stage.current || stage.queued > 0)) return 'running'
+  if (report || telemetry?.pipelineStages?.some(stage => stage.status === 'completed')) return 'completed'
+  return runId ? 'snapshot' : 'idle'
+}
+
+export default function StageBar({ selCoin, selectedStage, onSelectStage, mode = null, telemetry = null, activity, flow, expanded = true, onToggle }: StageBarProps) {
   const { locale, t } = useHermesI18n()
+  const stageTrigger = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => {
+    if (selectedStage === null && stageTrigger.current) {
+      stageTrigger.current.focus()
+      stageTrigger.current = null
+    }
+  }, [selectedStage])
+  const state = pipelineState(telemetry, flow ?? null, activity?.status === 'loading')
   const moduleLabels = moduleStageLabels(locale)
   const analysis = telemetry?.analysis?.report.coin.toLowerCase() === selCoin.id ? telemetry.analysis : undefined
   const report = analysis?.report
@@ -41,7 +63,7 @@ export default function StageBar({ selCoin, selectedStage, onSelectStage, mode =
     unit: stage.next_retry_at
       ? `${t('queued')} ${stage.queued} · ${Math.max(0, Math.ceil(stage.next_retry_at - Date.now() / 1000))}s ${t('retryIn')}`
       : `${stage.current ? t('processing') : t('standby')} · ${t('queued')} ${stage.queued} · ${t('retryLabel')} ${stage.current?.retry_count ?? 0}`,
-    status: stage.current ? 'pending' as const : 'completed' as const,
+    status: stage.current?.error ? 'failed' as const : 'pending' as const,
   })) : mode === 'analyze' ? telemetry?.pipelineStages : undefined
   const currentWork = report || runId ? undefined : flow?.stages.find((stage) => stage.current)?.current
   const stages = STAGE_DEFS.map((stage, index) => {
@@ -58,10 +80,14 @@ export default function StageBar({ selCoin, selectedStage, onSelectStage, mode =
   })
 
   return (
-    <section className="hermes-energy-deck" aria-label={locale === 'zh-TW' ? 'Hermes 能量管線' : 'Hermes energy pipeline'}>
+    <section data-pipeline-state={state} className={`hermes-energy-deck${expanded ? ' is-expanded' : ' is-collapsed'}`} aria-label={locale === 'zh-TW' ? 'Hermes 能量管線' : 'Hermes energy pipeline'}>
+      {onToggle && <button type="button" className="hermes-pipeline-toggle" aria-expanded={expanded} aria-controls="hermes-pipeline-nodes" onClick={onToggle}>
+        {locale === 'zh-TW' ? '空閒管線' : 'Idle pipeline'} · {expanded ? (locale === 'zh-TW' ? '收合節點' : 'Hide stages') : (locale === 'zh-TW' ? '查看節點' : 'Show stages')}
+      </button>}
       <div className="hermes-engine-activity" role="status" aria-live="polite">
-        <i className={currentWork || activity?.status === 'loading' ? 'is-running' : 'is-complete'} />
-        <b>{currentWork ? t('analyzingLabel') : report ? t('homeReportTitle') : runId ? t('snapshotLockedLabel') : t('continuousLabel')}</b>
+        <i className={`is-${state}`} />
+        <b>{state === 'failed' ? (locale === 'zh-TW' ? '執行異常' : 'Execution error') : state === 'running' ? t('analyzingLabel') : report ? t('homeReportTitle') : runId ? t('snapshotLockedLabel') : (locale === 'zh-TW' ? '尚無執行結果' : 'No execution result')}</b>
+        {currentWork?.error && <small className="hermes-pipeline-error">{currentWork.error}</small>}
         <span>{currentWork?.coin ?? activity?.coin ?? selCoin.name}</span>
         <span>{modeLabel(currentWork?.mode ?? telemetry?.analysisMode ?? activity?.mode ?? mode ?? 'multi_source', t)}</span>
         <strong title={currentWork?.question ?? report?.question ?? telemetry?.question ?? activity?.question}>{currentWork?.question ?? report?.question ?? telemetry?.question ?? activity?.question ?? '等待有效題目'}</strong>
@@ -69,12 +95,13 @@ export default function StageBar({ selCoin, selectedStage, onSelectStage, mode =
         {(report?.generated_at ?? telemetry?.snapshotAt) && <small>snapshot {report?.generated_at ?? telemetry?.snapshotAt}</small>}
         {(report || runId) && <small>run {runId || t('homeReportTimeUnknown')}</small>}
       </div>
+      {expanded && <>
       <div className="hermes-energy-conduit" aria-hidden="true">
         <i className="hermes-energy-packet packet-a" />
         <i className="hermes-energy-packet packet-b" />
         <i className="hermes-energy-packet packet-c" />
       </div>
-      <div className="hermes-energy-nodes">
+      <div id="hermes-pipeline-nodes" className="hermes-energy-nodes">
         {stages.map((stage, index) => {
           const stageSelectionId = mode ? workspaceStageId(mode, index) : stage.id
           const selected = selectedStage === stageSelectionId
@@ -85,7 +112,7 @@ export default function StageBar({ selCoin, selectedStage, onSelectStage, mode =
                 type="button"
                 aria-pressed={selected}
                 aria-label={stage.label}
-                onClick={() => onSelectStage(stageSelectionId)}
+                onClick={event => { stageTrigger.current = event.currentTarget; onSelectStage(stageSelectionId) }}
                 className={`hermes-energy-station${selected ? ' is-selected' : ''}`}
                 style={{ '--station-color': stage.color } as React.CSSProperties}
               >
@@ -107,6 +134,7 @@ export default function StageBar({ selCoin, selectedStage, onSelectStage, mode =
         <span className="hermes-engine-rings"><i /><b /></span>
         <span><strong>HERMES</strong><small>{t('engineContinuousLabel')}</small></span>
       </div>
+      </>}
     </section>
   )
 }

@@ -5210,6 +5210,56 @@
     display: flex !important; position: absolute; inset: var(--hermes-top) 10px calc(var(--hermes-bottom) + 120px); z-index: 7;
     padding: 12px !important;
   }
-  .hermes-dashboard.is-home-task .hermes-galaxy-canvas { display: none; }
+  .hermes-dashboard.is-home-task .hermes-galaxy-canvas.is-auxiliary { display: block; }
   .hermes-task-heading h1 { font-size: 16px; }
+}
+
+/* WP05: the existing selector remains stable above the task workspace. */
+.hermes-dashboard .hermes-galaxy-auxiliary { z-index: 19; inset: var(--hermes-top) var(--hermes-right-rail) auto var(--hermes-rail); height: 48px; }
+.hermes-dashboard .hermes-galaxy-canvas.is-auxiliary {
+  position: relative; inset: auto; height: 48px;
+  background: radial-gradient(ellipse at 70% 20%, rgba(77,216,224,.08), transparent 70%);
+}
+.hermes-dashboard .is-auxiliary .hermes-currency-selector {
+  position: static !important; height: 100%; align-items: center; padding: 0 8px; overflow-x: auto;
+}
+.hermes-dashboard .is-auxiliary .hermes-currency-selector button { min-height: 28px; flex-shrink: 0; }
+.hermes-dashboard .hermes-module-deck { top: calc(var(--hermes-top) + 48px); }
+/* The same variable controls the actual deck and the space reserved by its neighbours. */
+.hermes-dashboard.is-pipeline-collapsed .hermes-frame { --hermes-bottom: 48px; }
+.hermes-dashboard.is-pipeline-expanded .hermes-frame { --hermes-bottom: 166px; }
+.hermes-dashboard .hermes-energy-deck {
+  display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: 6px 8px;
+  overflow-y: auto;
+}
+.hermes-dashboard .hermes-energy-deck.is-collapsed { justify-content: center; }
+.hermes-dashboard .hermes-pipeline-toggle {
+  min-height: 32px; flex-shrink: 0; text-align: left; cursor: pointer; font: inherit; font-size: 12px;
+  color: var(--color-hermes-tx); background: transparent; border: 1px solid var(--color-hermes-bd2); border-radius: 4px;
+}
+.hermes-dashboard .hermes-energy-deck.is-collapsed .hermes-engine-activity { display: none; }
+.hermes-dashboard .hermes-engine-activity {
+  position: static; flex-shrink: 0; flex-wrap: wrap; white-space: normal; font-size: 11px; gap: 4px;
+  color: var(--color-hermes-tx2);
+}
+.hermes-dashboard .hermes-engine-activity strong { overflow: visible; overflow-wrap: anywhere; }
+.hermes-dashboard .hermes-engine-activity small { color: var(--color-hermes-tx2); overflow-wrap: anywhere; }
+.hermes-dashboard .hermes-engine-activity .is-idle { background: var(--color-hermes-tx2); box-shadow: none; }
+.hermes-dashboard .hermes-engine-activity .is-failed { background: var(--color-hermes-red); box-shadow: none; }
+.hermes-dashboard [data-pipeline-state='failed'] .hermes-engine-activity b,
+.hermes-dashboard .hermes-pipeline-error { color: var(--color-hermes-red); }
+.hermes-dashboard .hermes-energy-nodes { flex: 1 0 72px; gap: 3px; height: auto; min-height: 72px; }
+.hermes-dashboard .hermes-energy-station { height: 100%; min-height: 64px; grid-template-columns: 1fr; padding: 4px 2px; }
+.hermes-dashboard .hermes-energy-copy { display: block; grid-column: 1; text-align: center; }
+.hermes-dashboard .hermes-energy-copy strong { font-size: 10px; white-space: normal; }
+.hermes-dashboard .hermes-energy-copy small { display: block; font-size: 10px; }
+.hermes-dashboard .hermes-energy-index,
+.hermes-dashboard .hermes-energy-junction,
+.hermes-dashboard .hermes-stage-arrow,
+.hermes-dashboard .hermes-energy-conduit,
+.hermes-dashboard .hermes-engine { display: none; }
+.hermes-system-learning > summary { min-height: 32px; }
+.hermes-system-learning:not([open]) > :not(summary) { display: none; }
+@media (max-width: 560px) {
+  .hermes-dashboard.is-home-task .hermes-rail-chat { top: calc(var(--hermes-top) + 48px); }
 }

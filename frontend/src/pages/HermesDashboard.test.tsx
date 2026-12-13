@@ -177,6 +177,7 @@ describe('HermesDashboard workspace navigation', () => {
       </MemoryRouter>,
     )
 
+    fireEvent.click(screen.getByRole('button', { name: /空閒管線/ }))
     fireEvent.click(screen.getByRole('button', { name: /來源掃描/ }))
     expect(screen.getByRole('dialog', { name: /Bitcoin — 來源掃描/ })).toBeInTheDocument()
 
@@ -546,8 +547,9 @@ describe('N70 控制項位置', () => {
     )
     const galaxy = container.querySelector("[data-region='galaxy']")
     expect(galaxy).not.toBeNull()
-    expect(galaxy).toHaveClass('hermes-galaxy-background')
-    expect(galaxy).toHaveAttribute('aria-hidden', 'true')
-    expect(galaxy).toHaveAttribute('inert')
+    expect(galaxy).toHaveClass('hermes-galaxy-auxiliary')
+    expect(galaxy).not.toHaveAttribute('aria-hidden')
+    expect(galaxy).not.toHaveAttribute('inert')
+    expect(screen.getByRole('button', { name: /Focus Ethereum|聚焦 Ethereum/ })).toBeInTheDocument()
   })
 })

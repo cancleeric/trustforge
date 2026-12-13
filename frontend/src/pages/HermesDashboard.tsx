@@ -16,7 +16,6 @@ import type { BridgeHologramData } from '../components/BridgeHologramContext'
 import HermesUpgradeShip from '../hermes/HermesUpgradeShip'
 import HermesOnboarding from '../hermes/HermesOnboarding'
 import HermesMobileDivergenceEntry from '../hermes/HermesMobileDivergenceEntry'
-import TrainingStatusCard from '../components/TrainingStatusCard'
 import AgentCoreStatusBadge from '../components/AgentCoreStatusBadge'
 import { getWhaleSummary } from '../lib/endpoints'
 import type { WhaleSummary } from '../components/WhaleActivityPanel'
@@ -76,6 +75,7 @@ export default function HermesDashboard() {
     requestedCoin && ['btc', 'eth', 'sol', 'bnb', 'xrp'].includes(requestedCoin) ? requestedCoin : 'btc',
   )
   const [hoveredId, setHoveredId] = useState<string | null>(null)
+  const [idlePipelineExpanded, setIdlePipelineExpanded] = useState(false)
   const [selectedStage, setSelectedStage] = useState<string | null>(null)
   const [phase, setPhase] = useState<'ready' | 'loading'>('ready')
   // N13 fix: bumped on every explicit left-rail submit click, independent of
@@ -611,7 +611,9 @@ export default function HermesDashboard() {
 
   const homeReport = viewedReport?.analysis?.report.coin.toLowerCase() === selectedId ? viewedReport : null
   const matchingTelemetry = moduleTelemetry?.analysis && moduleTelemetry.analysis.report.coin.toLowerCase() !== selectedId ? null : moduleTelemetry
-  const visibleTelemetry = !activeModule || activeModule === 'analyze' ? matchingTelemetry?.analysis ? matchingTelemetry : homeReport : matchingTelemetry
+  const visibleTelemetry = !activeModule ? matchingTelemetry?.analysis ? matchingTelemetry : homeReport : activeModule === 'analyze' ? matchingTelemetry ?? homeReport : matchingTelemetry
+  const pipelineActive = Boolean(visibleTelemetry?.analysis || visibleTelemetry?.runId || visibleTelemetry?.pipelineStages?.length || phase === 'loading' || analysisFlow?.stages.some(stage => stage.current || stage.queued > 0))
+  const pipelineExpanded = pipelineActive || idlePipelineExpanded
   const selCoin = model.byId[selectedId]
   const derivation = deriveSelected(selCoin)
   const telemetryScore = visibleTelemetry?.trustScore == null
@@ -663,7 +665,7 @@ export default function HermesDashboard() {
   }
 
   return (
-    <div className={`hermes-root hermes-dashboard${activeModule ? ' is-module-open' : ' is-home-task'}${qaMode ? ' is-qa-mode' : ''}`} style={{ width: '100vw', height: '100dvh', overflow: 'hidden', background: '#02040a' }}>
+    <div className={`hermes-root hermes-dashboard${activeModule ? ' is-module-open' : ' is-home-task'}${pipelineExpanded ? ' is-pipeline-expanded' : ' is-pipeline-collapsed'}${qaMode ? ' is-qa-mode' : ''}`} style={{ width: '100vw', height: '100dvh', overflow: 'hidden', background: '#02040a' }}>
       <div className="hermes-frame" style={{ '--hermes-source-health-height': `${sourceSummaryHeight}px`, width: '100%', height: '100%', position: 'relative', overflow: 'hidden', background: 'radial-gradient(ellipse at 50% 30%,var(--color-hermes-bg-hero) 0%,#02040a 72%)', color: 'var(--color-hermes-tx)', border: '1px solid rgba(140,190,210,.08)', boxShadow: '0 60px 160px rgba(0,0,0,.7)' } as CSSProperties}>
         {/* scanline + vignette */}
         <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2, background: 'repeating-linear-gradient(rgba(255,255,255,.015) 0px,rgba(255,255,255,.015) 1px,transparent 1px,transparent 3px)' }} />
@@ -721,16 +723,15 @@ export default function HermesDashboard() {
         </div>
 
         <div
-          className={`hermes-boot-layer${activeModule ? ' hermes-galaxy-background' : ''}`}
+          className="hermes-boot-layer hermes-galaxy-auxiliary"
           data-region="galaxy"
-          aria-hidden={activeModule ? true : undefined}
-          inert={activeModule ? true : undefined}
           style={{
-            opacity: boot.galaxy ? (activeModule ? 0.28 : 1) : 0,
+            opacity: boot.galaxy ? 1 : 0,
             transition: 'opacity .6s ease-out',
           }}
         >
           <CurrencyGalaxy
+            auxiliary
             model={model}
             selectedId={selectedId}
             hoveredId={hoveredId}
@@ -760,7 +761,6 @@ export default function HermesDashboard() {
               journey={analysisJourney}
               crossSignal={visibleTelemetry?.analysis?.report.cross_source_signal}
               derivation={hudDerivation}
-              trainingStatus={<TrainingStatusCard />}
               whaleSummary={whaleSummary}
               onOpenComposite={() => setSelectedStage('composite')}
               onOpenDivergence={() => setSelectedStage('divergence')}
@@ -781,7 +781,7 @@ export default function HermesDashboard() {
         )}
 
         <div className="hermes-boot-layer" style={{ opacity: boot.bottom ? 1 : 0, transition: 'opacity .5s ease-out' }}>
-          <StageBar flow={analysisFlow} mode={activeModule} telemetry={visibleTelemetry} activity={{ status: phase, coin: selectedId.toUpperCase(), mode: focus, question: query.trim() }} selCoin={hudCoin} derivation={hudDerivation} selectedStage={selectedStage} onSelectStage={(id) => setSelectedStage((s) => (s === id ? null : id))} />
+          <StageBar expanded={pipelineExpanded} onToggle={pipelineActive ? undefined : () => setIdlePipelineExpanded(value => !value)} flow={analysisFlow} mode={activeModule} telemetry={visibleTelemetry} activity={{ status: phase, coin: selectedId.toUpperCase(), mode: focus, question: query.trim() }} selCoin={hudCoin} derivation={hudDerivation} selectedStage={selectedStage} onSelectStage={(id) => setSelectedStage((s) => (s === id ? null : id))} />
         </div>
 
         {selectedStage && (

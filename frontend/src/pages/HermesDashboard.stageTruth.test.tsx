@@ -51,7 +51,11 @@ function realReport(): BridgeHologramData {
     snapshotAt: data.report.generated_at, runId: 'run-zero', componentScores: { reputation: 0, corroboration: null, recency: 0.4, resistance: null } }
 }
 function footer() { return screen.getByRole('region', { name: /Hermes (能量管線|energy pipeline)/ }) }
-function metric(name: string) { return within(footer()).getByRole('button', { name }).querySelector('small')! }
+function expandIdle() {
+  const toggle = within(footer()).queryByRole('button', { expanded: false })
+  if (toggle) fireEvent.click(toggle)
+}
+function metric(name: string) { expandIdle(); return within(footer()).getByRole('button', { name }).querySelector('small')! }
 function mount(path = '/?qa=1&coin=BTC') { return render(<MemoryRouter initialEntries={[path]}><HermesI18nProvider><HermesDashboard /></HermesI18nProvider></MemoryRouter>) }
 async function settle() { await act(async () => { await Promise.resolve() }) }
 async function returnWithReport(value = realReport()) {
@@ -85,6 +89,7 @@ describe('WP04 actual parent/footer/drilldown report provenance', () => {
   it.each(['來源掃描', '可信過濾', '交叉驗證', '操縱偵測', '綜合信任分數'])('%s: parent click cannot expose template sources, scores, or reasoning', async label => {
     mount()
     await settle()
+    expandIdle()
     fireEvent.click(within(footer()).getByRole('button', { name: label }))
     const drawer = screen.getByRole('dialog')
     expect(within(drawer).getByRole('status')).toHaveTextContent('尚無已查看的真實報告')
@@ -222,5 +227,52 @@ describe('WP04 identity/copy boundaries', () => {
       expect(drawer).not.toHaveTextContent(/通過率低不是壞事|A low pass rate is fine/)
       expect(metric(label)).toHaveTextContent(locale === 'en' ? '0 unflagged evidence' : '0 無旗標證據')
     }
+  })
+})
+
+describe('WP05 parent pipeline hierarchy', () => {
+  it('starts idle collapsed, unmounts hidden nodes, reclaims reserved height and preserves toggle focus', async () => {
+    const view = mount()
+    await settle()
+    const toggle = within(footer()).getByRole('button', { expanded: false })
+    expect(within(footer()).getAllByRole('button')).toHaveLength(1)
+    expect(footer()).toHaveAttribute('data-pipeline-state', 'idle')
+    expect(view.container.querySelector('.hermes-dashboard')).toHaveClass('is-pipeline-collapsed')
+    toggle.focus()
+    fireEvent.click(toggle)
+    expect(toggle).toHaveFocus()
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(view.container.querySelector('.hermes-dashboard')).toHaveClass('is-pipeline-expanded')
+    fireEvent.click(within(footer()).getByRole('button', { name: '來源掃描' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('尚無已查看的真實報告')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(within(footer()).getByRole('button', { name: '來源掃描' })).toHaveFocus()
+    fireEvent.click(toggle)
+    expect(within(footer()).queryByRole('button', { name: '來源掃描' })).toBeNull()
+    expect(view.container.querySelector('.hermes-dashboard')).toHaveClass('is-pipeline-collapsed')
+    expect(footer()).not.toHaveTextContent(/run |snapshot /)
+  })
+  it('keeps actual failed pipeline nodes, run and snapshot reachable without marking ready as complete', async () => {
+    fixture.telemetry = { runId: 'failed-run', snapshotAt: 'failed-snapshot', pipelineStages: [{ id: 'ingest', label: 'Failed ingest', metric: '0', unit: 'failed items', status: 'failed', facts: [{ label: 'error', value: 'Actual failure' }] }] }
+    mount('/?qa=1&coin=BTC&workspace=analyze')
+    await settle()
+    expect(footer()).toHaveAttribute('data-pipeline-state', 'failed')
+    expect(footer()).toHaveTextContent('執行異常')
+    expect(footer()).toHaveTextContent('failed-run')
+    expect(footer()).toHaveTextContent('failed-snapshot')
+    fireEvent.click(within(footer()).getByRole('button', { name: 'Failed ingest' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('Actual failure')
+    expect(screen.getByRole('dialog')).toHaveTextContent('failed-run')
+  })
+  it('keeps live errors visible and stage details reachable without a report', async () => {
+    const result = globalFlow('BTC')
+    if (result.ok) result.data.stages[0].current!.error = 'Actual live failure'
+    vi.mocked(getAnalysisFlow).mockResolvedValue(result)
+    mount()
+    await settle()
+    expect(footer()).toHaveAttribute('data-pipeline-state', 'failed')
+    expect(footer()).toHaveTextContent('Actual live failure')
+    fireEvent.click(within(footer()).getByRole('button', { name: '來源掃描' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('OTHER_RUN_GLOBAL_SNAPSHOT')
   })
 })

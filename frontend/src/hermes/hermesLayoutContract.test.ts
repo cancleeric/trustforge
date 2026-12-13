@@ -8,11 +8,14 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 describe('Hermes responsive bridge layout contract', () => {
-  it('keeps training status and divergence in the right rail flow without overlapping layers', () => {
+  it('moves training out of the right rail into the existing status destination', () => {
     const dashboard = readFileSync(path.join(__dirname, '..', 'pages', 'HermesDashboard.tsx'), 'utf8')
     const rightRail = readFileSync(path.join(__dirname, 'HermesRightRail.tsx'), 'utf8')
 
-    expect(dashboard).toContain('trainingStatus={<TrainingStatusCard />}')
+    expect(dashboard).not.toContain('TrainingStatusCard')
+    const status = readFileSync(path.join(__dirname, '..', 'pages', 'StatusPage.tsx'), 'utf8')
+    expect(status).toContain('系統學習資訊')
+    expect(status).toContain('{learningOpen && <TrainingStatusCard />}')
     expect(dashboard).not.toContain('hermes-training-status-layer')
     expect(rightRail).toContain('zIndex: 5')
     expect(rightRail).toContain('className="hermes-training-status-slot"')
@@ -70,8 +73,8 @@ describe('Hermes responsive bridge layout contract', () => {
     expect(dashboard).toContain('<HermesUpgradeShip')
     expect(dashboard).toContain('getHermesUpgrades')
     expect(dashboard).toContain('data-region="galaxy"')
-    expect(dashboard).toContain("activeModule ? ' hermes-galaxy-background' : ''")
-    expect(dashboard).toContain('inert={activeModule ? true : undefined}')
+    expect(dashboard).toContain('className="hermes-boot-layer hermes-galaxy-auxiliary"')
+    expect(dashboard).not.toContain('inert={activeModule ? true : undefined}')
     expect(dashboard).toContain('activeModule ? 10_000 : 1500')
     expect(dashboard).toContain("activeModule !== 'history'")
     expect(dashboard).toContain("const requestedModule = searchParams.get('workspace')")

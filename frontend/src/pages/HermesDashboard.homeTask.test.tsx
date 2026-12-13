@@ -163,7 +163,7 @@ describe('WP04 home primary task wiring', () => {
   it('keeps the home mobile composer visible while leaving the workspace mobile composer rule intact (CSS source contract only)', () => {
     const css = readFileSync(path.join(__dirname, '../hermes/hermes.css'), 'utf8')
     expect(css).toMatch(/\.hermes-dashboard\.is-home-task \.hermes-rail-chat\s*\{\s*display: flex !important;/)
-    expect(css).toContain('.hermes-dashboard.is-home-task .hermes-galaxy-canvas { display: none; }')
+    expect(css).toContain('.hermes-dashboard.is-home-task .hermes-galaxy-canvas.is-auxiliary { display: block; }')
     expect(css).toContain('@media (min-width:561px)')
     expect(css).toContain('.hermes-frame .hidden-when-left-rail-visible')
   })

@@ -56,6 +56,7 @@ export default function HermesTopBar({
   // 標成警示色並掛說明，讓它讀起來是狀態而不是版本名。
   const isUnbuiltVersion = /^dev\b/.test(version)
   const [telemetryOpen, setTelemetryOpen] = useState(false)
+  const telemetryButtonRef = useRef<HTMLButtonElement>(null)
   const telemetryRef = useRef<HTMLDivElement>(null)
 
   // 展開的面板是浮層，點面板外面要收起來——否則它會一直蓋住底下的全息區，
@@ -67,7 +68,7 @@ export default function HermesTopBar({
       if (!telemetryRef.current?.contains(e.target as Node)) setTelemetryOpen(false)
     }
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') setTelemetryOpen(false)
+      if (e.key === 'Escape') { setTelemetryOpen(false); telemetryButtonRef.current?.focus() }
     }
     document.addEventListener('mousedown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
@@ -149,6 +150,7 @@ export default function HermesTopBar({
       <div ref={telemetryRef} style={{ position: 'relative' }}>
         <button
           type="button"
+          ref={telemetryButtonRef}
           className="hermes-telemetry-chip"
           onClick={() => setTelemetryOpen((v) => !v)}
           aria-expanded={telemetryOpen}
@@ -194,6 +196,8 @@ export default function HermesTopBar({
               borderRadius: 6, padding: '10px 12px', boxShadow: '0 8px 24px rgba(0,0,0,.45)',
             }}
           >
+            <div style={row}><span style={rowLabel}>{locale === 'zh-TW' ? '部署版本' : 'Deployment version'}</span><span>{version} · {GIT_SHA}</span></div>
+            {degradedMessage && <p role="status" style={{ color: 'var(--color-hermes-amber)', fontSize: 11, margin: 0 }}>{degradedMessage}</p>}
             <div style={row}><span style={rowLabel}>{t('tracked')}</span><span style={{ color: 'var(--color-hermes-tx)' }}>{trackedCount}</span></div>
             <div style={row}><span style={rowLabel}>{t('healthy')}</span><span style={{ color: TIER_COLOR.healthy }}>{tierCounts.healthy}</span></div>
             <div style={row}><span style={rowLabel}>{t('moderate')}</span><span style={{ color: TIER_COLOR.moderate }}>{tierCounts.moderate}</span></div>
@@ -209,9 +213,6 @@ export default function HermesTopBar({
         )}
       </div>
 
-      <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10, color: 'var(--color-hermes-amber)', background: 'rgba(232,179,77,.13)', border: '1px solid rgba(232,179,77,.4)', borderRadius: 4, padding: '2px 8px' }}>
-        <span style={{ width: 6, height: 6, transform: 'rotate(45deg)', background: 'var(--color-hermes-amber)', animation: 'hermes-pulse 2.4s infinite' }} />{t('systemActivePrefix')} {t('active')}
-      </span>
       <div style={{ flex: 1 }} />
       {runtimeStatus}
       {!beginnerMode && <span style={{ fontSize: 10, color: 'var(--color-hermes-tx2)' }}>{t('costLedger')} <b style={{ color: 'var(--color-hermes-cyan)' }}>{costLedger === null ? '--' : `$${costLedger.toFixed(4)}`}</b></span>}

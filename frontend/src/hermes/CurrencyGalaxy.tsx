@@ -3,6 +3,7 @@ import { HERMES_CYAN } from '../lib/hermesData'
 import { useHermesI18n } from './hermesI18n'
 
 interface CurrencyGalaxyProps {
+  auxiliary?: boolean
   model: GalaxyModel
   selectedId: string
   hoveredId: string | null
@@ -39,7 +40,7 @@ function shadowOf(tier: GalaxyCoin['tier'], c: string, active: boolean): string 
 }
 
 export default function CurrencyGalaxy({
-  model, selectedId, hoveredId, focusPulse, onSelect, onHover, scoreInRail = false,
+  model, selectedId, hoveredId, focusPulse, onSelect, onHover, scoreInRail = false, auxiliary = false,
 }: CurrencyGalaxyProps) {
   const { locale, t } = useHermesI18n()
   const c = (id: string) => model.byId[id]
@@ -149,6 +150,40 @@ export default function CurrencyGalaxy({
   const activeId = hoveredId || selectedId
   const readoutC = activeId ? c(activeId) : null
 
+  const quickSelector = (
+      <div className="hermes-currency-selector" aria-label={locale === 'zh-TW' ? '快速選幣' : 'Quick currency selector'} style={{ position: 'absolute', left: 26, top: 68, display: 'flex', gap: 6, zIndex: 4 }}>
+        {model.coins.map((coin) => {
+          const color = TIER_COLOR[coin.tier]
+          const isSel = coin.id === selectedId
+          return (
+            <button
+              type="button"
+              aria-label={`${t('focus')} ${coin.full}`}
+              aria-pressed={isSel}
+              key={coin.id}
+              onClick={() => onSelect(coin.id)}
+              onMouseEnter={() => onHover(coin.id)}
+              onMouseLeave={() => onHover(null)}
+              style={{
+                cursor: 'pointer', fontFamily: 'inherit', fontSize: 10, fontWeight: 700, letterSpacing: '.5px',
+                color: isSel ? '#02121a' : color,
+                background: isSel ? color : 'var(--color-hermes-inset)',
+                border: `1px solid ${color}`, borderRadius: 4, padding: '4px 8px',
+                transition: 'transform .1s',
+              }}
+              onMouseDown={(e) => (e.currentTarget.style.transform = 'translateY(-1px)')}
+              onMouseUp={(e) => (e.currentTarget.style.transform = 'none')}
+            >
+              {coin.name}
+            </button>
+          )
+        })}
+      </div>
+
+  )
+
+  if (auxiliary) return <div className="hermes-galaxy-canvas is-auxiliary">{quickSelector}</div>
+
   return (
     <div
       // inset 搬到 .hermes-galaxy-canvas：≤900px 有規則會把外層
@@ -206,35 +241,7 @@ export default function CurrencyGalaxy({
         </div>
       )}
 
-      {/* quick currency selector strip */}
-      <div style={{ position: 'absolute', left: 26, top: 68, display: 'flex', gap: 6, zIndex: 4 }}>
-        {model.coins.map((coin) => {
-          const color = TIER_COLOR[coin.tier]
-          const isSel = coin.id === selectedId
-          return (
-            <button
-              type="button"
-              aria-label={`${t('focus')} ${coin.full}`}
-              aria-pressed={isSel}
-              key={coin.id}
-              onClick={() => onSelect(coin.id)}
-              onMouseEnter={() => onHover(coin.id)}
-              onMouseLeave={() => onHover(null)}
-              style={{
-                cursor: 'pointer', fontFamily: 'inherit', fontSize: 10, fontWeight: 700, letterSpacing: '.5px',
-                color: isSel ? '#02121a' : color,
-                background: isSel ? color : 'var(--color-hermes-inset)',
-                border: `1px solid ${color}`, borderRadius: 4, padding: '4px 8px',
-                transition: 'transform .1s',
-              }}
-              onMouseDown={(e) => (e.currentTarget.style.transform = 'translateY(-1px)')}
-              onMouseUp={(e) => (e.currentTarget.style.transform = 'none')}
-            >
-              {coin.name}
-            </button>
-          )
-        })}
-      </div>
+      {quickSelector}
 
       {/* 3D galaxy assembly */}
       <div style={{ position: 'absolute', left: '50%', top: '54%', width: 460, height: 460, perspective: 1100, transform: 'translate(-50%,-50%)' }}>
