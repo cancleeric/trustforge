@@ -22,6 +22,8 @@ import AnnotatedText from './AnnotatedText'
 import { useHermesI18n } from '../hermes/hermesI18n'
 import AssetIntrinsicShadowPanel from './AssetIntrinsicShadowPanel'
 import ProConPanel from './ProConPanel'
+import ExecutionCapabilitiesSummary from './ExecutionCapabilitiesSummary'
+import type { CapabilityScope } from '../lib/executionCapabilities'
 
 // recharts（含 d3 相依）體積大，code-split 成獨立 chunk，不拖慢首屏/其餘頁面
 // 的初始 JS 下載（credit-safe build 不受影響，純前端載入效能考量）。
@@ -55,7 +57,7 @@ function evidenceKindCounts(data: AnalyzeData): Array<[string, number]> {
  * （「幣種 A」/「幣種 B」），單幣頁不需要。`mode` 亦可選——來自請求參數
  * （`AnalyzeParams['type']`），非 `AnalyzeData` 回應本身的欄位，單純用來
  * 在標題列顯示本次分析用的模式（呼應設計稿 R2 mode: multi_source 標籤）。 */
-export default function AnalysisReportView({ data, heading, mode, compact }: { data: AnalyzeData; heading?: string; mode?: string; compact?: boolean }) {
+export default function AnalysisReportView({ data, heading, mode, compact, capabilityScope = 'single' }: { data: AnalyzeData; heading?: string; mode?: string; compact?: boolean; capabilityScope?: CapabilityScope }) {
   const { t } = useHermesI18n()
   const [evidenceOpen, setEvidenceOpen] = useState(false)
   const [deepDiveTab, setDeepDiveTab] = useState<DeepDiveTab>('trust')
@@ -158,6 +160,8 @@ export default function AnalysisReportView({ data, heading, mode, compact }: { d
           <PlainLanguageResultSummary data={data} />
         </div>
       </section>
+
+      <ExecutionCapabilitiesSummary value={data.execution_capabilities} execution={data.execution} scope={capabilityScope} />
 
       <ProConPanel
         evidence={data.evidence}

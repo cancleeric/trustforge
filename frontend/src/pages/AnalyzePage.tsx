@@ -10,6 +10,7 @@ import { COIN_POOL } from '../lib/constants'
 import { BEGINNER_INTENTS, beginnerQuestion, beginnerTypeForMode, type BeginnerIntent } from '../lib/beginnerExperience'
 import QueryConsole, { type QueryValues } from '../components/QueryConsole'
 import AnalysisReportView from '../components/AnalysisReportView'
+import ExecutionCapabilitiesSummary from '../components/ExecutionCapabilitiesSummary'
 import { FormalRunConfirmDialog, PartialResultBanner, ReconnectingBanner } from '../components/FormalRunConfirm'
 import { ErrorState, LoadingState } from '../components/StatusStates'
 import { useBridgeHologram } from '../components/BridgeHologramContext'
@@ -753,6 +754,7 @@ function BeginnerResult({ data, onShowFullAnalysis }: { data: AnalyzeData; onSho
       <div className="mt-4 rounded-md border border-tf-border bg-tf-bg p-3 text-sm text-tf-text2">
         {t('beginnerResultCurrentState')}{data.report.decision_state === 'abstain' ? t('beginnerResultInsufficientData') : data.report.direction || t('beginnerResultNeedsWatching')}
       </div>
+      <div className="mt-4"><ExecutionCapabilitiesSummary value={data.execution_capabilities} execution={data.execution} /></div>
       <section className="mt-5">
         <h3 className="text-sm font-semibold text-tf-text">{t('beginnerResultReasonsTitle')}</h3>
         <ol className="mt-2 grid gap-2 text-sm text-tf-text2">

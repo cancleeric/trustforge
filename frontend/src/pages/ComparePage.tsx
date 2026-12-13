@@ -240,6 +240,7 @@ export default function ComparePage() {
             <AnalysisReportView
               heading={`幣種 A · ${data.report_a.coin}`}
               compact
+              capabilityScope="comparison-side"
               data={{
                 version: data.version,
                 report: data.report_a,
@@ -248,11 +249,13 @@ export default function ComparePage() {
                 trust_components_aggregate: data.trust_components_aggregate_a,
                 price_provenance: data.price_provenance_a,
                 execution_log: data.execution_log,
+                execution_capabilities: data.execution_capabilities_a,
               }}
             />
             <AnalysisReportView
               heading={`幣種 B · ${data.report_b.coin}`}
               compact
+              capabilityScope="comparison-side"
               data={{
                 version: data.version,
                 report: data.report_b,
@@ -261,6 +264,7 @@ export default function ComparePage() {
                 trust_components_aggregate: data.trust_components_aggregate_b,
                 price_provenance: data.price_provenance_b,
                 execution_log: data.execution_log,
+                execution_capabilities: data.execution_capabilities_b,
               }}
             />
           </div>
