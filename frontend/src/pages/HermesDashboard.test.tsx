@@ -82,7 +82,7 @@ function LocationProbe() {
   return <output aria-label="location">{useLocation().search}</output>
 }
 
-function RightRailTruthHarness({ tier = 'moderate', crossSignal }: { tier?: HermesTier; crossSignal?: CrossSourceSignal }) {
+function RightRailTruthHarness({ tier = 'moderate', crossSignal, onOpenDivergence = () => {} }: { tier?: HermesTier; crossSignal?: CrossSourceSignal; onOpenDivergence?: () => void }) {
   const fallback = buildGalaxyModel(null).coins[0]
   const score = tier === 'healthy' ? 90 : tier === 'moderate' ? 70 : 40
   const coin = { ...fallback, score, tier, comps: [score, score, score, score] }
@@ -94,7 +94,7 @@ function RightRailTruthHarness({ tier = 'moderate', crossSignal }: { tier?: Herm
       derivation={derivation}
       crossSignal={crossSignal}
       onOpenComposite={vi.fn()}
-      onOpenDivergence={vi.fn()}
+      onOpenDivergence={onOpenDivergence}
     />
   )
 }
@@ -135,13 +135,15 @@ describe('HermesDashboard workspace navigation', () => {
     })))
   })
 
-  it('opens the first-visit tutorial as a keyboard modal and dismisses it with Escape', () => {
+  it('opens the first-visit tutorial only on request and dismisses it with Escape', () => {
     document.cookie = 'diandian_onboarding_done=; path=/; max-age=0'
     render(
       <MemoryRouter initialEntries={['/?qa=1']}>
         <HermesI18nProvider><HermesDashboard /></HermesI18nProvider>
       </MemoryRouter>,
     )
+    expect(screen.queryByRole('dialog', { name: '點點導覽' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '點點助手' }))
     const tutorial = screen.getByRole('dialog', { name: '點點導覽' })
     expect(tutorial.contains(document.activeElement)).toBe(true)
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
@@ -227,51 +229,40 @@ describe('HermesDashboard workspace navigation', () => {
     random.mockRestore()
   }, 15_000)
 
-  it('opens the divergence drilldown through the native button click', () => {
-    render(
-      <MemoryRouter initialEntries={['/?qa=1']}>
-        <HermesI18nProvider><HermesDashboard /></HermesI18nProvider>
-      </MemoryRouter>,
-    )
-
-    const drilldown = screen.getByRole('button', { name: /跨來源分歧：.*；點擊查看/ })
-    expect(drilldown).toHaveProperty('tabIndex', 0)
-    drilldown.focus()
-    expect(drilldown).toHaveFocus()
+  it('does not offer a synthetic divergence or component result on home without a report', () => {
+    render(<MemoryRouter initialEntries={['/?qa=1']}><HermesI18nProvider><HermesDashboard /></HermesI18nProvider></MemoryRouter>)
+    const drilldown = screen.getByRole('button', { name: /跨來源分歧：尚無已查看的真實報告/ })
+    expect(drilldown).toBeDisabled()
     fireEvent.click(drilldown)
-
-    expect(screen.getByRole('dialog')).toHaveTextContent('跨來源分歧')
-  })
-
-  it.each(['Enter', ' '])('does not manually open the drilldown on raw %s keydown', (key) => {
-    render(
-      <MemoryRouter initialEntries={['/?qa=1']}>
-        <HermesI18nProvider><HermesDashboard /></HermesI18nProvider>
-      </MemoryRouter>,
-    )
-
-    fireEvent.keyDown(screen.getByRole('button', { name: /跨來源分歧：.*；點擊查看/ }), { key })
-
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByTestId('right-rail-score')).toHaveTextContent('—')
+    expect(screen.queryByTestId('right-rail-component-reputation')).not.toBeInTheDocument()
   })
 
-  it('opens and escapes the divergence glossary without opening the drilldown', () => {
-    render(
-      <MemoryRouter initialEntries={['/?qa=1']}>
-        <HermesI18nProvider><HermesDashboard /></HermesI18nProvider>
-      </MemoryRouter>,
-    )
-
-    const glossary = screen.getAllByRole('button', { name: /跨來源分歧/ })
-      .find((button) => button.hasAttribute('aria-expanded'))
-    expect(glossary).toBeDefined()
-    fireEvent.click(glossary!)
-
+  it('keeps the report divergence control as a native click action', () => {
+    const onOpen = vi.fn()
+    render(<HermesI18nProvider><RightRailTruthHarness crossSignal={{ type: 'divergence', summary: 'Real signal' }} onOpenDivergence={onOpen} /></HermesI18nProvider>)
+    const button = screen.getByRole('button', { name: /跨來源分歧：Real signal/ })
+    button.focus()
+    expect(button).toHaveFocus()
+    fireEvent.click(button)
+    expect(onOpen).toHaveBeenCalledTimes(1)
+  })
+  it.each(['Enter', ' '])('leaves raw %s keydown to native button activation', key => {
+    const onOpen = vi.fn()
+    render(<HermesI18nProvider><RightRailTruthHarness crossSignal={{ type: 'divergence', summary: 'Real signal' }} onOpenDivergence={onOpen} /></HermesI18nProvider>)
+    fireEvent.keyDown(screen.getByRole('button', { name: /跨來源分歧：Real signal/ }), { key })
+    expect(onOpen).not.toHaveBeenCalled()
+  })
+  it('keeps the glossary separate from opening the report drilldown', () => {
+    const onOpen = vi.fn()
+    render(<HermesI18nProvider><RightRailTruthHarness crossSignal={{ type: 'divergence', summary: 'Real signal' }} onOpenDivergence={onOpen} /></HermesI18nProvider>)
+    const glossary = screen.getAllByRole('button', { name: /跨來源分歧/ }).find(button => button.hasAttribute('aria-expanded'))!
+    fireEvent.click(glossary)
     expect(screen.getByRole('note')).toHaveTextContent('不同來源對同一問題得出互相衝突的訊號')
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-
+    expect(onOpen).not.toHaveBeenCalled()
     fireEvent.keyDown(document, { key: 'Escape' })
-    expect(screen.queryByRole('note')).not.toBeInTheDocument()
+    expect(screen.queryByRole('note')).toBeNull()
   })
 
   it('uses the live divergence summary for both visible and accessible truth', () => {

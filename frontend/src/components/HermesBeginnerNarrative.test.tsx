@@ -1,67 +1,59 @@
 // @vitest-environment jsdom
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, beforeEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
 import HermesBeginnerNarrative from './HermesBeginnerNarrative'
+import type { AnalyzeData } from '../lib/types'
 import { HermesI18nProvider } from '../hermes/hermesI18n'
 
-function renderIt() {
-  return render(
-    <MemoryRouter>
-      <HermesI18nProvider>
-        <HermesBeginnerNarrative />
-      </HermesI18nProvider>
-    </MemoryRouter>,
-  )
+const report = {
+  coin: 'BTC', question: 'Original report question', market_judgment: 'Reported conclusion',
+  generated_at: '2026-12-14T01:00:00Z', confidence: 0.73, decision_state: 'abstain',
+  key_basis: [{ claim: 'Reported reason', explanation: 'Explanation' }], facts: [], inferences: [],
+  limits: ['Reported limit', 'Another limit'], could_flip: ['More evidence'], contrarian: [],
 }
+const data = { report, execution: { run_id: 'real-run-1' } } as unknown as AnalyzeData
+function mount(value: AnalyzeData | null = null, coin = 'BTC') {
+  return render(<HermesI18nProvider><HermesBeginnerNarrative data={value} coin={coin} /></HermesI18nProvider>)
+}
+beforeEach(() => { document.cookie = 'trustforge_hermes_locale=zh-TW; path=/' })
 
-describe('HermesBeginnerNarrative', () => {
-  it('renders the 3 beginner steps with CTAs linking the three context modules', () => {
-    renderIt()
-    expect(screen.getByText('查代幣定位')).toBeInTheDocument()
-    expect(screen.getByText('名詞解釋 + 風險提示')).toBeInTheDocument()
-    expect(screen.getByText('同層比較 + 生態聯動')).toBeInTheDocument()
-    // module② glossary CTA must point at where annotations are live (/asset-context), not /help
-    expect(screen.getByRole('button', { name: '查資產脈絡 →' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '看名詞標註 →' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '同層比較 →' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '生態聯動 →' })).toBeInTheDocument()
+describe('home report progressive disclosure', () => {
+  it('shows no conclusion, recommendation, or navigation CTA without a real report', () => {
+    const view = mount()
+    expect(screen.getByText(/尚未有這個幣的已查看分析結果/)).toBeInTheDocument()
+    expect(view.container.querySelector('button, a, details')).toBeNull()
+    expect(view.container).not.toHaveTextContent('訊號乾淨')
   })
-
-  // N14：浮層曾用 left:50% + translateX(-50%) + width:min(960px, 100vw-96px)，
-  // 在 809×650 會橫向蓋住左欄送出按鈕（真瀏覽器 elementFromPoint 落在浮層上）。
-  // jsdom 沒有版面引擎，這裡改用「把 computed style 的 calc 依實際 CSS 變數值
-  // 代入求值」的幾何契約：浮層左緣必須落在左欄寬度之外。
-  it('geometry contract: expanded overlay never horizontally overlaps the left rail', () => {
-    renderIt()
-    const overlay = document.querySelector('.hermes-beginner-narrative') as HTMLElement
-    expect(overlay).toBeTruthy()
-    const style = getComputedStyle(overlay)
-
-    // 809px 視窗（max-width:900px 斷點）實際解析出的左欄寬度
-    const RAIL_PX = 250
-    const evalCalc = (value: string): number => {
-      const substituted = value
-        .replace(/var\(--hermes-right-rail,\s*var\(--hermes-rail,\s*0px\)\)/g, `${RAIL_PX}px`)
-        .replace(/var\(--hermes-rail,\s*0px\)/g, `${RAIL_PX}px`)
-      const expr = substituted.replace(/^calc\((.*)\)$/, '$1').replace(/px/g, '')
-      if (!/^[\d\s+*/.()-]+$/.test(expr)) throw new Error(`unresolved css value: ${value}`)
-      return Number(new Function(`return (${expr})`)())
-    }
-
-    // 不得再用置中位移把自己拉回左欄上方
-    expect(style.transform).not.toContain('translateX(-50%)')
-    expect(style.left).not.toBe('50%')
-
-    const leftPx = evalCalc(style.left)
-    expect(leftPx).toBeGreaterThanOrEqual(RAIL_PX)
-    // 右緣同理需避開右欄
-    expect(evalCalc(style.right)).toBeGreaterThanOrEqual(0)
+  it('uses the report conclusion, evidence and limits with the original run/time/question', () => {
+    mount(data)
+    const region = screen.getByRole('region', { name: '最近查看的報告' })
+    expect(region).toHaveTextContent('Reported conclusion')
+    expect(region).toHaveTextContent('Reported reason')
+    expect(region).toHaveTextContent('Reported limit')
+    expect(region).toHaveTextContent('Original report question')
+    expect(region).toHaveTextContent('2026-12-14T01:00:00Z')
+    expect(region).toHaveTextContent('real-run-1')
+    expect(region).toHaveTextContent('資料不足，暫不判定')
+    const details = region.querySelector('details')!
+    expect(details.open).toBe(false)
+    fireEvent.click(screen.getByText('展開報告依據與限制'))
+    expect(details.open).toBe(true)
+    expect(details).toHaveTextContent('Another limit')
   })
-
-  it('can be dismissed', () => {
-    renderIt()
-    fireEvent.click(screen.getByRole('button', { name: '關閉新手脈絡引導' }))
-    expect(screen.queryByText('查代幣定位')).not.toBeInTheDocument()
+  it('does not reuse BTC conclusions for another coin', () => {
+    const view = mount(data, 'ETH')
+    expect(view.container).not.toHaveTextContent('Reported conclusion')
+    expect(screen.getByText(/尚未有這個幣的已查看分析結果/)).toBeInTheDocument()
+  })
+  it('does not invent reasons or limits when a real report omits them', () => {
+    mount({ ...data, report: { ...data.report, key_basis: [], facts: [], inferences: [], limits: [] } })
+    expect(screen.getAllByText('這份報告未提供判斷依據。').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('這份報告未列明限制，不代表沒有不確定性。').length).toBeGreaterThan(0)
+    expect(screen.queryByText(/訊號乾淨|不需處置/)).toBeNull()
+  })
+  it('localizes the unknown state', () => {
+    document.cookie = 'trustforge_hermes_locale=en; path=/'
+    mount()
+    expect(screen.getByRole('region', { name: 'Last viewed report' })).toHaveTextContent('No viewed analysis result for this coin yet')
   })
 })

@@ -376,7 +376,7 @@ describe('N74 頂欄下拉面板不得被工作區蓋住', () => {
 describe('N75 被工作區蓋住的區塊不得留在 DOM 當隱形陷阱', () => {
   it('分歧卡只在沒有開工作區時 render', () => {
     const dash = readFileSync(path.join(__dirname, '..', 'pages', 'HermesDashboard.tsx'), 'utf8')
-    expect(dash).toMatch(/\{!activeModule && \(\s*<HermesMobileDivergenceEntry/)
+    expect(dash).toMatch(/\{!activeModule && homeReport\?\.analysis\?\.report.cross_source_signal && \(\s*<HermesMobileDivergenceEntry/)
   })
 })
 
@@ -408,15 +408,12 @@ describe('N78 左軌收合的 details 不得佔位', () => {
   })
 })
 
-describe('N76 對話區：pane 不捲，訊息串才捲', () => {
+describe('WP04 task first, secondary content stays reachable', () => {
   const rail = readFileSync(path.join(__dirname, 'HermesLeftRail.tsx'), 'utf8')
-
-  it('pane overflowY 是 hidden、訊息串 minHeight 是 0', () => {
-    // 兩處要一起成立才會綠：pane 若是 auto，整塊（含 composer）一起捲走；
-    // 訊息串若留 minHeight:140，pane 改 hidden 反而把 composer 裁掉。
-    // 實測 6 個尺寸（960x800 / 1024x900 / 1100x950 / 1279x900 /
-    // 1024x600 / 900x560）在只改其中一處時全 RED，兩處都改後 15/15 綠。
-    expect(rail).toContain("minHeight: 300, overflowY: 'hidden'")
+  it('places the single composer before scrollable examples and conversation', () => {
+    expect(rail).toContain("minHeight: 300, overflowY: 'auto'")
+    expect(rail.indexOf('<textarea')).toBeLessThan(rail.indexOf('className="hermes-task-helpers"'))
+    expect(rail.indexOf('className="hermes-task-helpers"')).toBeLessThan(rail.indexOf('className="hermes-task-conversation"'))
     expect(rail).toContain("flex: 1, minHeight: 0, overflowY: 'auto'")
   })
 })

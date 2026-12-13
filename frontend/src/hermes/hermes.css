@@ -2944,58 +2944,6 @@
     align-items: center;
   }
 
-  /* N31/N32/N33 (CEO real-browser hit-test audit, 3 rounds):
-     `.hermes-beginner-narrative` (beginnerMode default ON) shares the same
-     `left:rail+12 / right:12` column as `.hermes-mobile-divergence` (the
-     dock, always mounted at this breakpoint) — z-index alone let the
-     narrative's box physically overlap the dock's two buttons on first
-     visit. Round 1 fixed that by pushing `bottom` up by a flat
-     `94px + 12px` (the dock's own height + gap) — width-only, so on *short*
-     viewports (375x667) the raised box collided with the galaxy's
-     `[aria-label^="Focus "]` chips instead. Round 2 pinned both `top` (an
-     empirically-measured `55.2vh` guess at the galaxy's own footprint) and
-     `bottom`, which stopped every collision but, on short/wide viewports
-     (680x500: 32px tall; 900x620: 42px tall), crushed the panel itself down
-     to unreadable — a box that never overlaps anything is not "fixed" if
-     nobody can read it, and `55.2vh` broke the instant the galaxy's own
-     layout changed since it wasn't derived from anything real.
-
-     Round 3 replaces the pinned-box approach entirely with a collapsible
-     sheet, so no viewport-dependent constant is needed at all:
-     - Default (`.hermes-beginner-narrative` without `.is-expanded`): only
-       the one-line header (title + toggle + close) renders —
-       `.hermes-beginner-narrative-body` is `display:none`. `top` is left
-       unset, so with only `bottom` pinned the box's height is intrinsic to
-       its (tiny, one-line) visible content — it can never grow tall enough
-       to reach the galaxy's chips regardless of viewport height, without
-       needing to know anything about the galaxy's own layout.
-     - `.is-expanded` (user opts in via the toggle button, which this
-       breakpoint reveals): the body renders and `top` pins to
-       `var(--hermes-top)`, the topbar's own real height variable (already
-       used to lay out the galaxy region itself two rules below) plus a
-       12px gap — a structural anchor, not a measured guess. The box may
-       then legitimately span most of the screen and sit over the galaxy,
-       the same way any other opt-in full-screen sheet would; any overflow
-       still scrolls via the panel's own `overflow-y:auto`. */
-  .hermes-beginner-narrative:not(.is-expanded) {
-    bottom: calc(var(--hermes-bottom) + 12px + 94px + 12px) !important;
-    max-height: none !important;
-  }
-
-  .hermes-beginner-narrative.is-expanded {
-    top: calc(var(--hermes-top) + 12px) !important;
-    bottom: calc(var(--hermes-bottom) + 12px + 94px + 12px) !important;
-    max-height: none !important;
-  }
-
-  .hermes-beginner-narrative:not(.is-expanded) .hermes-beginner-narrative-body {
-    display: none !important;
-  }
-
-  .hermes-beginner-narrative-toggle {
-    display: inline-flex !important;
-  }
-
   .hermes-topbar-nav {
     display: none !important;
   }
@@ -5219,4 +5167,49 @@
    不動膠囊本身，只收標題；名字由 button 的 aria-label 提供。 */
 @media (max-width: 640px) {
   .hermes-telemetry-chip-label { display: none; }
+}
+
+/* WP04: the existing composer leads the home task; workspaces keep their own responsive contract. */
+.hermes-task-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
+.hermes-task-heading h1 { width: 100%; margin: 0; font-size: 18px; line-height: 1.3; }
+.hermes-task-heading label { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.hermes-task-heading select { min-height: 32px; padding: 3px 8px; background: var(--color-hermes-inset); color: var(--color-hermes-tx); border: 1px solid var(--color-hermes-bd2); border-radius: 5px; }
+.hermes-task-heading [role='status'] { font-size: 12px; color: var(--color-hermes-cyan); }
+.hermes-task-submit { width: 100%; min-height: 36px; margin-top: 6px; padding: 8px 12px; font-size: 13px; line-height: 1.4; }
+.hermes-task-helpers { flex-shrink: 0; }
+.hermes-task-helpers details:not([open]) > *:not(summary),
+.hermes-task-conversation:not([open]) > *:not(summary),
+.hermes-score-breakdown:not([open]) > *:not(summary) { display: none; }
+.hermes-task-conversation { flex-shrink: 0; margin-top: 12px; }
+.hermes-task-conversation summary { min-height: 28px; cursor: pointer; font-size: 12px; }
+.hermes-task-conversation [aria-label] { max-height: 180px; }
+.hermes-report-summary { flex-shrink: 0; padding: 12px 0; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; border-top: 1px solid var(--color-hermes-bd); }
+.hermes-report-summary h2 { margin: 0 0 6px; font-size: 15px; }
+.hermes-report-summary h3 { margin: 8px 0 4px; font-size: 13px; }
+.hermes-report-summary p { margin: 4px 0; }
+.hermes-report-summary ul { padding-left: 20px; }
+.hermes-report-summary summary { min-height: 28px; cursor: pointer; color: var(--color-hermes-cyan); }
+.hermes-report-context, .hermes-score-provenance { font-size: 11px; line-height: 1.5; color: var(--color-hermes-tx2); overflow-wrap: anywhere; }
+.hermes-score-breakdown p { font-size: 12px; line-height: 1.5; }
+.hermes-dashboard.is-home-task .hermes-frame { --hermes-right-rail: clamp(230px, 20.84vw, 300px); --hermes-menu: 128px; --hermes-rail: clamp(540px, 52vw, 720px); }
+.hermes-dashboard.is-home-task .hermes-rail-split { flex-direction: row; }
+.hermes-dashboard.is-home-task .hermes-rail-menu { flex: 0 0 var(--hermes-menu); width: var(--hermes-menu); }
+.hermes-dashboard.is-home-task .hermes-rail-chat { display: flex; overflow-y: auto !important; min-height: 0 !important; }
+.hermes-dashboard.is-home-task .hermes-rail-chat > * { flex-shrink: 0; }
+@media (max-width: 1100px) {
+  .hermes-dashboard.is-home-task .hermes-frame { --hermes-rail: 50vw; }
+  .hermes-dashboard.is-home-task .hermes-rail-split { flex-direction: column; }
+  .hermes-dashboard.is-home-task .hermes-rail-menu { flex: 0 0 auto; width: auto; max-height: 80px; }
+}
+@media (max-width: 900px) {
+  .hermes-dashboard.is-home-task .hermes-frame { --hermes-right-rail: 0px; }
+}
+@media (max-width: 560px) {
+  .hermes-dashboard.is-home-task .hermes-frame { --hermes-rail: 0px; }
+  .hermes-dashboard.is-home-task .hermes-rail-chat {
+    display: flex !important; position: absolute; inset: var(--hermes-top) 10px calc(var(--hermes-bottom) + 120px); z-index: 7;
+    padding: 12px !important;
+  }
+  .hermes-dashboard.is-home-task .hermes-galaxy-canvas { display: none; }
+  .hermes-task-heading h1 { font-size: 16px; }
 }
