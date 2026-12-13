@@ -1,7 +1,12 @@
+export const COMPARISON_NAMES = {
+  compare: { 'zh-TW': '雙幣比較', en: 'Two-coin comparison' },
+  peer: { 'zh-TW': '同層資產比較', en: 'Peer asset comparison' },
+} as const
+
 /** Shared IA only: routes remain compatible; module switching stays dashboard-owned. */
 export const WORKSPACE_NAVIGATION = [
   { id: 'analyze', to: '/analyze', label: 'analyze', group: 'core', zh: '找出風險、原因與可追溯證據', en: 'Find risks, reasons, and traceable evidence' },
-  { id: 'compare', to: '/compare', label: 'compare', group: 'core', zh: '並排比較兩個資產的可信狀態', en: 'Compare two assets side by side' },
+  { id: 'compare', to: '/compare', label: 'compare', group: 'core', zh: '並排查看兩個幣種各自的分析與證據', en: 'View independent analysis and evidence for two coins side by side' },
   { id: 'history', to: '/history', label: 'history', group: 'core', zh: '查看信任與資料完整度如何變化', en: 'Review trust and completeness over time' },
   { id: 'status', to: '/status', label: 'sources', group: 'monitoring', zh: '確認資料來源是否正常更新', en: 'Check whether sources are updating' },
   { id: 'costs', to: '/costs', label: 'costs', group: 'monitoring', zh: '查看分析使用量與模型費用', en: 'Review analysis usage and model cost' },
@@ -24,7 +29,7 @@ export const CONTEXTUAL_NAVIGATION = [
 export const SECONDARY_NAVIGATION = [
   { to: '/asset-context', surfaces: ['header'] },
   { to: '/settings', surfaces: ['header'] },
-  { to: '/peer-metrics', surfaces: ['header'] },
+  { to: '/peer-metrics', surfaces: ['header'], zh: '唯讀查詢資產與同層資產的指標快照', en: 'Read metric snapshots for an asset and its peers in the same layer' },
   { to: '/help', surfaces: ['header', 'dashboard'], dashboardAction: 'help-dialog' },
   { to: '/goals', surfaces: ['dashboard'], dashboardAction: 'goals-dialog' },
   { to: '/carbon', surfaces: ['dashboard'] },
@@ -46,4 +51,9 @@ export function navigationGroup(to: string): NavigationGroup | undefined {
   if (route) return route.group
   if (SECONDARY_NAVIGATION.some((item) => item.to === to)) return 'secondary'
   return undefined
+}
+
+export function navigationPurpose(to: string, locale: 'zh-TW' | 'en'): string | undefined {
+  const item = [...WORKSPACE_NAVIGATION, ...SECONDARY_NAVIGATION].find((entry) => entry.to === to)
+  return item && 'zh' in item ? (locale === 'zh-TW' ? item.zh : item.en) : undefined
 }

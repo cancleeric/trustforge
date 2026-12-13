@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { act, fireEvent, render, screen } from '@testing-library/react'
+import { MemoryRouter, useNavigate } from 'react-router-dom'
 
 describe('Header 版本徽章', () => {
   afterEach(() => {
@@ -81,7 +81,7 @@ describe('Header 導覽入口', () => {
 
 
 describe('shared workspace active route', () => {
-  it.each(['/analyze?coin=ETH', '/compare?coin=BTC&coin2=ETH', '/history', '/status', '/costs'])('marks exactly one current route for %s', async (path) => {
+  it.each(['/analyze?coin=ETH', '/compare?coin=BTC&coin2=ETH', '/peer-metrics?asset=asset:op', '/history', '/status', '/costs'])('marks exactly one current route for %s', async (path) => {
     vi.resetModules()
     const { default: Header } = await import('./Header')
     const { HermesI18nProvider } = await import('../hermes/hermesI18n')
@@ -150,11 +150,64 @@ it.each([
     expect(container.querySelector('#header-nav-core')).toHaveTextContent(core)
     expect(container.querySelector('#header-nav-monitoring')).toHaveTextContent(monitoring)
     expect(container.querySelector('#header-nav-secondary')).toHaveTextContent(secondary)
-    expect(container.querySelector('a[href="/analyze"]')).toHaveAccessibleDescription(core)
-    expect(container.querySelector('a[href="/status"]')).toHaveAccessibleDescription(monitoring)
+    expect(container.querySelector('a[href="/analyze"]')).toHaveAccessibleDescription(new RegExp('^' + core))
+    expect(container.querySelector('a[href="/status"]')).toHaveAccessibleDescription(new RegExp('^' + monitoring))
     expect(container.querySelector('a[href="/settings"]')).toHaveAccessibleDescription(secondary)
     expect(container.querySelector('a[href="/plan"]')).toHaveAccessibleDescription(core)
   } finally {
     document.cookie = previous ? `trustforge_hermes_locale=${previous}; path=/` : 'trustforge_hermes_locale=; path=/; max-age=0'
   }
+})
+
+function HistoryButtons() {
+  const navigate = useNavigate()
+  return <><button onClick={() => navigate(-1)}>Back</button><button onClick={() => navigate(1)}>Forward</button></>
+}
+
+it.each([
+  { locale: 'zh-TW', compare: '雙幣比較', peer: '同層資產比較', purpose: '唯讀查詢資產與同層資產的指標快照' },
+  { locale: 'en', compare: 'Two-coin comparison', peer: 'Peer asset comparison', purpose: 'Read metric snapshots for an asset and its peers in the same layer' },
+])('WP06 names, purpose, location and history agree in $locale', async ({ locale, compare, peer, purpose }) => {
+  document.cookie = `trustforge_hermes_locale=${locale}; path=/`
+  try {
+    vi.resetModules()
+    const { default: Shell } = await import('./BridgeWorkspaceShell')
+    const { HermesI18nProvider } = await import('../hermes/hermesI18n')
+    const { container } = render(<MemoryRouter initialEntries={['/compare?coin=BTC&coin2=ETH']}><HermesI18nProvider><Shell><HistoryButtons /></Shell></HermesI18nProvider></MemoryRouter>)
+    const twoCoin = screen.getByRole('link', { name: compare })
+    const peerLink = screen.getByRole('link', { name: peer })
+    expect(twoCoin).toHaveAttribute('aria-current', 'page')
+    expect(twoCoin).toHaveAttribute('data-nav-group', 'core')
+    expect(peerLink).toHaveAttribute('data-nav-group', 'secondary')
+    expect(peerLink).toHaveAccessibleDescription(new RegExp(purpose))
+    expect(container.querySelector('.bridge-hologram-bay')).toHaveAttribute('aria-label', compare)
+    expect(container.querySelectorAll('a[href="/peer-metrics"]')).toHaveLength(1)
+    fireEvent.click(peerLink)
+    expect(peerLink).toHaveAttribute('aria-current', 'page')
+    expect(twoCoin).not.toHaveAttribute('aria-current')
+    expect(container.querySelector('.bridge-module-heading strong')).toHaveTextContent(peer)
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+    expect(twoCoin).toHaveAttribute('aria-current', 'page')
+    expect(container.querySelector('.bridge-module-heading strong')).toHaveTextContent(compare)
+    fireEvent.click(screen.getByRole('button', { name: 'Forward' }))
+    expect(peerLink).toHaveAttribute('aria-current', 'page')
+  } finally {
+    document.cookie = 'trustforge_hermes_locale=; path=/; max-age=0'
+  }
+})
+
+it('WP06 closes disclosure on outside blur without stealing focus', async () => {
+  vi.resetModules()
+  const { default: Header } = await import('./Header')
+  const { HermesI18nProvider } = await import('../hermes/hermesI18n')
+  const { container } = render(<MemoryRouter><HermesI18nProvider><Header /><button>Outside</button></HermesI18nProvider></MemoryRouter>)
+  const trigger = container.querySelector<HTMLButtonElement>('[aria-controls="app-header-navigation"]')!
+  fireEvent.click(trigger)
+  const peer = screen.getByRole('link', { name: '同層資產比較' })
+  act(() => {
+    peer.focus()
+    screen.getByRole('button', { name: 'Outside' }).focus()
+  })
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  expect(screen.getByRole('button', { name: 'Outside' })).toHaveFocus()
 })

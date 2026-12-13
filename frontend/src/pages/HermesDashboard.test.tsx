@@ -73,6 +73,8 @@ function DashboardHistoryControls() {
   return (
     <>
       <button onClick={() => navigate('/?qa=1&coin=SOL')}>plain entry</button>
+      <button onClick={() => navigate(-1)}>history back</button>
+      <button onClick={() => navigate(1)}>history forward</button>
       <button onClick={() => navigate('/?qa=1&workspace=compare')}>compare entry</button>
     </>
   )
@@ -168,6 +170,26 @@ describe('HermesDashboard workspace navigation', () => {
     expect(screen.getByRole('region', { name: 'analyze workspace' })).toBeInTheDocument()
     expect(registerAnalysisQuestion).not.toHaveBeenCalled()
   }, 15_000)
+
+  it('WP06 keeps workspace URLs clean and restores URL/current on back and forward without a formal run', async () => {
+    render(<MemoryRouter initialEntries={['/?qa=1&coin=ETH&workspace=analyze&q=existing&type=hypothesis&mode=news']}><HermesI18nProvider><HermesDashboard /></HermesI18nProvider><LocationProbe /><DashboardHistoryControls /></MemoryRouter>)
+    fireEvent.click(screen.getByRole('button', { name: '雙幣比較' }))
+    expect(screen.getByLabelText('location').textContent).toBe('?workspace=compare&coin=ETH')
+    expect(screen.getByRole('button', { name: '雙幣比較' })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('heading', { name: '雙幣比較' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'history back' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '分析' })).toHaveAttribute('aria-current', 'page'))
+    const previous = new URLSearchParams(screen.getByLabelText('location').textContent!)
+    expect(previous.get('q')).toBe('existing')
+    expect(previous.get('type')).toBe('hypothesis')
+    expect(previous.get('mode')).toBe('news')
+    expect(previous.get('coin')).toBe('ETH')
+    fireEvent.click(screen.getByRole('button', { name: 'history forward' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '雙幣比較' })).toHaveAttribute('aria-current', 'page'))
+    fireEvent.click(screen.getByRole('button', { name: '雙幣比較' }))
+    expect(screen.getByLabelText('location').textContent).toBe('?coin=ETH')
+    expect(registerAnalysisQuestion).not.toHaveBeenCalled()
+  })
 
   it('closes an open homepage drilldown when switching workspaces and exposes workspace details', async () => {
     render(
@@ -502,7 +524,7 @@ describe('N70 控制項位置', () => {
     const labels = [...(rail?.querySelectorAll('.hermes-nav-item') ?? [])].map((el) => el.textContent?.trim())
     // 這條排在 LocaleSwitcher 測試之後，語系 cookie 已被寫成 en，所以斷言用
     // 英文標籤（跟同檔其他測試一樣依位置決定語系）。
-    for (const label of ['ANALYZE', 'COMPARE', 'HISTORY', 'SOURCES', 'COSTS']) {
+    for (const label of ['ANALYZE', 'Two-coin comparison', 'HISTORY', 'SOURCES', 'COSTS']) {
       expect(labels).toContain(label)
     }
   })

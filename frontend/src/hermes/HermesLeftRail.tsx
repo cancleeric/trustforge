@@ -1,4 +1,4 @@
-import { CONTEXTUAL_NAVIGATION, WORKSPACE_NAVIGATION, navigationGroupLabel } from '../lib/workspaceNavigation'
+import { CONTEXTUAL_NAVIGATION, WORKSPACE_NAVIGATION, navigationGroupLabel, navigationPurpose } from '../lib/workspaceNavigation'
 import { Fragment, useEffect, useRef, useState } from 'react'
 import HermesBeginnerNarrative from '../components/HermesBeginnerNarrative'
 import type { AnalyzeData } from '../lib/types'
@@ -84,7 +84,7 @@ export default function HermesLeftRail({
   // N70：從 HermesTopBar 原封搬過來（含 description，nav 的 tooltip/無障礙說明
   // 都靠它），只換了容器。
   const navItems = WORKSPACE_NAVIGATION.map((item) => ({
-    ...item, label: t(item.label), description: locale === 'zh-TW' ? item.zh : item.en,
+    ...item, label: t(item.label), description: navigationPurpose(item.to, locale),
   }))
 
   const transcriptRef = useRef<HTMLDivElement>(null)

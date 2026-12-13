@@ -1,4 +1,4 @@
-import { CONTEXTUAL_NAVIGATION, WORKSPACE_NAVIGATION, navigationGroup, navigationGroupLabel, type NavigationGroup } from '../lib/workspaceNavigation'
+import { CONTEXTUAL_NAVIGATION, WORKSPACE_NAVIGATION, navigationGroup, navigationGroupLabel, navigationPurpose, type NavigationGroup } from '../lib/workspaceNavigation'
 import { useEffect, useState, type ReactNode } from 'react'
 import { Link, useMatch } from 'react-router-dom'
 import ThemeToggle from './ThemeToggle'
@@ -14,18 +14,24 @@ const BUNDLE_GIT_SHA_SHORT = import.meta.env.VITE_BUNDLE_GIT_SHA_SHORT || BUNDLE
 
 function UtilityLink({ to, className, children }: { to: string; className: string; children: ReactNode }) {
   const match = useMatch({ path: to, end: true })
-  return <Link to={to} className={className} data-nav-group={navigationGroup(to)} aria-describedby="header-nav-secondary" aria-current={match ? 'page' : undefined}>{children}</Link>
+  const { locale } = useHermesI18n()
+  const purpose = navigationPurpose(to, locale)
+  const descriptionId = `header-nav-description-${to.slice(1)}`
+  return <><Link to={to} className={className} data-nav-group={navigationGroup(to)} aria-describedby={purpose ? `header-nav-secondary ${descriptionId}` : 'header-nav-secondary'} aria-current={match ? 'page' : undefined}>{children}</Link>{purpose && <span id={descriptionId} hidden>{purpose}</span>}</>
 }
 
-function WorkspaceLink({ to, label, group }: { to: string; label: string; group: NavigationGroup }) {
+function WorkspaceLink({ to, label, group, purpose }: { to: string; label: string; group: NavigationGroup; purpose?: string }) {
   const active = Boolean(useMatch({ path: to, end: true }))
   return (
-    <Link to={to} data-nav-group={group} aria-describedby={`header-nav-${group}`} aria-current={active ? 'page' : undefined}
+    <>
+    <Link to={to} data-nav-group={group} aria-describedby={purpose ? `header-nav-${group} header-nav-description-${to.slice(1)}` : `header-nav-${group}`} aria-current={active ? 'page' : undefined}
       className={`relative flex min-h-[24px] items-center whitespace-nowrap px-2 py-1 font-mono text-xs no-underline xl:h-full ${active ? 'text-tf-link' : 'text-tf-muted hover:text-tf-text'}`}
       style={active ? { textShadow: '0 0 8px rgba(77,216,224,.45)' } : {}}>
       {label}
       {active && <span className="absolute inset-x-1 bottom-0 h-[2px] bg-tf-link" aria-hidden="true" />}
     </Link>
+    {purpose && <span id={`header-nav-description-${to.slice(1)}`} hidden>{purpose}</span>}
+    </>
   )
 }
 
@@ -101,7 +107,7 @@ export default function Header() {
           <div key={group} role="group" aria-labelledby={`header-nav-${group}`} className="flex max-w-full flex-wrap items-center gap-1">
             <span id={`header-nav-${group}`} className="self-center whitespace-nowrap px-1 font-mono text-xs text-tf-muted">{navigationGroupLabel(group, locale)}</span>
             {navItems.filter((item) => item.group === group).map((item) => (
-              <WorkspaceLink key={item.to} to={item.to} label={item.label} group={group} />
+              <WorkspaceLink key={item.to} to={item.to} label={item.label} group={group} purpose={navigationPurpose(item.to, locale)} />
             ))}
           </div>
         ))}

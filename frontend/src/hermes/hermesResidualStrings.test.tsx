@@ -447,11 +447,11 @@ describe('N34-1: batch 1 components render localized copy in both locales', () =
       </HermesI18nProvider>,
     )
     expect(await screen.findByText('目前無 asset:arb 的同層比較資料。')).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Peer 同層比較' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '同層資產比較' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'go en' }))
     expect(await screen.findByText('No peer comparison data available for asset:arb yet.')).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Peer Comparison' })).toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: 'Peer 同層比較' })).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Peer asset comparison' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '同層資產比較' })).not.toBeInTheDocument()
   })
 
   it('EcoLinkPage: title switches between zh-TW and en', async () => {

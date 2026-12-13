@@ -139,3 +139,36 @@ it.each([
     document.cookie = previous ? `trustforge_hermes_locale=${previous}; path=/` : 'trustforge_hermes_locale=; path=/; max-age=0'
   }
 })
+
+it.each([
+  { locale: 'zh-TW', name: '雙幣比較', purpose: '並排查看兩個幣種各自的分析與證據' },
+  { locale: 'en', name: 'Two-coin comparison', purpose: 'View independent analysis and evidence for two coins side by side' },
+])('WP06 gives the comparison one named control and preserves disclosure in $locale', ({ locale, name, purpose }) => {
+  document.cookie = `trustforge_hermes_locale=${locale}; path=/`
+  const onModuleSelect = vi.fn()
+  const onSubmit = vi.fn()
+  const onHome = vi.fn()
+  try {
+    const { container } = render(<MemoryRouter><HermesI18nProvider><HermesLeftRail hermesMessage="" hasOrder={false} focus="risk" coin="BTC" query="" submitLabel="送出" onQuery={vi.fn()} onSubmit={onSubmit} onModuleSelect={onModuleSelect} onHome={onHome} /></HermesI18nProvider></MemoryRouter>)
+    expect(container.querySelectorAll('[aria-current="page"]')).toHaveLength(1)
+    const trigger = container.querySelector<HTMLButtonElement>('[aria-controls="home-navigation"]')!
+    const compare = screen.getByRole('button', { name })
+    expect(screen.getAllByRole('button', { name })).toHaveLength(1)
+    expect(compare).toHaveAccessibleDescription(new RegExp(purpose))
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(trigger)
+    compare.focus()
+    fireEvent.keyDown(compare, { key: 'Escape' })
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(trigger).toHaveFocus()
+    fireEvent.click(trigger)
+    fireEvent.click(compare)
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(trigger).toHaveFocus()
+    expect(onModuleSelect).toHaveBeenCalledExactlyOnceWith('compare')
+    expect(onSubmit).not.toHaveBeenCalled()
+    expect(onHome).not.toHaveBeenCalled()
+  } finally {
+    document.cookie = 'trustforge_hermes_locale=; path=/; max-age=0'
+  }
+})

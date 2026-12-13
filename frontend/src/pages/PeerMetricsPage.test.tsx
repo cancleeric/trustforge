@@ -72,3 +72,13 @@ describe('PeerMetricsPage', () => {
     expect(await screen.findByText('連線異常')).toBeInTheDocument()
   })
 })
+
+it('WP06 reads the asset identifier from a direct peer URL independently of coin parameters', async () => {
+  vi.mocked(getPeerMetrics).mockClear()
+  vi.mocked(getPeerMetrics).mockResolvedValue({ ok: true, data: { illustrative: true, snapshot: null, peers: [] } })
+  renderPage('/peer-metrics?asset=asset:op&coin=BTC&coin2=ETH')
+  expect(screen.getByRole('heading', { name: '同層資產比較' })).toBeInTheDocument()
+  expect(screen.getByLabelText('資產識別碼')).toHaveValue('asset:op')
+  await screen.findByText('目前無 asset:op 的同層比較資料。')
+  expect(getPeerMetrics).toHaveBeenCalledWith('asset:op', expect.anything())
+})

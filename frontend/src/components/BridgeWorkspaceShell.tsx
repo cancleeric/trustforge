@@ -1,3 +1,4 @@
+import { COMPARISON_NAMES } from '../lib/workspaceNavigation'
 import { useMemo, useState, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
 import Header from './Header'
@@ -7,7 +8,8 @@ import { BridgeHologramProvider, type BridgeHologramData } from './BridgeHologra
 const WORKSPACES: Record<string, { code: string; zh: string; en: string; channel: string }> = {
   '/plan': { code: 'PLN-00', zh: '分析規劃台', en: 'PLANNING STATION', channel: 'PREVIEW' },
   '/analyze': { code: 'ANL-01', zh: '分析作戰台', en: 'ANALYSIS STATION', channel: 'EVIDENCE' },
-  '/compare': { code: 'CMP-02', zh: '平行比較台', en: 'PARALLEL COMPARE', channel: 'CROSS-VERIFY' },
+  '/compare': { code: 'CMP-02', zh: COMPARISON_NAMES.compare['zh-TW'], en: COMPARISON_NAMES.compare.en, channel: 'CROSS-VERIFY' },
+  '/peer-metrics': { code: 'SYS-00', zh: COMPARISON_NAMES.peer['zh-TW'], en: COMPARISON_NAMES.peer.en, channel: 'HERMES' },
   '/history': { code: 'HST-03', zh: '歷史回放台', en: 'HISTORY REPLAY', channel: 'TIMELINE' },
   '/status': { code: 'SRC-04', zh: '來源監控台', en: 'SOURCE CONTROL', channel: 'UPLINK' },
   '/costs': { code: 'CST-05', zh: '成本帳本台', en: 'COST LEDGER', channel: 'LEDGER' },

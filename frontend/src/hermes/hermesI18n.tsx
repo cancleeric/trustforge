@@ -1,3 +1,4 @@
+import { COMPARISON_NAMES } from '../lib/workspaceNavigation'
 // oxlint-disable react/only-export-components
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 
@@ -26,7 +27,7 @@ const messages = {
     homeScoreIndependent: "各子分數各自為 0–100，不是權重，不可直接相加。",
     homeScoreOverview: "總覽分數，並非這個問題的分析結果。",
 
-    analyze: '分析', compare: '比較', history: '歷史趨勢', sources: '來源狀態', costs: '成本', galaxy: '市場星系',
+    analyze: '分析', compare: COMPARISON_NAMES.compare['zh-TW'], history: '歷史趨勢', sources: '來源狀態', costs: '成本', galaxy: '市場星系',
     versionDevHint: '這台後端沒有走發版流程建置，回報的不是版號。',
     liveUplink: '即時連線', active: '運作中', costLedger: '成本帳本', syncing: '同步中', navigation: 'Hermes 工作區導覽', language: '切換語言',
     telemetry: '市場遙測', tracked: '追蹤資產', healthy: '健康', moderate: '注意', danger: '警示', latency: '連線延遲', online: '在線',
@@ -203,7 +204,7 @@ const messages = {
     beginnerResultShowFull: '查看完整分析', beginnerResultRedo: '再做一次簡化分析',
     qcModeRisk: '風險評估', qcModeSentiment: '市場情緒', qcModeFundamentals: '基本面驗證', qcModeNews: '事件與新聞', qcModeCatalyst: '催化因素',
     qcHeading: '設定本次分析', qcSubtext: '送出後會建立獨立 run，來源與執行紀錄不會覆蓋既有結果。',
-    qcModeLabel: '分析角度（選填）', qcComparePrefix: '雙幣比較請至', qcCompareLinkLabel: '比較頁', qcComparePeriod: '。',
+    qcModeLabel: '分析角度（選填）', qcComparePrefix: '雙幣比較請至', qcCompareLinkLabel: COMPARISON_NAMES.compare['zh-TW'], qcComparePeriod: '。',
     // Multi-angle (#810)
     maTitle: '五角度綜合分析', maConsensus: '共識', maIndependence: '證據獨立性',
     maConflict: '分歧', maAngle: '角度', maDirection: '結論', maConfidence: '資訊完整度', maState: '狀態',
@@ -283,7 +284,7 @@ const messages = {
     aclEmptyState: '目前無此資產的脈絡資料。', networkErrorRetry: '連線異常，請稍後再試',
     assetSymbolLabel: '資產代號', assetSymbolPlaceholder: '輸入資產代號，例如 BTC', l1LimitedData: 'L1/資料有限', aclDemoOnly: '比賽範圍外範例', hdrUnversionedTitle: '這份前端 bundle 沒有版本資訊（未經發版流程建置），顯示的不是版號。', backToBridge: '← 返回 HERMES 主控',
     searchButton: '查詢', quickSuggestionsAria: '快速查詢建議', searching: '查詢中…',
-    pmTitle: 'Peer 同層比較',
+    pmTitle: COMPARISON_NAMES.peer['zh-TW'],
     pmDesc: '查詢單一資產與同層 peer 的 TPS/TVL/Gas/活躍度比較——不可比較的 peer 明確標「無法比較：原因」，不留白補 0。',
     pmLoadingTemplate: '讀取 {asset} 同層比較資料中…', pmEmptyStateTemplate: '目前無 {asset} 的同層比較資料。',
     assetIdLabel: '資產識別碼', assetIdPlaceholder: '輸入資產識別碼，例如 asset:arb',
@@ -424,7 +425,7 @@ const messages = {
     smNoLineage: '此筆為即時 API 擷取，無檔案型可重現血緣鏈（僅 CSV/檔案型來源才有 data_lineage）。',
     smViewInStatus: '在來源狀態中檢視 →', smCloseButton: '關閉',
     // N34-2: Header extra links
-    hdrDeployVersionTitle: '部署版本（release / git sha）', hdrAssetContext: '資產脈絡查詢', hdrEcoLink: 'EcoLink', hdrPeerCompare: 'Peer 比較',
+    hdrDeployVersionTitle: '部署版本（release / git sha）', hdrAssetContext: '資產脈絡查詢', hdrEcoLink: 'EcoLink', hdrPeerCompare: COMPARISON_NAMES.peer['zh-TW'],
     // N34-2: ThemeToggle
     themeToggleToLight: '切換至淺色主題', themeToggleToDark: '切換至深色主題',
     // N34-2: IllustrativeBadge
@@ -531,7 +532,7 @@ const messages = {
     homeScoreIndependent: "Each subscore is independently 0–100, not a weight; do not add them together.",
     homeScoreOverview: "Overview score, not an analysis of this question.",
 
-    analyze: 'ANALYZE', compare: 'COMPARE', history: 'HISTORY', sources: 'SOURCES', costs: 'COSTS', galaxy: 'GALAXY',
+    analyze: 'ANALYZE', compare: COMPARISON_NAMES.compare.en, history: 'HISTORY', sources: 'SOURCES', costs: 'COSTS', galaxy: 'GALAXY',
     versionDevHint: 'This backend was not built through the release path; that is not a version number.',
     liveUplink: 'LIVE UPLINK', active: 'ACTIVE', costLedger: 'COST LEDGER', syncing: 'SYNCING', navigation: 'Hermes workspace navigation', language: 'Switch language',
     telemetry: 'GALAXY TELEMETRY', tracked: 'Assets tracked', healthy: 'Healthy', moderate: 'Moderate', danger: 'Danger', latency: 'Uplink latency', online: 'ONLINE',
@@ -698,7 +699,7 @@ const messages = {
     beginnerResultShowFull: 'View full analysis', beginnerResultRedo: 'Run another simplified analysis',
     qcModeRisk: 'Risk assessment', qcModeSentiment: 'Market sentiment', qcModeFundamentals: 'Fundamentals check', qcModeNews: 'Events & news', qcModeCatalyst: 'Catalysts',
     qcHeading: 'Configure this analysis', qcSubtext: 'Submitting creates an independent run; sources and execution logs never overwrite existing results.',
-    qcModeLabel: 'Analysis focus (optional)', qcComparePrefix: 'For two-coin comparison, go to', qcCompareLinkLabel: 'the compare page', qcComparePeriod: '.',
+    qcModeLabel: 'Analysis focus (optional)', qcComparePrefix: 'For two-coin comparison, go to', qcCompareLinkLabel: COMPARISON_NAMES.compare.en, qcComparePeriod: '.',
     // Multi-angle (#810)
     maTitle: 'Multi-angle Analysis', maConsensus: 'Consensus', maIndependence: 'Evidence independence',
     maConflict: 'Conflict', maAngle: 'Angle', maDirection: 'Direction', maConfidence: 'Information completeness', maState: 'State',
@@ -776,7 +777,7 @@ const messages = {
     aclEmptyState: 'No context data available for this asset yet.', networkErrorRetry: 'Connection error, please try again later',
     assetSymbolLabel: 'Asset symbol', assetSymbolPlaceholder: 'Enter an asset symbol, e.g. BTC', l1LimitedData: 'L1 / limited data', aclDemoOnly: 'demo, outside contest scope', hdrUnversionedTitle: 'This frontend bundle carries no version info (not built through the release path); this is not a version number.', backToBridge: '← Back to HERMES bridge',
     searchButton: 'Search', quickSuggestionsAria: 'Quick search suggestions', searching: 'Searching…',
-    pmTitle: 'Peer Comparison',
+    pmTitle: COMPARISON_NAMES.peer.en,
     pmDesc: 'Look up TPS/TVL/Gas/activity comparisons between an asset and its peers — peers that cannot be compared are explicitly marked "Not comparable: reason", never silently zero-filled.',
     pmLoadingTemplate: 'Loading peer comparison data for {asset}…', pmEmptyStateTemplate: 'No peer comparison data available for {asset} yet.',
     assetIdLabel: 'Asset ID', assetIdPlaceholder: 'Enter an asset ID, e.g. asset:arb',
@@ -915,7 +916,7 @@ const messages = {
     smNoLineage: 'This item was fetched live via API and has no file-based reproducible lineage chain (only CSV/file-based sources carry data_lineage).',
     smViewInStatus: 'View in source status →', smCloseButton: 'Close',
     // N34-2: Header extra links
-    hdrDeployVersionTitle: 'Deployed version (release / git sha)', hdrAssetContext: 'Asset Context Lookup', hdrEcoLink: 'EcoLink', hdrPeerCompare: 'Peer Compare',
+    hdrDeployVersionTitle: 'Deployed version (release / git sha)', hdrAssetContext: 'Asset Context Lookup', hdrEcoLink: 'EcoLink', hdrPeerCompare: COMPARISON_NAMES.peer.en,
     // N34-2: ThemeToggle
     themeToggleToLight: 'Switch to light theme', themeToggleToDark: 'Switch to dark theme',
     // N34-2: IllustrativeBadge
