@@ -6,6 +6,7 @@ import json
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 import math
+import re
 from typing import Any, Callable
 
 from .agent.orchestrator import run_agent_pipeline
@@ -62,15 +63,22 @@ def replay_snapshot(snapshot: dict[str, Any], *, query: str, qtype: QuestionType
     # replay 同一 snapshot_id 重現相同 claim_ids（deterministic replay）；不同 snapshot
     # 產出 disjoint ids。FORBIDDEN 用 `replay-{n}` process-local 計數器（跨 snapshot 會撞）。
     snapshot_id = snapshot.get("snapshot_id")
-    if snapshot_id:
-        run_scope_id = str(snapshot_id).replace(":", "-")
+    if "snapshot_id" in snapshot:
+        # Identity is not presentation text: sanitizing a:b to a-b aliases runs.
+        if not isinstance(snapshot_id, str) or not snapshot_id or ":" in snapshot_id:
+            raise ValueError("snapshot_id must be a non-empty, colon-free string")
+        # Keep the pre-existing anonymous namespace disjoint from explicit ids.
+        # Ordinary colon-free ids retain their exact previously exported scope.
+        if re.fullmatch(r"replay-[0-9a-f]{64}", snapshot_id):
+            raise ValueError("snapshot_id uses reserved anonymous replay namespace")
+        run_scope_id = snapshot_id
     else:
         run_scope_id = "replay-" + hashlib.sha256(
             json.dumps(snapshot, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
     report, evidence = run_agent_pipeline(query, coin, qtype, docs, client=BedrockClient(offline=True), log=log, now_fn=lambda: boundary, run_scope_id=run_scope_id)
     log.record("historical_replay.done", params={"eligible_documents": len(docs), "evidence_count": len(evidence)})
-    return {"coin": coin, "snapshot_at": snapshot.get("snapshot_at"), "snapshot_epoch": boundary, "archive_type": snapshot.get("archive_type", "scheduled_snapshot"), "report": asdict(report), "evidence": [item.to_dict() for item in evidence], "execution_log_jsonl": log.to_jsonl()}
+    return {"coin": coin, "run_scope_id": run_scope_id, "snapshot_at": snapshot.get("snapshot_at"), "snapshot_epoch": boundary, "archive_type": snapshot.get("archive_type", "scheduled_snapshot"), "report": asdict(report), "evidence": [item.to_dict() for item in evidence], "execution_log_jsonl": log.to_jsonl()}
 
 
 def replay_date_range(
