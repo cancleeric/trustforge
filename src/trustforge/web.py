@@ -64,6 +64,7 @@ from . import rate_limit_store
 from . import ssm_params
 from . import whale_alert_secret
 from .execution_event_log import to_public_events
+from .execution_capabilities import project_execution_capabilities
 from .agent.orchestrator import aggregate_trust_by_kind
 from .asset_context_repository import AssetContextRepository, load_asset_context_records
 from .asset_intrinsic import AssetIntrinsicRepository, load_asset_intrinsic_records
@@ -5860,11 +5861,16 @@ def _public_snapshot_dict(snap: dict) -> dict:
 def _build_analyze_json_payload(report, evidence, log) -> dict:
     """`/analyze.json`（單幣分析）JSON payload——`web.py` SSR 路由與
     `lambda_handler.py` Function URL 入口共用同一份，見上方說明。"""
+    public_report = _public_report_dict(report)
+    execution = log.manifest()
     return {
         "version": VERSION,
-        "report": _public_report_dict(report),
+        "report": public_report,
         "evidence": [_public_evidence_dict(ev) for ev in evidence],
-        "execution": log.manifest(),
+        "execution": execution,
+        "execution_capabilities": project_execution_capabilities(
+            public_report, execution, log.events,
+        ),
         "execution_log": to_public_events(log.events),
     }
 
@@ -5874,18 +5880,27 @@ def _build_comparison_json_payload(result) -> dict:
 
     CA-06：接收 ComparisonRunResult（含 .comparison / ComparisonReport），
     並加入 ``comparison_report`` 欄位。"""
+    report_a = _public_report_dict(result.report_a)
+    report_b = _public_report_dict(result.report_b)
+    execution = result.log.manifest()
     return {
         "version": VERSION,
-        "report_a": _public_report_dict(result.report_a),
+        "report_a": report_a,
         "evidence_a": [_public_evidence_dict(ev) for ev in result.evidence_a],
-        "report_b": _public_report_dict(result.report_b),
+        "report_b": report_b,
         "evidence_b": [_public_evidence_dict(ev) for ev in result.evidence_b],
         "comparison_report": (
             _public_comparison_report_dict(result.comparison.to_dict())
             if result.comparison
             else None
         ),
-        "execution": result.log.manifest(),
+        "execution": execution,
+        "execution_capabilities_a": project_execution_capabilities(
+            report_a, execution, ambiguous=True,
+        ),
+        "execution_capabilities_b": project_execution_capabilities(
+            report_b, execution, ambiguous=True,
+        ),
         "execution_log": to_public_events(result.log.events),
     }
 
@@ -6830,6 +6845,13 @@ def _handle_api_analysis_snapshot(qs: dict) -> tuple[int, str]:
         # 再投影一次作 fail-closed 保險（已投影者 idempotent）。
         if isinstance(payload.get("execution_log"), list):
             payload["execution_log"] = to_public_events(payload["execution_log"])
+        # Old snapshots may contain raw events or prefilled presentation data.
+        # Recompute only from their safe, run-bound event projection, never from
+        # current service settings or a stored capability assertion.
+        payload["execution_capabilities"] = project_execution_capabilities(
+            payload.get("report"), payload.get("execution"),
+            payload.get("execution_log"),
+        )
         return 200, _json_envelope_ok(payload)
     except Exception:
         logging.exception("TrustForge /api/analysis-snapshot error")
@@ -7154,6 +7176,14 @@ def _handle_api_comparison_snapshot(qs: dict) -> tuple[int, str]:
             "trust_components_aggregate_b": b["trust_components_aggregate"], "price_provenance_b": b["price_provenance"],
             "execution": {"run_id": f"{a['execution']['run_id']}+{b['execution']['run_id']}", "nodes": a["execution"]["nodes"]},
             "execution_log": to_public_events(a["execution_log"] + b["execution_log"]),
+            "execution_capabilities_a": project_execution_capabilities(
+                a.get("report"), a.get("execution"),
+                to_public_events(a.get("execution_log", [])),
+            ),
+            "execution_capabilities_b": project_execution_capabilities(
+                b.get("report"), b.get("execution"),
+                to_public_events(b.get("execution_log", [])),
+            ),
         }
         return 200, _json_envelope_ok(data)
     except Exception:
@@ -7461,16 +7491,12 @@ def _handle_api_analyze(qs: dict, client_ip: str = "") -> tuple[int, str]:
                     online_stance_force_offline=force_offline,
                 ),
             )
-            payload = {
-                "version": VERSION,
-                "report": _public_report_dict(report),
-                "evidence": [_public_evidence_dict(ev) for ev in evidence],
+            payload = _build_analyze_json_payload(report, evidence, log)
+            payload.update({
                 "trust_radar": aggregate_trust_by_kind(evidence),
                 "trust_components_aggregate": _aggregate_trust_components(evidence),
                 "price_provenance": _price_provenance_data(evidence),
-                "execution": log.manifest(),
-                "execution_log": to_public_events(log.events),
-            }
+            })
         return 200, _json_envelope_ok(payload)
     except _AnalyzeDedupTimeout as exc:
         # codex HIGH 複審：follower bounded wait 逾時——回可重試的 503，
