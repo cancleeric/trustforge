@@ -216,8 +216,8 @@ describe('StageDrilldown composite drawer', () => {
       </HermesI18nProvider>,
     )
 
-    // Evidence branch should show the scanned count label (zh-TW: '已掃描')
-    const scannedLabels = screen.getAllByText(/已掃描/)
+    // Retained evidence count must not be labeled an original source-scan count.
+    const scannedLabels = screen.getAllByText(/報告證據/)
     expect(scannedLabels.length).toBeGreaterThanOrEqual(1)
   })
 
@@ -259,7 +259,7 @@ describe('StageDrilldown composite drawer', () => {
     expect(screen.queryByText('ohlcv-csv')).not.toBeInTheDocument()
 
     // Should show scanned count 0
-    expect(screen.getByText(/已掃描/)).toBeInTheDocument()
+    expect(screen.getByText('報告證據 0')).toBeInTheDocument()
   })
 
   it('download button produces JSON with evidence, trust_radar, and execution_log', () => {
