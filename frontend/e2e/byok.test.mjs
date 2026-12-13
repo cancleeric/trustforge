@@ -76,6 +76,8 @@ test('desktop/mobile drawer and Settings complete three-provider mock interpreta
       assert.equal(await entry.evaluate(el => document.activeElement === el), true)
       await entry.click()
       assert.equal(await dialog.getByLabel('API key (page memory only)').inputValue(), '')
+      await page.keyboard.press('Escape')
+      assert.equal(await entry.evaluate(el => document.activeElement === el), true)
       await page.goto(origin + '/settings')
       await page.getByRole('button', { name: /API/ }).click()
       await page.getByLabel('API key (page memory only)').waitFor()

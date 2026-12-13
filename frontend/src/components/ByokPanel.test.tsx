@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import ByokPanel from './ByokPanel'
 import { BYOK_PROVIDERS } from '../lib/byok'
@@ -22,7 +22,7 @@ beforeEach(() => {
   })
   vi.stubGlobal('fetch', fetcher)
 })
-afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
 
 async function ready() {
   await screen.findByLabelText('Provider')
@@ -131,4 +131,33 @@ test('safe unknown error and pagehide clear key and abort request', async () => 
   fireEvent(window, new Event('pagehide'))
   await screen.findByText('User-key interpretation is currently disabled')
   expect(screen.queryByLabelText('API key (page memory only)')).toBeNull()
+})
+
+test('metadata deadline leaves Working, while navigation abort never updates an unmounted panel', async () => {
+  vi.useFakeTimers()
+  let signal: AbortSignal | undefined
+  fetcher.mockImplementation((_path: string, options: RequestInit) => {
+    signal = options.signal as AbortSignal
+    return new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))))
+  })
+  const view = render(<ByokPanel />)
+  expect(screen.getByRole('status')).toHaveTextContent('Working…')
+  await act(async () => { await vi.advanceTimersByTimeAsync(35000) })
+  expect(signal?.aborted).toBe(true)
+  expect(screen.getByRole('status')).toHaveTextContent('BYOK status unavailable')
+  expect(screen.queryByLabelText('API key (page memory only)')).toBeNull()
+  view.unmount()
+  render(<ByokPanel />).unmount()
+  expect(signal?.aborted).toBe(true)
+  await act(async () => { await vi.advanceTimersByTimeAsync(35000) })
+  expect(screen.queryByRole('status')).toBeNull()
+})
+
+test('key whitespace is rejected before browser Headers can silently trim it', async () => {
+  render(<ByokPanel />)
+  await screen.findByLabelText('Provider')
+  fireEvent.change(screen.getByLabelText('API key (page memory only)'), { target: { value: KEY + ' ' } })
+  expect(screen.getByRole('button', { name: 'Verify key and load models' })).toBeDisabled()
+  expect(screen.getByRole('status')).toHaveTextContent('Check inputs and current payment consent.')
+  expect(calls.every(c => c.path.endsWith('/providers'))).toBe(true)
 })

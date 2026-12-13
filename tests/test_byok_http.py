@@ -116,8 +116,8 @@ def test_http_total_deadline_bounds_wait_and_keeps_busy_worker_permit(monkeypatc
         start = time.monotonic()
         assert byok_http.handle(handler())[0] == 502
         assert entered.is_set() and time.monotonic()-start < .3
-        # A noninterruptible DNS call may outlive the response; never release its permit early
-        # and create unbounded background requests carrying credentials.
+        # A misbehaving injected transport must not create unbounded background requests.
+        # Real DNS is separately isolated in a keyless resolver stage.
         assert byok.SLOTS.acquire(False)
         try:
             assert not byok.SLOTS.acquire(False)
@@ -172,3 +172,29 @@ def test_providers_refuses_any_credential_header(key):
     h = handler(path="/api/byok/providers", command="GET")
     h.headers.replace_header(byok_http.KEY_HEADER, key)
     assert byok_http.handle(h)[0] == 400
+
+
+@pytest.mark.parametrize("round_number", range(3))
+def test_concurrent_callers_remain_isolated_under_saturation(monkeypatch, round_number):
+    from concurrent.futures import ThreadPoolExecutor
+    both_entered, release = threading.Event(), threading.Event()
+    barrier = threading.Barrier(2)
+    def execute(action, payload, key, **kwargs):
+        barrier.wait(timeout=2); both_entered.set()
+        assert release.wait(2)
+        return {"model": "model-A" if key.endswith("A") else "model-B"}
+    monkeypatch.setattr(byok, "execute", execute)
+    def call(suffix):
+        h = handler(); h.headers.replace_header(byok_http.KEY_HEADER, KEY + suffix)
+        return byok_http.handle(h)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(call, suffix) for suffix in "AB"]
+        try:
+            assert both_entered.wait(2)
+            assert [call(str(round_number) + str(n))[0] for n in range(8)] == [429] * 8
+        finally:
+            release.set()
+        responses = [future.result(timeout=2) for future in futures]
+    assert [status for status, _ in responses] == [200, 200]
+    assert [json.loads(body)["data"]["model"] for _, body in responses] == ["model-A", "model-B"]
+    assert all(KEY not in body for _, body in responses)

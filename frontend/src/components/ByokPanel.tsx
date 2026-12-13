@@ -16,21 +16,22 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
   const [consent, setConsent] = useState(false)
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
-  const [result, setResult] = useState<ByokNarrative | null>(null)
+  const [result, setResult] = useState<(ByokNarrative & { receivedAt: number }) | null>(null)
   const active = useRef<AbortController | null>(null)
   const generation = useRef(0)
+  const keyValid = /^[!-~]{1,4096}$/.test(key)
   const cancel = useCallback(() => { generation.current++; active.current?.abort(); active.current = null; setBusy(false) }, [])
   const clear = useCallback(() => { cancel(); setKey(''); setModel(''); setModels([]); setConsent(false); setResult(null); setStatus(''); setQuestion(''); setIncludeEvidence(false) }, [cancel])
   useEffect(() => {
     const controller = new AbortController()
-    const timer = window.setTimeout(() => controller.abort(), 35000)
+    const timer = window.setTimeout(() => { controller.abort(); setStatus('unavailable') }, 35000)
     byokRequest<ByokMetadata>('providers', controller.signal).then(data => {
       if (!controller.signal.aborted) {
         const matches = data.providers.length === 3 && BYOK_PROVIDERS.every(p => data.providers.some(v => v.id === p.id && v.origin === p.origin))
         setAvailable(data.enabled === true && matches)
       }
     }).catch(() => { if (!controller.signal.aborted) setStatus('unavailable') }).finally(() => window.clearTimeout(timer))
-    const hide = () => { clear(); setAvailable(false) }
+    const hide = () => { controller.abort(); clear(); setAvailable(false) }
     window.addEventListener('pagehide', hide)
     return () => { controller.abort(); window.clearTimeout(timer); cancel(); window.removeEventListener('pagehide', hide) }
     // Each mount owns credentials; no shared store or persistent state.
@@ -39,7 +40,7 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
   useEffect(() => { cancel(); setResult(null); setConsent(false); setIncludeEvidence(false) }, [evidenceSignature, cancel])
 
   async function run(action: 'models' | 'test' | 'narrative') {
-    if (active.current || !available) return
+    if (active.current || !available || !keyValid) return
     const controller = new AbortController()
     active.current = controller
     const id = ++generation.current
@@ -52,7 +53,7 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
     try {
       if (action === 'narrative') {
         const value = await byokRequest<ByokNarrative>(action, controller.signal, key, body)
-        if (generation.current === id) { setResult(value); setConsent(false) }
+        if (generation.current === id) { setResult({ ...value, receivedAt: Date.now() }); setConsent(false) }
       } else {
         const value = await byokRequest<ByokModels>(action, controller.signal, key, body)
         if (generation.current === id) {
@@ -80,22 +81,22 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
       </select></label>
       <p>{BYOK_PROVIDERS.find(p => p.id === provider)?.origin}</p>
       <label>{m.key}<input type="password" value={key} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={4096}
-        onChange={e => { cancel(); setKey(e.target.value); setModels([]); setModel(''); setConsent(false); setResult(null); setStatus('') }} /></label>
-      <button type="button" disabled={busy || !key} onClick={() => void run('models')}>{m.discover}</button>
+        onChange={e => { cancel(); setKey(e.target.value); setModels([]); setModel(''); setConsent(false); setResult(null); setStatus(e.target.value && !/^[!-~]{1,4096}$/.test(e.target.value) ? 'invalid_request' : '') }} /></label>
+      <button type="button" disabled={busy || !keyValid} onClick={() => void run('models')}>{m.discover}</button>
       <label>{m.model}<select aria-label={m.model} value={model} disabled={!models.length} onChange={e => { cancel(); setModel(e.target.value); setConsent(false); setResult(null); setStatus('') }}>
         <option value="">{m.choose}</option>{models.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
       </select></label>
-      <button type="button" disabled={busy || !key || !model} onClick={() => void run('test')}>{m.test}</button>
+      <button type="button" disabled={busy || !keyValid || !model} onClick={() => void run('test')}>{m.test}</button>
       <label>{m.question}<textarea value={question} maxLength={2000} onChange={e => { cancel(); setResult(null); setQuestion(e.target.value); setConsent(false) }} /></label>
       {evidence ? <label className="byok-check"><input type="checkbox" checked={includeEvidence} disabled={busy} onChange={e => { setIncludeEvidence(e.target.checked); setConsent(false) }} />{m.evidence}</label> : <p>{m.noEvidence}</p>}
       <label className="byok-check"><input type="checkbox" checked={consent} disabled={busy} onChange={e => setConsent(e.target.checked)} />{m.consent}</label>
-      <button type="button" disabled={busy || !key || !model || !question.trim() || !consent} onClick={() => void run('narrative')}>{m.send}</button>
+      <button type="button" disabled={busy || !keyValid || !model || !question.trim() || !consent} onClick={() => void run('narrative')}>{m.send}</button>
       {busy && <button type="button" onClick={() => { cancel(); setConsent(false); setStatus('provider_timeout_unknown') }}>{m.cancel}</button>}
       <button type="button" onClick={clear}>{m.clear}</button>
       <p role="status" aria-live="polite">{busy ? m.loading : message}</p>
       <p>{m.warning}</p>
       {result && <article className="byok-result"><h3>{m.result}</h3>
-        <p>{result.provider} · {result.requested_model} → {result.returned_model} · {new Date().toLocaleTimeString()}</p>
+        <p>{result.provider} · {result.requested_model} → {result.returned_model} · {new Date(result.receivedAt).toLocaleTimeString()}</p>
         <p>{result.context_origin === 'user_supplied_page_excerpt' ? m.excerpt : m.general}</p>
         <p>{result.usage_status === 'known' ? JSON.stringify(result.usage) : m.unknown}</p>
         <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{result.text}</div>

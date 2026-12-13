@@ -96,7 +96,7 @@ def test_invalid_or_auto_routing_model(model):
         byok.validate("test", {"provider": "openrouter", "model": model})
 
 
-@pytest.mark.parametrize("origins", ["", "*", "null", "https://*.example", "http://192.168.0.2:4174", "https://u:p@example.test", "https://example.test/", "https://example.test?q=x", "https://example.test#x", "https://example.test:99999", "http://localhost:0", "https://example.test,", " https://example.test", "file://example.test"])
+@pytest.mark.parametrize("origins", ["", "*", "null", "https://*.example", "http://192.168.0.2:4174", "https://u:p@example.test", "https://@example.test", "https://example.test/", "https://example.test?q=x", "https://example.test#x", "https://example.test:99999", "http://localhost:0", "https://example.test,", " https://example.test", "file://example.test", "https://example .test", "https://example..test", "https://example\\test", "https://-invalid.test", "https://invalid-.test"])
 def test_invalid_allowlist_disables_all_egress(monkeypatch, origins):
     monkeypatch.setenv("TRUSTFORGE_BYOK_ALLOWED_ORIGINS", origins)
     assert byok.metadata()["enabled"] is False

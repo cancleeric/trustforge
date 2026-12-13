@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import ipaddress
 import json
 import os
 import queue
@@ -40,10 +41,16 @@ def policy():
         origins = os.environ.get("TRUSTFORGE_BYOK_ALLOWED_ORIGINS", "").split(",")
         for origin in origins:
             parsed = urlsplit(origin)
-            if (not origin or origin != origin.strip() or parsed.username or parsed.password
+            if (not origin or origin != origin.strip() or parsed.username is not None or parsed.password is not None
                     or parsed.path or parsed.query or parsed.fragment or not parsed.hostname
                     or parsed.port == 0 or "*" in origin or parsed.netloc.endswith(":")):
                 return False, ()
+            try:
+                ipaddress.ip_address(parsed.hostname)
+            except ValueError:
+                if (len(parsed.hostname) > 253 or any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                                                      for label in parsed.hostname.split("."))):
+                    return False, ()
             if parsed.scheme != "https" and not (
                 parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
             ):
