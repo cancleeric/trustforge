@@ -48,7 +48,7 @@ export default function StageDrilldown({ selCoin, selectedStage, onClose, flow, 
   const analysis = telemetry?.analysis?.report.coin.toLowerCase() === selCoin.id ? telemetry.analysis : undefined
   const report = analysis?.report
   const runId = analysis?.execution?.run_id ?? (analysis ? telemetry?.runId : undefined)
-  const liveStage = runId ? undefined : flow?.stages[stageIndex]
+  const liveStage = analysis ? undefined : flow?.stages[stageIndex]
   const stageId = liveStage?.id
   const recentAttempts = journey?.jobs.flatMap((job) => job.coin === selCoin.name && stageId
     ? job.attempts.filter((attempt) => attempt.stage === stageId).map((attempt) => ({ ...attempt, question: job.question, snapshot: job.snapshot_id })) : []).slice(0, 8) ?? []

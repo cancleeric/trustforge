@@ -178,8 +178,8 @@ function telemetryNoEvidence(): BridgeHologramData {
  *  都必須有白話說明」，避免之後改版把它刪掉或只補其中幾關。 */
 describe('StageDrilldown 每一關都要說明自己在做什麼（N72）', () => {
   const cases: Array<[string, RegExp]> = [
-    ['scan', /全部撈回來/],
-    ['filter', /丟掉不可信/],
+    ['scan', /蒐集與這個幣相關的公開資訊/],
+    ['filter', /評估來源品質與可用性/],
     ['crossverify', /互相對照/],
     ['manipulation', /人為推動/],
     ['composite', /加權合成/],

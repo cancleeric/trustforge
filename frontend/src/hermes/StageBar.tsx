@@ -33,7 +33,7 @@ export default function StageBar({ selCoin, selectedStage, onSelectStage, mode =
     manipulation: { metric: flagsKnown ? String(evidence!.filter(item => item.flags.length > 0).length) : null, unit: locale === 'zh-TW' ? '有旗標證據' : 'flagged evidence' },
     composite: { metric: typeof score === 'number' && Number.isFinite(score) ? String(Math.round(score <= 1 ? score * 100 : score)) : null, unit: '/ 100' },
   }
-  const liveFlow = !runId && flow?.stages.some((stage) => stage.current || stage.queued > 0)
+  const liveFlow = !report && !runId && flow?.stages.some((stage) => stage.current || stage.queued > 0)
   const engineStages = mode === 'analyze' && liveFlow ? flow?.stages.map((stage) => ({
     id: stage.id,
     label: moduleLabels.analyze[flow.stages.indexOf(stage)],
@@ -43,7 +43,7 @@ export default function StageBar({ selCoin, selectedStage, onSelectStage, mode =
       : `${stage.current ? t('processing') : t('standby')} · ${t('queued')} ${stage.queued} · ${t('retryLabel')} ${stage.current?.retry_count ?? 0}`,
     status: stage.current ? 'pending' as const : 'completed' as const,
   })) : mode === 'analyze' ? telemetry?.pipelineStages : undefined
-  const currentWork = runId ? undefined : flow?.stages.find((stage) => stage.current)?.current
+  const currentWork = report || runId ? undefined : flow?.stages.find((stage) => stage.current)?.current
   const stages = STAGE_DEFS.map((stage, index) => {
     const metric = reportMetrics[stage.id]
     const engine = engineStages?.[index]

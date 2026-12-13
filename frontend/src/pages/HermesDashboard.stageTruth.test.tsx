@@ -50,7 +50,7 @@ function realReport(): BridgeHologramData {
   return { analysis: data, trustScore: 0, primaryLabel: 'BTC', question: data.report.question,
     snapshotAt: data.report.generated_at, runId: 'run-zero', componentScores: { reputation: 0, corroboration: null, recency: 0.4, resistance: null } }
 }
-function footer() { return screen.getByRole('region', { name: 'Hermes 能量管線' }) }
+function footer() { return screen.getByRole('region', { name: /Hermes (能量管線|energy pipeline)/ }) }
 function metric(name: string) { return within(footer()).getByRole('button', { name }).querySelector('small')! }
 function mount(path = '/?qa=1&coin=BTC') { return render(<MemoryRouter initialEntries={[path]}><HermesI18nProvider><HermesDashboard /></HermesI18nProvider></MemoryRouter>) }
 async function settle() { await act(async () => { await Promise.resolve() }) }
@@ -156,5 +156,71 @@ describe('WP04 actual parent/footer/drilldown report provenance', () => {
     expect(metric('市場 A')).toHaveTextContent('-- 等待執行')
     fireEvent.click(within(footer()).getByRole('button', { name: '市場 A' }))
     expect(screen.getByRole('dialog')).toHaveTextContent('尚無可驗證階段資料')
+  })
+})
+
+function globalFlow(coin: string) {
+  return { ok: true, data: { stages: ['ingest', 'claims', 'trust', 'bind', 'deliver'].map(id => ({
+    id, queued: 0, current: { coin, mode: 'risk', question: 'OTHER_RUN_GLOBAL_TASK', snapshot_id: 'OTHER_RUN_GLOBAL_SNAPSHOT', started_at: 1, retry_count: 0, error: null },
+  })) } } as Awaited<ReturnType<typeof getAnalysisFlow>>
+}
+
+describe('WP04 identity/copy boundaries', () => {
+  it.each([
+    ['ETH', '來源掃描'], ['ETH', '綜合信任分數'], ['BTC', '來源掃描'], ['BTC', '綜合信任分數'],
+  ])('legacy report excludes global %s worker from retained report footer and %s drawer', async (coin, label) => {
+    const value = realReport()
+    delete value.analysis!.execution
+    delete value.runId
+    vi.mocked(getAnalysisFlow).mockResolvedValue(globalFlow(coin))
+    await returnWithReport(value)
+    expect.soft(footer()).toHaveTextContent('Original zero report')
+    expect.soft(footer()).toHaveTextContent('run 未提供')
+    expect.soft(footer()).not.toHaveTextContent('OTHER_RUN_GLOBAL_TASK')
+    expect.soft(footer()).not.toHaveTextContent('OTHER_RUN_GLOBAL_SNAPSHOT')
+    fireEvent.click(within(footer()).getByRole('button', { name: label }))
+    const drawer = screen.getByRole('dialog')
+    expect(drawer).toHaveTextContent('run 未提供')
+    expect(drawer).not.toHaveTextContent(/OTHER_RUN_GLOBAL_TASK|OTHER_RUN_GLOBAL_SNAPSHOT|HERMES WORKER/)
+  })
+  it('retains an identified report without mixing global workers', async () => {
+    vi.mocked(getAnalysisFlow).mockResolvedValue(globalFlow('ETH'))
+    await returnWithReport()
+    expect(footer()).toHaveTextContent('Original zero report')
+    expect(footer()).toHaveTextContent('run-zero')
+    expect(footer()).not.toHaveTextContent('OTHER_RUN_GLOBAL_TASK')
+    fireEvent.click(within(footer()).getByRole('button', { name: '來源掃描' }))
+    expect(screen.getByRole('dialog')).not.toHaveTextContent('OTHER_RUN_GLOBAL_TASK')
+  })
+  it('keeps legitimate global worker context when no report is selected', async () => {
+    vi.mocked(getAnalysisFlow).mockResolvedValue(globalFlow('ETH'))
+    mount()
+    await settle()
+    expect(footer()).toHaveTextContent('OTHER_RUN_GLOBAL_TASK')
+    expect(metric('來源掃描')).toHaveTextContent('-- 未取得')
+    fireEvent.click(within(footer()).getByRole('button', { name: '來源掃描' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('OTHER_RUN_GLOBAL_TASK')
+    expect(screen.getByRole('dialog')).toHaveTextContent('尚無已查看的真實報告')
+  })
+  it.each([
+    ['zh-TW', 'scan'], ['en', 'scan'], ['zh-TW', 'filter'], ['en', 'filter'],
+  ])('%s %s education matches retained-evidence and flag semantics', async (locale, stage) => {
+    document.cookie = `trustforge_hermes_locale=${locale}; path=/`
+    await returnWithReport()
+    const label = stage === 'scan' ? locale === 'en' ? 'Source Scan' : '來源掃描' : locale === 'en' ? 'Filter' : '可信過濾'
+    fireEvent.click(within(footer()).getByRole('button', { name: label }))
+    const drawer = screen.getByRole('dialog')
+    expect(within(drawer).getByText(locale === 'en' ? 'WHAT THIS STAGE DOES' : '這一關在做什麼')).toBeInTheDocument()
+    if (stage === 'scan') {
+      expect(drawer).toHaveTextContent(locale === 'en' ? 'evidence retained in this report' : '報告保留的證據')
+      expect(drawer).toHaveTextContent(locale === 'en' ? 'original collection total is not provided' : '原始蒐集總數未提供')
+      expect(drawer).not.toHaveTextContent(/數量少通常代表|這一輪撈到幾則|low count usually means little recent public information/)
+      expect(metric(label)).toHaveTextContent(locale === 'en' ? '0 report evidence' : '0 報告證據')
+    } else {
+      expect(drawer).toHaveTextContent(locale === 'en' ? 'grouped by manipulation flags' : '依操縱旗標分組')
+      expect(drawer).toHaveTextContent(locale === 'en' ? 'not a source-quality pass rate' : '不代表來源品質通過率')
+      expect(drawer).not.toHaveTextContent(/通過率低不是壞事|A low pass rate is fine/)
+      expect(metric(label)).toHaveTextContent(locale === 'en' ? '0 unflagged evidence' : '0 無旗標證據')
+    }
   })
 })
