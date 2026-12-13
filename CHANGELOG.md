@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.29.6 — 2026-12-13
+
+- Preserve replay snapshot identity without lossy scope aliases and export its exact mint scope.
+- Restore keyboard focus, Escape dismissal and focus return for the three existing onboarding/upgrade dialogs.
+- Make the handoff concurrency test surface worker errors and release its threads reliably.
+
 ## v0.29.5 — 2026-12-13
 
 - Added opt-in ephemeral user-key interpretation for DeepSeek, OpenAI and OpenRouter, separate from formal analysis.
