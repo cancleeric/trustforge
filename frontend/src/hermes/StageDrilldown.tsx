@@ -29,7 +29,7 @@ interface StageDrilldownProps {
 }
 
 export default function StageDrilldown({ selCoin, derivation: fallbackDerivation, selectedStage, onClose, flow, journey, telemetry }: StageDrilldownProps) {
-  const { t } = useHermesI18n()
+  const { locale, t } = useHermesI18n()
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
 
   const isDivergence = selectedStage === 'divergence'
@@ -66,6 +66,7 @@ export default function StageDrilldown({ selCoin, derivation: fallbackDerivation
   ].filter((item): item is { label: string; value: number; weight: number } => item.value !== null)
     .map((item) => ({ label: item.label, score: Math.round(item.value * 100), weight: item.weight })) : []
   const report = analysis?.report
+  const sourceCountsUnavailable = !analysis && ['scan', 'filter', 'composite'].includes(selectedStage)
   const derivation = analysis ? {
     ...fallbackDerivation,
     scanned: evidence.length,
@@ -165,7 +166,14 @@ export default function StageDrilldown({ selCoin, derivation: fallbackDerivation
             </div>)}
           </div>
         )}
-        {selectedStage === 'scan' && (
+        {sourceCountsUnavailable && (
+          <p role="status" style={{ fontSize: 11.5, color: 'var(--color-hermes-tx2)' }}>
+            {locale === 'zh-TW'
+              ? '來源掃描與過濾數未取得；總覽不提供本次執行的來源快照。'
+              : 'Source scan and filter counts are unavailable; the overview does not provide source snapshots for this run.'}
+          </p>
+        )}
+        {selectedStage === 'scan' && analysis && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {analysis && <div style={{ fontSize: 10.5, color: 'var(--color-hermes-tx2)', marginBottom: 4 }}>本次報告保留的 {evidence.length} 筆可追溯證據；不代表來源蒐集階段的原始文件總數。</div>}
             {derivation.scanItems.map((it, i) => {
@@ -189,7 +197,7 @@ export default function StageDrilldown({ selCoin, derivation: fallbackDerivation
           </div>
         )}
 
-        {selectedStage === 'filter' && (
+        {selectedStage === 'filter' && analysis && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div>
               <div style={{ fontSize: 10, color: HERMES_CYAN, letterSpacing: 1, marginBottom: 7 }}>{analysis ? '無操縱旗標' : t('passed')} · {derivation.passedCount}</div>

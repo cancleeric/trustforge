@@ -34,11 +34,12 @@ export default function StageBar({ selCoin, derivation, selectedStage, onSelectS
   const stages = STAGE_DEFS.map((stage, index) => {
     const metric = derivation.stageMetrics[stage.id]
     const engine = engineStages?.[index]
+    const unavailable = metric?.metric === null
     return {
       ...stage,
       color: engine ? engine.status === 'failed' ? HERMES_RED : engine.status === 'completed' ? HERMES_CYAN : HERMES_AMBER : mode ? HERMES_AMBER : index === 2 ? derivation.divColor : stage.id === 'manipulation' ? HERMES_AMBER : stage.id === 'composite' ? tierColor(selCoin) : HERMES_CYAN,
-      metric: engine?.metric ?? (mode ? '--' : metric?.metric ?? '--'),
-      unit: engine?.unit ?? (mode ? (locale === 'zh-TW' ? '等待執行' : 'PENDING') : stage.id === 'scan' ? t('scanned') : stage.id === 'filter' ? t('passed') : stage.id === 'crossverify' ? t('divergenceUnit') : stage.id === 'manipulation' ? t('flagged') : metric?.unit ?? ''),
+      metric: engine?.metric ?? (mode || unavailable ? '--' : metric?.metric ?? '--'),
+      unit: engine?.unit ?? (mode ? (locale === 'zh-TW' ? '等待執行' : 'PENDING') : unavailable ? (locale === 'zh-TW' ? '未取得' : 'Unavailable') : stage.id === 'scan' ? t('scanned') : stage.id === 'filter' ? t('passed') : stage.id === 'crossverify' ? t('divergenceUnit') : stage.id === 'manipulation' ? t('flagged') : metric?.unit ?? ''),
       label: engine?.label ?? (mode ? moduleLabels[mode][index] : stage.id === 'scan' ? t('scan') : stage.id === 'filter' ? t('filter') : stage.id === 'crossverify' ? t('crossverify') : stage.id === 'manipulation' ? t('manipulation') : t('composite')),
     }
   })

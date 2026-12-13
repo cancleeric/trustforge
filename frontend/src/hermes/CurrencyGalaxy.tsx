@@ -41,7 +41,7 @@ function shadowOf(tier: GalaxyCoin['tier'], c: string, active: boolean): string 
 export default function CurrencyGalaxy({
   model, selectedId, hoveredId, focusPulse, onSelect, onHover, scoreInRail = false,
 }: CurrencyGalaxyProps) {
-  const { t } = useHermesI18n()
+  const { locale, t } = useHermesI18n()
   const c = (id: string) => model.byId[id]
 
   const planetSurface = (id: string) => (
@@ -200,7 +200,7 @@ export default function CurrencyGalaxy({
         <div className="hermes-live-telemetry hermes-clip-sm" style={{ position: 'absolute', right: 22, top: 101, zIndex: 5, width: 174, padding: '10px 12px', background: 'rgba(5,12,20,.76)', border: `1px solid ${TIER_COLOR[readoutC.tier]}`, backdropFilter: 'blur(8px)', willChange: 'backdrop-filter', boxShadow: `inset 0 0 18px ${TIER_COLOR[readoutC.tier]}18` }}>
           <div style={{ fontSize: 8.5, letterSpacing: '1.2px', color: TIER_COLOR[readoutC.tier], marginBottom: 7 }}>{t('liveTelemetry')} · {readoutC.name}</div>
           {!scoreInRail && <div className="hermes-telemetry-row"><span>{t('trustScore')}</span><b>{readoutC.score}/100</b></div>}
-          <div className="hermes-telemetry-row"><span>{t('sourceCount')}</span><b>{Math.round(60 + readoutC.econ * .9)}</b></div>
+          <div className="hermes-telemetry-row"><span>{t('sourceCount')}</span><b title={locale === 'zh-TW' ? '總覽未提供來源數；未取得不代表零來源。' : 'The overview does not provide a source count; unavailable does not mean zero.'}>{locale === 'zh-TW' ? '未取得' : 'Unavailable'}</b></div>
           <div className="hermes-telemetry-row"><span>{t('economicWeight')}</span><b>{readoutC.econ}</b></div>
           <div className="hermes-telemetry-row"><span>{t('signalState')}</span><b style={{ color: TIER_COLOR[readoutC.tier] }}>{readoutC.tier === 'healthy' ? t('stable') : readoutC.tier === 'moderate' ? t('watch') : t('degradedState')}</b></div>
         </div>

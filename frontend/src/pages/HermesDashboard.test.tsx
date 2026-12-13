@@ -360,6 +360,9 @@ describe('HermesDashboard workspace navigation', () => {
     expect(registerAnalysisQuestion).toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Hermes 自動分析中…' })).toBeDisabled()
 
+    expect(await screen.findByText('正在分析 Bitcoin，來源掃描數尚未取得…')).toBeInTheDocument()
+    expect(screen.queryByText(/交叉核對 \d+ 個來源/)).not.toBeInTheDocument()
+
     await act(async () => {
       settleRegistration({
         ok: true,

@@ -307,3 +307,44 @@ describe('StageDrilldown composite drawer', () => {
     expect(screen.queryByText('⬇ JSON')).not.toBeInTheDocument()
   })
 })
+
+describe('source provenance is required before displaying scan/filter details', () => {
+  it.each(['scan', 'filter', 'composite'])('%s: no same-run analysis shows unknown, not template source records', (selectedStage) => {
+    render(
+      <HermesI18nProvider>
+        <StageDrilldown
+          selCoin={selCoin}
+          derivation={{ ...fallbackDerivation, scanItems: [{ name: 'template-source', time: '14:02', credibility: 90, note: 'not observed' }] }}
+          selectedStage={selectedStage}
+          onClose={vi.fn()}
+        />
+      </HermesI18nProvider>,
+    )
+    expect(screen.getByRole('status')).toHaveTextContent('來源掃描與過濾數未取得')
+    expect(screen.queryByText('template-source')).not.toBeInTheDocument()
+    expect(screen.queryByText('src-a')).not.toBeInTheDocument()
+    expect(screen.queryByText('src-d')).not.toBeInTheDocument()
+  })
+
+  it('preserves explicit zero counts from an empty same-run report', () => {
+    render(
+      <HermesI18nProvider>
+        <StageDrilldown selCoin={selCoin} derivation={fallbackDerivation} selectedStage="filter" onClose={vi.fn()} telemetry={telemetryNoEvidence()} />
+      </HermesI18nProvider>,
+    )
+    expect(screen.getByText('無操縱旗標 · 0')).toBeInTheDocument()
+    expect(screen.getByText('有操縱旗標 · 0')).toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
+  it('keeps report evidence counts scoped to retained evidence rather than collection totals', () => {
+    render(
+      <HermesI18nProvider>
+        <StageDrilldown selCoin={selCoin} derivation={fallbackDerivation} selectedStage="scan" onClose={vi.fn()} telemetry={telemetryWithEvidence()} />
+      </HermesI18nProvider>,
+    )
+    expect(screen.getByText('本次報告保留的 2 筆可追溯證據；不代表來源蒐集階段的原始文件總數。')).toBeInTheDocument()
+    expect(screen.getByText('ohlcv-csv')).toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+})

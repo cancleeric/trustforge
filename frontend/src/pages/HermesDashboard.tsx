@@ -300,13 +300,12 @@ export default function HermesDashboard() {
   }, [activeModule])
 
   const buildHermesMessage = useCallback((sel: GalaxyCoin, ph: 'ready' | 'loading'): string => {
-    const scanned = Math.round(60 + sel.econ * 0.9)
     const tierText = sel.tier === 'healthy' ? t('highTrust') : sel.tier === 'moderate' ? t('moderateTrust') : t('lowTrust')
     if (locale === 'zh-TW') return ph === 'loading'
-      ? `正在分析 ${sel.full}，交叉核對 ${scanned} 個來源…`
+      ? `正在分析 ${sel.full}，來源掃描數尚未取得…`
       : `正在追蹤 ${sel.full}。綜合信任分數 ${sel.score}/100，${tierText}。${sel.tier === 'healthy' ? '訊號乾淨，目前不需處置。' : sel.tier === 'moderate' ? '建議在增加曝險前持續監控來源分歧。' : '完整性訊號下降，建議謹慎。'}`
     return ph === 'loading'
-      ? `Analyzing ${sel.full}… cross-referencing ${scanned} sources.`
+      ? `Analyzing ${sel.full}… source scan count is unavailable.`
       : `Tracking ${sel.full}. Composite trust score ${sel.score}/100 — ${tierText}. ` +
       (sel.tier === 'healthy' ? 'Signal is clean; no action required.'
         : sel.tier === 'moderate' ? 'Recommend monitoring divergence before increasing exposure.'

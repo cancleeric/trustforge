@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildGalaxyModel, COMPONENT_WEIGHTS, GALAXY_IDENTITIES } from './hermesData'
+import { buildGalaxyModel, COMPONENT_WEIGHTS, deriveSelected, GALAXY_IDENTITIES } from './hermesData'
 import type { OverviewData } from './types'
 
 describe('Hermes competition galaxy', () => {
@@ -24,5 +24,22 @@ describe('Hermes competition galaxy', () => {
 
   it('uses the production trust scoring coefficients', () => {
     expect(COMPONENT_WEIGHTS).toEqual([50, 25, 15, 40])
+  })
+})
+
+describe('source scan counts require execution evidence', () => {
+  it('does not turn economic visual weight into scan/filter counts or template sources', () => {
+    const coin = buildGalaxyModel(null).coins[0]
+    for (const econ of [0, 48, 100]) {
+      const derived = deriveSelected({ ...coin, econ })
+      expect(derived.scanned).toBeNull()
+      expect(derived.passedCount).toBeNull()
+      expect(derived.stageMetrics.scan.metric).toBeNull()
+      expect(derived.stageMetrics.filter.metric).toBeNull()
+      expect(derived.scanItems).toEqual([])
+      expect(derived.passedItems).toEqual([])
+      expect(derived.droppedItems).toEqual([])
+      expect(derived.steps.some((step) => /sources scanned|passed reputation/.test(step.text))).toBe(false)
+    }
   })
 })
