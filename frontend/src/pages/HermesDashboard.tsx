@@ -452,12 +452,22 @@ export default function HermesDashboard() {
   useEffect(() => {
     let active = true
     let generation = 0
+    let latestSourceOutcome = 0
     const controllers = new Set<AbortController>()
     const inspect = () => {
       const requestGeneration = ++generation
       const controller = new AbortController()
       controllers.add(controller)
-      const isCurrent = () => active && !controller.signal.aborted && generation === requestGeneration
+      const isLive = () => active && !controller.signal.aborted
+      const isCurrent = () => isLive() && generation === requestGeneration
+      const publishSourceFailure = () => {
+        // A previous timeout may settle just after the next poll starts. Keep
+        // that failure visible unless a newer request has already completed.
+        if (!isLive() || requestGeneration < latestSourceOutcome) return
+        latestSourceOutcome = requestGeneration
+        setSourceReading(current => ({ ...current, checking: generation !== requestGeneration, failed: true }))
+        setServiceMonitor(current => ({ ...current, sources: 'error' }))
+      }
       setSourceReading(current => ({ ...current, checking: true }))
       const checks: Record<string, string> = { sources: '/api/status' }
       if (activeModule !== 'history') checks.history = '/api/history?coin=BTC&days=30'
@@ -465,12 +475,12 @@ export default function HermesDashboard() {
         try {
           if (name === 'sources') {
             const result = await apiFetch(url, undefined, isStatusData, { signal: controller.signal, cache: 'no-store', timeoutMs: DEFAULT_TIMEOUT_MS })
-            if (!isCurrent()) return [name, 'checking'] as const
             if (!result.ok) {
-              setSourceReading(current => ({ ...current, checking: false, failed: true }))
-              setServiceMonitor(current => ({ ...current, sources: 'error' }))
+              publishSourceFailure()
               return [name, 'error'] as const
             }
+            if (!isCurrent()) return [name, 'checking'] as const
+            latestSourceOutcome = requestGeneration
             setSourceReading({ data: result.data, receivedAt: Date.now(), checking: false, failed: false })
             const { fresh, stale, missing } = result.data.freshness
             const state: ServiceMonitorState = fresh === 0 && stale === 0 && missing > 0 ? 'empty' : stale > 0 || missing > 0 ? 'stale' : 'ok'
@@ -489,10 +499,7 @@ export default function HermesDashboard() {
           }
           return [name, 'ok'] as const
         } catch {
-          if (name === 'sources' && isCurrent()) {
-            setSourceReading(current => ({ ...current, checking: false, failed: true }))
-            setServiceMonitor(current => ({ ...current, sources: 'error' }))
-          }
+          if (name === 'sources') publishSourceFailure()
           return [name, 'error'] as const
         }
       })).then((entries) => {

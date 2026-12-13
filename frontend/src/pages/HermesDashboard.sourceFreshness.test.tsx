@@ -137,6 +137,79 @@ describe('homepage source snapshot polling', () => {
     expect(cells().querySelector('time')).toHaveAttribute('datetime', new Date(now).toISOString())
   })
 
+  it.each(['immediate', 'deferred'] as const)('exposes continuous idle timeouts with %s abort completion until a real success', async completion => {
+    let checks = 0
+    let recover = false
+    const rejections: Array<() => void> = []
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      if (url !== '/api/status') return Promise.resolve(historyReply())
+      if (++checks === 1 || recover) return Promise.resolve(reply(statusData([row('one', 'BTC', recover ? 'stale' : 'fresh')])))
+      return new Promise<Response>((_resolve, reject) => {
+        init!.signal!.addEventListener('abort', () => {
+          const finish = () => reject(new DOMException('Aborted', 'AbortError'))
+          if (completion === 'deferred') rejections.push(finish)
+          else finish()
+        }, { once: true })
+      })
+    }))
+    mount()
+    await settle()
+    expect(cells()).toHaveTextContent('新鮮1過期0缺席0')
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+    expect(checks).toBe(3)
+    if (completion === 'deferred') await act(async () => { rejections.shift()!(); await Promise.resolve() })
+    expect(within(cells()).getByRole('status')).toHaveTextContent('顯示上次成功結果')
+    expect(screen.getByTestId('source-monitor')).toHaveTextContent('error')
+    expect(cells()).toHaveTextContent('檢查中')
+    expect(cells().querySelector('time')).toHaveAttribute('datetime', new Date(now).toISOString())
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    if (completion === 'deferred') await act(async () => { rejections.shift()!(); await Promise.resolve() })
+    expect(within(cells()).getByRole('status')).toHaveTextContent('顯示上次成功結果')
+    expect(screen.getByTestId('source-monitor')).toHaveTextContent('error')
+    recover = true
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    if (completion === 'deferred') await act(async () => { rejections.shift()!(); await Promise.resolve() })
+    expect(within(cells()).queryByRole('status')).toBeNull()
+    expect(cells()).toHaveTextContent('新鮮0過期1缺席0')
+    expect(screen.getByTestId('source-monitor')).toHaveTextContent('stale')
+    expect(cells().querySelector('time')).toHaveAttribute('datetime', new Date(now + 40_000).toISOString())
+  })
+
+  it('still shows a module timeout before its next 30-second poll', async () => {
+    let checks = 0
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      if (url !== '/api/status') return Promise.resolve(historyReply())
+      if (++checks === 1) return Promise.resolve(reply(statusData([row('one', 'BTC', 'fresh')])))
+      return new Promise<Response>((_resolve, reject) => init!.signal!.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true }))
+    }))
+    mount()
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: 'Open history' }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    expect(checks).toBe(2)
+    expect(within(cells()).getByRole('status')).toHaveTextContent('顯示上次成功結果')
+    expect(cells()).not.toHaveTextContent('檢查中')
+    expect(screen.getByTestId('source-monitor')).toHaveTextContent('error')
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+    expect(checks).toBe(3)
+    expect(within(cells()).getByRole('status')).toHaveTextContent('顯示上次成功結果')
+  })
+
+  it('publishes status success and failure while history remains pending', async () => {
+    let checks = 0
+    vi.stubGlobal('fetch', vi.fn((url: string) => url === '/api/status'
+      ? Promise.resolve(++checks === 2 ? reply(statusData([]), 502) : reply(statusData([row('one', 'BTC', checks === 1 ? 'fresh' : 'stale')])))
+      : new Promise<Response>(() => {})))
+    mount()
+    await settle()
+    expect(cells()).toHaveTextContent('新鮮1過期0缺席0')
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    expect(within(cells()).getByRole('status')).toHaveTextContent('顯示上次成功結果')
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    expect(within(cells()).queryByRole('status')).toBeNull()
+    expect(cells()).toHaveTextContent('新鮮0過期1缺席0')
+  })
+
   it('ignores a late old response even when the transport does not honor abort', async () => {
     const resolvers: Array<(response: Response) => void> = []
     vi.stubGlobal('fetch', vi.fn((url: string) => url === '/api/status'
