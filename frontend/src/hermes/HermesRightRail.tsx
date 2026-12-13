@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import ScoreContext from '../components/ScoreContext'
 import { TIER_COLOR, type GalaxyCoin, type SelectedDerivation, type TrustComponent } from '../lib/hermesData'
 import { jobStateLabel, modeLabel, useHermesI18n } from './hermesI18n'
 import type { AnalysisFlowData, AnalysisJourneyData } from '../lib/endpoints'
@@ -7,6 +8,7 @@ import GlossaryTerm, { type GlossaryKey } from '../components/GlossaryTerm'
 import WhaleActivityPanel, { type WhaleSummary } from '../components/WhaleActivityPanel'
 
 interface HermesRightRailProps {
+  showScoreContext?: boolean
   reportRequired?: boolean
   beginnerMode?: boolean
   report?: Report
@@ -27,7 +29,7 @@ interface HermesRightRailProps {
 }
 
 export default function HermesRightRail({
-  reportRequired = false, beginnerMode = false, report, runId, selCoin, components, unavailableComponents = [], derivation, displayScore, derived, flow, journey, crossSignal, trainingStatus, whaleSummary, onOpenComposite, onOpenDivergence,
+  showScoreContext = true, reportRequired = false, beginnerMode = false, report, runId, selCoin, components, unavailableComponents = [], derivation, displayScore, derived, flow, journey, crossSignal, trainingStatus, whaleSummary, onOpenComposite, onOpenDivergence,
 }: HermesRightRailProps) {
   const { t } = useHermesI18n()
   const noReport = reportRequired && !report
@@ -91,6 +93,7 @@ export default function HermesRightRail({
         </div>
         <div style={{ marginTop: 6, fontSize: 11, fontWeight: 600, letterSpacing: '.5px', color: scoreColor, background: scoreDim, border: `1px solid ${scoreColor}`, borderRadius: 4, padding: '3px 10px' }}>{scoreLabel}</div>
       </div>
+      {showScoreContext && <ScoreContext score={noReport ? null : report ? displayScore ?? score : null} generatedAt={report?.generated_at} coin={report?.coin ?? selCoin.name} />}
 
       <div data-testid="right-rail-engine-panel" style={{ background: 'transparent', padding: '9px 12px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9, letterSpacing: 1, color: 'var(--color-hermes-tx3)', marginBottom: 7 }}>

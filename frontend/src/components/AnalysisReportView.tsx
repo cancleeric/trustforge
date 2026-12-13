@@ -1,6 +1,7 @@
 import { lazy, Suspense, useId, useRef, useState, type KeyboardEvent } from 'react'
 import type { AnalyzeData } from '../lib/types'
 import ConfidenceGauge from './ConfidenceGauge'
+import ScoreContext from './ScoreContext'
 import TrustBreakdown from './TrustBreakdown'
 import FactsInferenceLadder from './FactsInferenceLadder'
 import KeyBasisList from './KeyBasisList'
@@ -146,11 +147,14 @@ export default function AnalysisReportView({ data, heading, mode, compact }: { d
         </div>
         <h3 id="executive-summary-title" className="sr-only">Executive Summary</h3>
         <div className={`grid grid-cols-1 gap-4 ${compact ? '' : 'xl:grid-cols-[220px_minmax(0,1fr)]'}`}>
-          <ConfidenceGauge
-            calibratedConfidence={data.report.calibrated_confidence}
-            rawConfidence={data.report.confidence}
-            decisionState={data.report.decision_state}
-          />
+          <div className="flex min-w-0 flex-col gap-2">
+            <ConfidenceGauge
+              calibratedConfidence={data.report.calibrated_confidence}
+              rawConfidence={data.report.confidence}
+              decisionState={data.report.decision_state}
+            />
+            <ScoreContext showScore score={typeof data.report.confidence === 'number' ? Math.round(data.report.confidence * 100) : null} generatedAt={data.report.generated_at} coin={data.report.coin} />
+          </div>
           <PlainLanguageResultSummary data={data} />
         </div>
       </section>

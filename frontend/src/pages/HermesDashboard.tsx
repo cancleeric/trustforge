@@ -745,6 +745,7 @@ export default function HermesDashboard() {
         {!isRightRailCollapsed && (
           <div className="hermes-boot-layer" style={{ opacity: boot.right ? 1 : 0, transition: 'opacity .5s ease-out' }}>
             <HermesRightRail
+              showScoreContext={activeModule !== 'analyze' && activeModule !== 'compare'}
               reportRequired={!activeModule || activeModule === 'analyze'}
               beginnerMode={beginnerMode}
               report={visibleTelemetry?.analysis?.report}

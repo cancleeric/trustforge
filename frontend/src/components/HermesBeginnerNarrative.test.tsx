@@ -40,6 +40,14 @@ describe('home report progressive disclosure', () => {
     expect(details.open).toBe(true)
     expect(details).toHaveTextContent('Another limit')
   })
+  it('hosts the actual raw report score and independent coin history in the narrow summary', () => {
+    const { container } = mount({ ...data, report: { ...data.report, confidence: 0 } })
+    const context = screen.getByTestId('score-context')
+    expect(context).toHaveClass('[@media(width>900px)]:hidden')
+    expect(context).toHaveTextContent('信任分數: 0 / 100')
+    expect(context).toHaveTextContent('報告時間：2026-12-14T01:00:00Z')
+    expect(container.querySelector('a')).toHaveAttribute('href', '/history?coin=BTC&days=7')
+  })
   it('does not reuse BTC conclusions for another coin', () => {
     const view = mount(data, 'ETH')
     expect(view.container).not.toHaveTextContent('Reported conclusion')

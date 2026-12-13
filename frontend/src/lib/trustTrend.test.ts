@@ -8,7 +8,7 @@
 // 傳」而是「型別上就沒有管道傳進去」。
 
 import { describe, expect, it } from 'vitest'
-import { computeTrendDelta, trendComparisonLabel } from './trustTrend'
+import { computeTrendDelta, historyDateRange, trendComparisonLabel } from './trustTrend'
 import type { TrustHistoryEntry } from './types'
 
 function entry(overrides: Partial<TrustHistoryEntry> & { date: string; trust_score: number }): TrustHistoryEntry {
@@ -101,5 +101,28 @@ describe('trendComparisonLabel', () => {
     const previous = entry({ date: '2026-07-31', trust_score: 0.5 })
     const latest = entry({ date: '2026-08-01', trust_score: 0.52 })
     expect(trendComparisonLabel(previous, latest)).toBe('較昨日')
+  })
+})
+
+
+describe('actual UTC history range', () => {
+  it('keeps actual old dates and gaps without padding or changing raw score units', () => {
+    const history = [entry({ date: '2020-01-01', trust_score: 0 }), entry({ date: '2020-01-05', trust_score: 0 })]
+    expect(historyDateRange(history)).toEqual({ start: '2020-01-01', end: '2020-01-05' })
+    expect(history).toHaveLength(2)
+    expect(computeTrendDelta(history)).toMatchObject({ kind: 'delta', delta: 0, latest: { trust_score: 0 } })
+  })
+  it('does not invent a range for empty or invalid UTC dates', () => {
+    expect(historyDateRange([])).toBeNull()
+    for (const date of ['unknown', '2026-02-30', '2026-02-01T00:00:00Z']) {
+      const invalid = entry({ date, trust_score: 0 })
+      expect(historyDateRange([invalid])).toBeNull()
+      expect(trendComparisonLabel(invalid, entry({ date: '2026-03-03', trust_score: 0 }))).toBe('前次快照日期未提供')
+    }
+  })
+  it('localizes actual gap and consecutive UTC-day comparisons', () => {
+    const first = entry({ date: '2026-12-01', trust_score: 0.2 })
+    expect(trendComparisonLabel(first, entry({ date: '2026-12-02', trust_score: 0.3 }), 'en')).toContain('previous UTC day')
+    expect(trendComparisonLabel(first, entry({ date: '2026-12-04', trust_score: 0.3 }), 'en')).toBe('Compared with previous snapshot (2026-12-01)')
   })
 })

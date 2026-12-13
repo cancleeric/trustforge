@@ -1,3 +1,4 @@
+import ScoreContext from './ScoreContext'
 import type { AnalyzeData } from '../lib/types'
 import { useHermesI18n } from '../hermes/hermesI18n'
 
@@ -15,6 +16,7 @@ export default function HermesBeginnerNarrative({ data = null, coin = 'BTC', beg
         <p className="hermes-report-context">{t('homeReportTime')}{report.generated_at || t('homeReportTimeUnknown')}
            · run {data?.execution?.run_id || t('homeReportTimeUnknown')}
         </p>
+        <ScoreContext className="[@media(width>900px)]:hidden" showScore score={typeof report.confidence === 'number' ? Math.round(report.confidence * 100) : null} generatedAt={report.generated_at} coin={report.coin} />
         <h3>{report.market_judgment || t('homeReportNoConclusion')}</h3>
         {report.decision_state === 'abstain' && <p>{t('beginnerResultInsufficientData')}</p>}
         <h3>{t('homeReportReasons')}</h3>

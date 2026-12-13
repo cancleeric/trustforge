@@ -110,7 +110,9 @@ describe('WP04 home primary task wiring', () => {
   it('retains a viewed report on home, shares the exact run with advanced mode, and never leaks it to another coin', async () => {
     mount('/?qa=1&coin=BTC&workspace=analyze')
     await act(async () => { await Promise.resolve() })
+    expect(screen.queryByTestId('score-context')).toBeNull() // Embedded report owns its context; rail must not duplicate it.
     fireEvent.click(screen.getByRole('button', { name: 'HERMES 主頁' }))
+    expect(screen.getByTestId('right-rail-trust-panel').parentElement).toContainElement(screen.getAllByTestId('score-context').find(element => !element.closest('.hermes-report-summary'))!)
     const summary = screen.getByRole('region', { name: '最近查看的報告' })
     expect(summary).toHaveTextContent('Real report conclusion')
     expect(summary).toHaveTextContent('Real report reason')
