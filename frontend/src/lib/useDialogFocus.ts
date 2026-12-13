@@ -26,11 +26,17 @@ export function useDialogFocus<T extends HTMLElement>(open: boolean, onClose: ()
     const controls = () => Array.from(root.querySelectorAll<HTMLElement>(controlSelector))
       .filter((item) => item.tabIndex >= 0 && available(item))
     const first = () => controls().find((item) => item.hasAttribute('data-dialog-initial-focus')) ?? controls()[0] ?? root
+    const nativeModalOwnsFocus = () => Array.from(document.querySelectorAll<HTMLDialogElement>('dialog[open]'))
+      .some((native) => {
+        if (native.contains(root)) return false
+        try { return native.matches(':modal') }
+        catch { return true } // Older selector engines: yield conservatively to an open native dialog.
+      })
     dialogs.push(root)
-    first().focus()
+    if (!nativeModalOwnsFocus()) first().focus()
 
     const keyboard = (event: KeyboardEvent) => {
-      if (dialogs.at(-1) !== root || !root.isConnected || event.isComposing) return
+      if (dialogs.at(-1) !== root || !root.isConnected || event.isComposing || nativeModalOwnsFocus()) return
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
@@ -44,7 +50,8 @@ export function useDialogFocus<T extends HTMLElement>(open: boolean, onClose: ()
       }
     }
     const contain = (event: FocusEvent) => {
-      if (dialogs.at(-1) === root && root.isConnected && event.target instanceof Node && !root.contains(event.target)) first().focus()
+      if (dialogs.at(-1) === root && root.isConnected && !nativeModalOwnsFocus()
+        && event.target instanceof Node && !root.contains(event.target)) first().focus()
     }
     document.addEventListener('keydown', keyboard, true)
     document.addEventListener('focusin', contain)
@@ -53,7 +60,7 @@ export function useDialogFocus<T extends HTMLElement>(open: boolean, onClose: ()
       dialogs.splice(dialogs.indexOf(root), 1)
       document.removeEventListener('keydown', keyboard, true)
       document.removeEventListener('focusin', contain)
-      if (!wasTop) return
+      if (!wasTop || nativeModalOwnsFocus()) return
       const parent = dialogs.at(-1)
       const fallback = Array.from(document.querySelectorAll<HTMLElement>('.hermes-rail-nav-trigger, .app-header-nav-trigger'))
         .find(available)
