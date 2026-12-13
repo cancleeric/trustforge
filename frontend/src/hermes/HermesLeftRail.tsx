@@ -42,6 +42,8 @@ interface HermesLeftRailProps {
   onBeginnerModeChange?: (v: boolean) => void
   reducedMotion?: boolean
   onReducedMotionToggle?: () => void
+  byokOpen?: boolean
+  onByok?: () => void
   onHelp?: () => void
   onToggleShip?: () => void
   diandianAnalyzing?: boolean
@@ -65,7 +67,7 @@ export default function HermesLeftRail({
   questionContext = null, onRecallQuestion,
   beginnerMode = false, onChooseIntent,
   activeModule = null, onModuleSelect, onHome, onBeginnerModeChange,
-  reducedMotion = false, onReducedMotionToggle, onHelp, onToggleShip,
+  reducedMotion = false, onReducedMotionToggle, onHelp, onToggleShip, onByok, byokOpen = false,
   diandianAnalyzing = false, onDiandianClick,
   random = Math.random,
 }: HermesLeftRailProps) {
@@ -185,7 +187,7 @@ export default function HermesLeftRail({
       <div className="hermes-rail-menu">
       {/* N70 控制區：原本散在頂欄右半邊的所有可按項目。市場遙測（原本佔這個
           位置）反向搬到頂欄做成點擊展開的膠囊——它是狀態顯示，不是操作。 */}
-      <div className="hermes-rail-navigation" onKeyDown={navigation.onKeyDown} onBlur={navigation.onBlur}>
+      <div className="hermes-rail-navigation" onKeyDown={navigation.onKeyDown} onBlur={event => { if (!byokOpen) navigation.onBlur(event) }}>
       <button
         type="button"
         className="mobile-nav-trigger hermes-rail-nav-trigger"
@@ -255,6 +257,7 @@ export default function HermesLeftRail({
         <button type="button" className="hermes-mode-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary home-nav-motion-hint" onClick={onReducedMotionToggle} aria-pressed={reducedMotion} title={reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}>
           {reducedMotion ? t('dynamicOff') : t('dynamicOn')}
         </button>
+        <button type="button" className="hermes-help-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary" onClick={onByok} aria-haspopup="dialog" aria-expanded={byokOpen}>{locale === 'zh-TW' ? 'LLM 解讀' : 'LLM interpretation'}</button>
         <span id="home-nav-motion-hint" hidden>{reducedMotion ? t('reducedMotionOnTitle') : t('reducedMotionOffTitle')}</span>
         <button type="button" className="hermes-help-toggle" data-nav-group="secondary" aria-describedby="home-nav-secondary" onClick={onHelp} aria-label={t('openBeginnerHelp')}>{t('helpToggle')}</button>
         {/* N70（CEO：「一樣改到左邊選單，上方只留狀態」）：艦體升級原本只在完整

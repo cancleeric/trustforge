@@ -30,6 +30,8 @@ import FpsMeter from '../hermes/FpsMeter'
 import WorkspaceStageDrilldown from '../hermes/WorkspaceStageDrilldown'
 import { buildWorkspaceStageDetails } from '../hermes/workspaceStageDetails'
 import DiandianOnboarding from '../components/DiandianOnboarding'
+import { ByokDialog } from '../components/ByokPanel'
+import { buildByokEvidence } from '../lib/byok'
 
 export type ServiceMonitorState = 'checking' | 'ok' | 'empty' | 'stale' | 'error'
 
@@ -86,6 +88,7 @@ export default function HermesDashboard() {
   const [analysisFlow, setAnalysisFlow] = useState<AnalysisFlowData | null>(null)
   const [analysisJourney, setAnalysisJourney] = useState<AnalysisJourneyData | null>(null)
   const [questionContext, setQuestionContext] = useState<AnalysisQuestionContext | null>(null)
+  const [byokOpen, setByokOpen] = useState(false)
   const [shipOpen, setShipOpen] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [diandianOnboardingOpen, setDiandianOnboardingOpen] = useState(() => {
@@ -654,13 +657,16 @@ export default function HermesDashboard() {
           <HermesTopBar costLedger={costLedger} version={runtimeVersion} degradedMessage={globalError} beginnerMode={beginnerMode} trackedCount={model.coins.length} tierCounts={model.tierCounts} serviceMonitor={serviceMonitor} runtimeStatus={<AgentCoreStatusBadge locale={locale} />} />
         </div>
 
-        <HermesHeroTagline />
+        {byokOpen && <ByokDialog onClose={() => setByokOpen(false)} evidence={buildByokEvidence(moduleTelemetry?.analysis)} />}
+      <HermesHeroTagline />
 
         {beginnerMode && !activeModule && <HermesBeginnerNarrative />}
 
 
         <div className="hermes-boot-layer" style={{ opacity: boot.left ? 1 : 0, transition: 'opacity .5s ease-out' }}>
           <HermesLeftRail
+            byokOpen={byokOpen}
+            onByok={() => setByokOpen(true)}
             hermesMessage={hermesMessage}
             hasOrder={lastOrder}
             focus={focus}

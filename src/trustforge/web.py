@@ -9027,13 +9027,13 @@ class Handler(BaseHTTPRequestHandler):
         # `Handler.__new__(Handler)` 繞過 `__init__` 直接戳 `_send()`（未走
         # 真實請求流程，沒有 `self.path`），這裡不因此讓那些測試炸掉。
         _send_path = urlparse(getattr(self, "path", "") or "").path
-        if (_send_path + "/").startswith("/api/admin/"):
+        if (_send_path + "/").startswith(("/api/admin/", "/api/byok/")):
             self.send_header("Cache-Control", "no-store")
         # issue #273：所有 /api/* 回應帶版本 header，前端可在每次 API call
         # 檢查後端版本是否與預期一致，防止前後端版本 drift。
         if _send_path.startswith("/api/"):
             self.send_header("X-TrustForge-Version", VERSION)
-        cors_headers = _cors_headers(_send_path, getattr(self, "headers", {}))
+        cors_headers = {} if _send_path.startswith("/api/byok/") else _cors_headers(_send_path, getattr(self, "headers", {}))
         for name, val in cors_headers.items():
             self.send_header(name, val)
         for name, val in (extra_headers or {}).items():
@@ -9083,6 +9083,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(204, "", "text/plain; charset=utf-8")
 
     def do_GET(self):
+        if self.path.split("?", 1)[0].startswith("/api/byok/"):
+            from .byok_http import handle
+            return self._send(*handle(self), "application/json; charset=utf-8")
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         # CISO hardening R3（#2a, issue #134）：live token 唯一收斂點——只認
@@ -9664,7 +9667,10 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self):
-        """Analysis intent is the only public write; it queues work and never computes inline."""
+        """Formal analysis queues work; BYOK is a separate ephemeral interpretation."""
+        if self.path.split("?", 1)[0].startswith("/api/byok/"):
+            from .byok_http import handle
+            return self._send(*handle(self), "application/json; charset=utf-8")
         u = urlparse(self.path)
         client_ip = _resolve_client_ip(self.client_address[0], getattr(self, "headers", {}))
         if (u.path + "/").startswith("/api/admin/") and ADMIN_TOKEN:

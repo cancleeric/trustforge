@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.29.5 — 2026-12-13
+
+- Added opt-in ephemeral user-key interpretation for DeepSeek, OpenAI and OpenRouter, separate from formal analysis.
+
 ## v0.29.4 — 2026-12-12
 
 - fix: explicitly selected private JSON admin configuration and atomic durable audit for isolated local runtimes.

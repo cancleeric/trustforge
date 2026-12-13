@@ -33,6 +33,31 @@ async function start(t, { identityAudience = backend, upstream } = {}) {
   return { requests, url: `http://127.0.0.1:${server.address().port}` }
 }
 
+test('BYOK key forwarded only on three exact POST paths, with unmodified Origin and explicit length', async t => {
+  const { requests, url } = await start(t)
+  const key = 'synthetic-canary-credential-1234567890'
+  const paths = ['/api/byok/models', '/api/byok/test', '/api/byok/narrative']
+  for (const path of paths) {
+    const response = await fetch(url + path, { method: 'POST', body: '{}', headers: {
+      'Content-Type': 'application/json', Origin: 'https://trustforge.example', 'X-TrustForge-Provider-Key': key,
+    } })
+    assert.equal(response.status, 200)
+    const upstream = requests.at(-1)
+    assert.equal(upstream.headers.get('x-trustforge-provider-key'), key)
+    assert.equal(upstream.headers.get('origin'), 'https://trustforge.example')
+    assert.equal(upstream.headers.get('content-length'), '2')
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+  }
+  for (const [path, method] of [
+    ['/api/byok/providers', 'GET'], ['/api/byok/models', 'GET'], ['/api/byok/models?x=1', 'POST'],
+    ['/api/byok/models/', 'POST'], ['/api/admin/config', 'POST'], ['/api/analysis-question', 'POST'],
+    ['/api/byok/narrative-extra', 'POST'],
+  ]) {
+    await fetch(url + path, { method, ...(method === 'POST' ? { body: '{}' } : {}), headers: { 'X-TrustForge-Provider-Key': key } })
+    assert.equal(requests.at(-1).headers.get('x-trustforge-provider-key'), null)
+  }
+})
+
 test('forwards x-admin-token and defaults x-forwarded-proto to https without leaking sensitive headers', async t => {
   const { requests, url } = await start(t)
   const adminToken = ['unit', 'test', 'admin', 'token', '0123456789abcdef'].join('-')

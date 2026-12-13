@@ -146,3 +146,5 @@ Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certificatio
 
 - [External Sources And Evidence Independence Plan](plans/EXTERNAL-SOURCES-EVIDENCE-INDEPENDENCE-PLAN-2026-07-20.md)
 - [RAG Model Gate Decision](decisions/RAG-MODEL-GATE-DECISION-2026-07-20.md)
+
+- [BYOK 三通道 LLM 解讀](business/trustforge-byok.md)：使用者自付、單次解讀、政策與金鑰生命週期。

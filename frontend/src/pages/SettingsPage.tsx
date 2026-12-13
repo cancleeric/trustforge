@@ -1,11 +1,12 @@
 import { useState } from 'react'
+import ByokPanel from '../components/ByokPanel'
 import { applyTheme, browserThemeEnv, persistTheme, resolveInitialTheme, type Theme } from '../lib/theme'
 import { useHermesI18n, type MessageKey } from '../hermes/hermesI18n'
 
 // 設定頁（/settings，R2 深色艦橋設計稿新頁）：目前後端沒有「使用者偏好」
 // API，此頁刻意只做兩件誠實的事——(1) 主題切換是真的，串接既有
 // `lib/theme.ts`，跟 Header 的 ThemeToggle 走同一套持久化邏輯；
-// (2) 其餘通知/來源加權/連續引擎/API 連線僅為本頁 session 內互動展示
+// (2) 其餘通知/來源加權/連續引擎僅為本頁 session 內互動展示
 // （reload 即重置），不寫入任何後端，避免假裝有一個不存在的偏好儲存服務。
 // 之後真要接後端，就是幫這些欄位補一個 PATCH /settings（ponytail: 之後接）。
 
@@ -262,28 +263,7 @@ export default function SettingsPage() {
 
           {active === 'api' && (
             <Card title={t('setApiTitle')} sub={t('setApiSub')}>
-              <Row label={t('setTokenLabel')} help={t('setTokenHelp')}>
-                <div className="flex items-center gap-2.5">
-                  <span className="rounded-md border border-tf-border bg-tf-well px-3 py-2 text-[13px] tracking-[0.24em] text-tf-muted">⚿ ••••••••</span>
-                  <button type="button" className="rounded-md border border-tf-border px-3.5 py-2 text-xs text-tf-link" style={{ background: 'color-mix(in srgb, var(--color-tf-accent) 8%, transparent)' }}>{t('setTokenUpdate')}</button>
-                </div>
-              </Row>
-              <Row label={t('setCacheLabel')} help={t('setCacheHelp')}>
-                <span className="inline-flex items-center gap-2 text-xs text-tf-text">
-                  DynamoDBCache
-                  <span className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10.5px]" style={{ color: 'var(--color-tf-green)', borderColor: 'color-mix(in srgb, var(--color-tf-green) 40%, transparent)', background: 'color-mix(in srgb, var(--color-tf-green) 12%, transparent)' }}>
-                    <span className="h-1 w-1 rounded-full" style={{ background: 'var(--color-tf-green)' }} />{t('setCacheNormal')}
-                  </span>
-                </span>
-              </Row>
-              <Row label={t('setLlmLabel')} help={t('setLlmHelp')}>
-                <span className="inline-flex items-center gap-2 text-xs text-tf-muted">
-                  Bedrock
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-tf-border bg-tf-well px-2.5 py-0.5 text-[10.5px] text-tf-muted">
-                    <span className="h-1 w-1 rounded-full bg-tf-muted" />{t('setLlmDisabled')}
-                  </span>
-                </span>
-              </Row>
+              <ByokPanel />
             </Card>
           )}
         </section>
