@@ -691,6 +691,13 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
               </div>
             )}
             {!loading && error && !data && <ErrorState code={error.code} message={error.message} onRetry={() => setTransportRetryNonce((value) => value + 1)} />}
+            {!loading && error && data && (
+              <div className="rounded-lg border border-tf-border bg-tf-card p-4" role="alert">
+                <p className="text-sm text-tf-text">{t('errorTitleGeneric')}</p>
+                <p className="mt-2 text-sm text-tf-text2">{t('errorDescGeneric')}</p>
+                <p className="mt-2 text-sm text-tf-muted">{t('previousAnalysisResult')}</p>
+              </div>
+            )}
             {data && isPartialResult && <PartialResultBanner />}
             {data && focusMode && (
               <BeginnerResult data={data} onShowFullAnalysis={showFullAnalysis} />
@@ -704,17 +711,17 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
               <MultiAngleOverview
                 coin={params.coin}
                 snapshotId={searchParams.get('snapshot') || undefined}
+                emptyState={!loading && !error && !data ? (
+                  <div className="hermes-clip border border-tf-border bg-tf-card p-5 text-center" role="status">
+                    <p className="text-base font-semibold text-tf-text">{t('noAnalysisData')}</p>
+                    <p className="mt-2 text-sm text-tf-text2">
+                      {hasExplicitRequest
+                        ? t('noAnalysisDataPendingHint')
+                        : t('noAnalysisDataEmptyHint')}
+                    </p>
+                  </div>
+                ) : null}
               />
-            )}
-            {!loading && !error && !data && (
-              <div className="hermes-clip border border-tf-border bg-tf-card p-5 text-center" role="status">
-                <p className="text-base font-semibold text-tf-text">{t('noAnalysisData')}</p>
-                <p className="mt-2 text-sm text-tf-text2">
-                  {hasExplicitRequest
-                    ? t('noAnalysisDataPendingHint')
-                    : t('noAnalysisDataEmptyHint')}
-                </p>
-              </div>
             )}
           </section>
         </div>}

@@ -114,6 +114,7 @@ describe('MultiAngleOverview', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /五角度綜合分析|Multi-angle/ })).toBeInTheDocument()
     })
+    expect(screen.getByText('尚無五角度綜合分析結果')).toBeInTheDocument()
   })
 
   // T5: Submit shows per-angle progress bars
@@ -345,10 +346,12 @@ describe('MultiAngleOverview', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /五角度綜合分析/ }))
     expect(screen.getByText('old summary')).toBeInTheDocument()
+    expect(screen.getByText(/目前保留顯示上一份分析結果/)).toBeInTheDocument()
     await act(() => vi.advanceTimersByTimeAsync(1200))
 
     expect(screen.queryByText('old summary')).not.toBeInTheDocument()
     expect(screen.getByText('new summary')).toBeInTheDocument()
+    expect(screen.queryByText(/目前保留顯示上一份分析結果/)).not.toBeInTheDocument()
     expect(screen.getByText(/snap-new/)).toBeInTheDocument()
     vi.useRealTimers()
   })
@@ -368,6 +371,7 @@ describe('MultiAngleOverview', () => {
 
     expect(screen.getByText('trusted old report')).toBeInTheDocument()
     expect(screen.getByText('rerun failed')).toBeInTheDocument()
+    expect(screen.getByText(/目前保留顯示上一份分析結果/)).toBeInTheDocument()
     vi.useRealTimers()
   })
 

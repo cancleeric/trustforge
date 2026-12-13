@@ -17,6 +17,10 @@ function LocaleSwitcher({ to }: { to: 'en' | 'zh-TW' }) {
 }
 
 vi.mock('../lib/analysisWip', () => ({ ANALYSIS_FORMAL_WIP: false }))
+vi.mock('../lib/multiAngleEndpoints', async (original) => ({
+  ...await original<typeof import('../lib/multiAngleEndpoints')>(),
+  fetchMultiAngleReport: vi.fn().mockResolvedValue({ multi_angle: null }),
+}))
 vi.mock('../components/AnalysisReportView', () => ({
   default: ({ data }: { data: AnalyzeData }) => <div aria-label="analysis report">{data.report.coin}</div>,
 }))

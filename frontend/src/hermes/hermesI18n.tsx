@@ -157,8 +157,9 @@ const messages = {
     creatingManualJob: 'Hermes 正在建立 {coin} 的手動分析工作…',
     analyzingNewSnapshot: 'Hermes 正在分析新的資料快照；目前保留顯示上一個完整結果，完成後會一次切換。',
     noAnalysisData: '尚無分析資料',
+    previousAnalysisResult: '目前保留顯示上一份分析結果，尚未取得本次的新結果。',
     noAnalysisDataPendingHint: '目前尚未產生此題的分析快照，請稍候或重新送出分析。',
-    noAnalysisDataEmptyHint: '請在左側面板選擇幣種與題型後送出分析，完成後報告、證據與執行紀錄將顯示於此。',
+    noAnalysisDataEmptyHint: '請在分析表單選擇幣種與題型後送出，或使用下方五角度分析；完成後結果將顯示於此。',
     // #940：正式執行前確認對話框 + reconnecting / partial 顯式 UI 態
     fcAriaLabel: '確認正式分析執行',
     fcTitle: '確認執行正式分析',
@@ -630,8 +631,9 @@ const messages = {
     creatingManualJob: 'Hermes is creating a manual analysis job for {coin}…',
     analyzingNewSnapshot: 'Hermes is analyzing a new data snapshot; the previous full result stays shown until it switches over.',
     noAnalysisData: 'No analysis data yet',
+    previousAnalysisResult: 'The previous analysis result remains visible; no new result is available for this attempt yet.',
     noAnalysisDataPendingHint: 'No analysis snapshot has been produced for this question yet — please wait or resubmit.',
-    noAnalysisDataEmptyHint: 'Choose a coin and question type in the left panel and submit — the report, evidence, and execution log will appear here.',
+    noAnalysisDataEmptyHint: 'Choose a coin and question type in the analysis form and submit, or use the multi-angle analysis below. Results will appear here when complete.',
     // #940: pre-submit confirmation dialog + reconnecting / partial UI states
     fcAriaLabel: 'Confirm formal analysis run',
     fcTitle: 'Confirm formal analysis run',
