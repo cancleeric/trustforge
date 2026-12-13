@@ -137,7 +137,7 @@ def clean(value, key):
     variants = (key, quote(key, safe=""), base64.b64encode(key.encode()).decode(),
                 base64.urlsafe_b64encode(key.encode()).decode().rstrip("="),
                 json.dumps(key)[1:-1])
-    if any(v in serialized for v in variants) or re.search(r"(?:sk-(?:proj-|or-v1-)?[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})", serialized):
+    if any(json.dumps(v, ensure_ascii=True)[1:-1] in serialized for v in variants) or re.search(r"(?:sk-(?:proj-|or-v1-)?[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})", serialized):
         raise ByokError("invalid_provider_response", 502)
     return value
 

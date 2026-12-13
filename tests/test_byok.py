@@ -128,6 +128,36 @@ def test_echo_rejected_in_any_success_field(encode):
                      lambda *a: {"data": [{"id": "normal"}], "ignored": encode(key)})
 
 
+@pytest.mark.parametrize("suffix", ['"', '\\', '"\\', 'Alnum'], ids=["quote", "backslash", "both", "alnum"])
+@pytest.mark.parametrize("encode", [lambda x: x, lambda x: quote(x, safe=""),
+                         lambda x: base64.b64encode(x.encode()).decode(),
+                         lambda x: json.dumps(x)[1:-1], json.dumps],
+                         ids=["raw", "url", "base64", "json_inner", "json_full"])
+@pytest.mark.parametrize("entry", ["clean", "execute"])
+def test_defined_echo_encodings_rejected_for_every_allowed_key_shape(suffix, encode, entry):
+    key = KEY + suffix + "-tail"
+    echoed = encode(key)
+    assert all(33 <= ord(c) <= 126 for c in key)
+    with pytest.raises(byok.ByokError, match="invalid_provider_response"):
+        if entry == "clean":
+            byok.clean({"nested": [{"text": echoed}]}, key)
+        else:
+            byok.execute("narrative", {"provider": "openai", "model": "model-A",
+                         "question": "Explain uncertainty", "confirm_paid": True}, key,
+                         lambda *a: {"choices": [{"message": {"content": echoed}}], "model": "model-A"})
+
+
+@pytest.mark.parametrize("suffix", ['"', '\\', '"\\', 'Alnum'], ids=["quote", "backslash", "both", "alnum"])
+def test_safe_text_control_remains_accepted_for_every_key_shape(suffix):
+    key = KEY + suffix + "-tail"
+    value = {"nested": [{"text": "An ordinary synthetic answer."}]}
+    assert byok.clean(value, key) is value
+    result = byok.execute("narrative", {"provider": "deepseek", "model": "model-A",
+                          "question": "Explain uncertainty", "confirm_paid": True}, key,
+                          lambda *a: {"choices": [{"message": {"content": value["nested"][0]["text"]}}], "model": "model-A"})
+    assert result["text"] == value["nested"][0]["text"]
+
+
 @pytest.mark.parametrize("catalog", [{}, {"data": {}}, {"data": [None]}, {"data": [{"id": "x\r\ny"}]}, {"data": [{"id": "a"}] * 501}])
 def test_invalid_provider_catalog(catalog):
     with pytest.raises(byok.ByokError, match="invalid_provider_response"):

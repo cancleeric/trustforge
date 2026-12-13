@@ -18,6 +18,7 @@ test('desktop/mobile drawer and Settings complete three-provider mock interpreta
         { name: 'diandian_onboarding_done', value: '1', url: origin },
       ])
       const calls = []
+      let rejectNarrativeOnce = true
       await context.route('**/*', async route => {
         const request = route.request()
         const url = new URL(request.url())
@@ -33,6 +34,10 @@ test('desktop/mobile drawer and Settings complete three-provider mock interpreta
         assert.equal(request.headers()['x-trustforge-provider-key'], 'synthetic-browser-canary-1234567890')
         assert.equal(JSON.stringify(body).includes('synthetic-browser-canary'), false)
         calls.push({ action, body })
+        if (action === 'narrative' && rejectNarrativeOnce) {
+          rejectNarrativeOnce = false
+          return route.fulfill({ status: 502, json: { error: { code: 'provider_unavailable' } } })
+        }
         return route.fulfill({ json: { data: action === 'narrative' ? {
           provider: body.provider, requested_model: body.model, returned_model: body.model,
           text: '<script>Plain mock interpretation</script>', usage: null, usage_status: 'unknown', context_origin: 'general_question',
@@ -60,10 +65,18 @@ test('desktop/mobile drawer and Settings complete three-provider mock interpreta
         assert.equal(await dialog.getByRole('button', { name: 'Send one interpretation' }).isEnabled(), false)
         await dialog.getByRole('checkbox', { name: /I consent/ }).check()
         await dialog.getByRole('button', { name: 'Send one interpretation' }).click()
+        if (provider === 'deepseek') {
+          await dialog.getByText('Provider unavailable. No automatic retry.').waitFor()
+          assert.equal(await dialog.getByRole('checkbox', { name: /I consent/ }).isChecked(), false)
+          assert.equal(await dialog.getByRole('button', { name: 'Send one interpretation' }).isEnabled(), false)
+          assert.equal(calls.filter(c => c.action === 'narrative').length, 1)
+          await dialog.getByRole('checkbox', { name: /I consent/ }).check()
+          await dialog.getByRole('button', { name: 'Send one interpretation' }).click()
+        }
         await dialog.getByText('<script>Plain mock interpretation</script>').waitFor()
         assert.equal(await dialog.locator('script').count(), 0)
       }
-      assert.deepEqual(calls.filter(c => c.action === 'narrative').map(c => c.body.provider), ['deepseek', 'openai', 'openrouter'])
+      assert.deepEqual(calls.filter(c => c.action === 'narrative').map(c => c.body.provider), ['deepseek', 'deepseek', 'openai', 'openrouter'])
       assert(calls.filter(c => c.action === 'narrative').every(c => c.body.confirm_paid === true))
       const storage = await page.evaluate(() => JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)]))
       assert.equal(storage.includes('synthetic-browser-canary'), false)

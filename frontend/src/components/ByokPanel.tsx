@@ -50,10 +50,11 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
       provider, model, question, confirm_paid: consent,
       ...(includeEvidence && evidence ? { evidence_context: evidence } : {}),
     }
+    if (action === 'narrative') setConsent(false)
     try {
       if (action === 'narrative') {
         const value = await byokRequest<ByokNarrative>(action, controller.signal, key, body)
-        if (generation.current === id) { setResult({ ...value, receivedAt: Date.now() }); setConsent(false) }
+        if (generation.current === id) setResult({ ...value, receivedAt: Date.now() })
       } else {
         const value = await byokRequest<ByokModels>(action, controller.signal, key, body)
         if (generation.current === id) {
