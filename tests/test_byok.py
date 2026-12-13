@@ -271,3 +271,21 @@ def test_resolved_connect_checks_deadline_before_creating_socket(monkeypatch):
     monkeypatch.setattr(byok.socket, "socket", lambda *a: pytest.fail("late socket connect"))
     with pytest.raises(TimeoutError):
         REAL_CONNECT(object(), (2, 1, 6, "", ("192.0.2.1", 443)), time.monotonic() - 1, object())
+
+
+def test_disable_during_connect_closes_socket_without_sending(monkeypatch):
+    closed, sent = [], []
+    class Sock:
+        def settimeout(self, value): pass
+        def shutdown(self, value): closed.append(True)
+        def close(self): pass
+    class Connection:
+        sock = Sock()
+        def __init__(self, *a, **kw): pass
+        def connect(self): monkeypatch.setenv("TRUSTFORGE_BYOK_ENABLED", "0")
+        def request(self, *a, **kw): sent.append(True)
+        def close(self): pass
+    monkeypatch.setattr(byok.http.client, "HTTPSConnection", Connection)
+    with pytest.raises(byok.ByokError, match="byok_disabled"):
+        byok.transport("openai", KEY, "GET", "/v1/models", None, 100, time.monotonic() + 1)
+    assert sent == [] and closed == [True]

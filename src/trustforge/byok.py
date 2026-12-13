@@ -214,6 +214,8 @@ def transport(provider, key, method, path, body, limit, deadline):
         if time.monotonic() >= deadline:
             raise TimeoutError()
         connection.sock.settimeout(max(.001, deadline-time.monotonic()))
+        if not policy()[0]:
+            raise ByokError("byok_disabled", 503)
         connection.request(method, path, body=body,
                            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
         response = connection.getresponse()
