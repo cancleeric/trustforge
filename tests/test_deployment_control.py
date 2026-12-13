@@ -1172,14 +1172,30 @@ def test_connect_handoff_orders_stop_and_does_not_lock_hanging_response(
     connected = threading.Event()
     release_hang = threading.Event()
     stop_done = threading.Event()
+    progress = threading.Condition()
+    errors = SimpleQueue()
+
+    def signal(event):
+        with progress:
+            event.set()
+            progress.notify_all()
+
+    def wait_event(event):
+        with progress:
+            reached = progress.wait_for(
+                lambda: event.is_set() or not errors.empty(), timeout=30
+            )
+            if not errors.empty():
+                raise errors.get()
+            assert reached and event.is_set(), "handoff worker stalled"
 
     class BoundedSocket:
         def setblocking(self, _enabled):
             return None
 
         def connect_ex(self, _address):
-            connect_entered.set()
-            assert allow_connect.wait(1)
+            signal(connect_entered)
+            assert allow_connect.wait(30)
             return 0
 
         def settimeout(self, _timeout):
@@ -1199,8 +1215,8 @@ def test_connect_handoff_orders_stop_and_does_not_lock_hanging_response(
             reservation_id=reservation_id,
             connect_timeout=0.1,
         ):
-            connected.set()
-            release_hang.wait(2)
+            signal(connected)
+            assert release_hang.wait(30)
 
     def stop():
         control.prepare(
@@ -1208,26 +1224,42 @@ def test_connect_handoff_orders_stop_and_does_not_lock_hanging_response(
             _authorization(control, "stop", "stop-hanging-b"),
             now=NOW,
         )
-        stop_done.set()
+        signal(stop_done)
 
-    worker = threading.Thread(target=hanging_candidate)
+    def observe(action):
+        try:
+            action()
+        except BaseException as exc:
+            with progress:
+                errors.put(exc)
+                progress.notify_all()
+
+    worker = threading.Thread(target=observe, args=(hanging_candidate,), daemon=True)
+    stopper = threading.Thread(target=observe, args=(stop,), daemon=True)
     worker.start()
-    assert connect_entered.wait(1)
-    stopper = threading.Thread(target=stop)
-    stopper.start()
-    assert not stop_done.wait(0.05)
-    allow_connect.set()
-    assert connected.wait(1)
-    assert stop_done.wait(0.5)
-    assert worker.is_alive()
-    assert control.ledger.epoch_stopped(
-        ledger_id=control._records()[0]["ledger_id"], canary_epoch=epoch
-    )
-    release_hang.set()
-    worker.join(1)
-    stopper.join(1)
+    try:
+        wait_event(connect_entered)
+        stopper.start()
+        assert not stop_done.wait(0.05)
+        allow_connect.set()
+        wait_event(connected)
+        # Keep the response blocked while checking stop's lock handoff,
+        # rather than relying on a 500ms host scheduling assumption.
+        wait_event(stop_done)
+        assert worker.is_alive()
+        assert control.ledger.epoch_stopped(
+            ledger_id=control._records()[0]["ledger_id"], canary_epoch=epoch
+        )
+    finally:
+        allow_connect.set()
+        release_hang.set()
+        worker.join(30)
+        if stopper.ident is not None:
+            stopper.join(30)
     assert not worker.is_alive()
     assert not stopper.is_alive()
+    if not errors.empty():
+        raise errors.get()
 
 
 def test_candidate_connect_uses_hard_nonblocking_select_deadline(tmp_path, monkeypatch):
