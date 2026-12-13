@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import HermesTopBar from '../hermes/HermesTopBar'
 import HermesHeroTagline from '../hermes/HermesHeroTagline'
@@ -32,6 +32,10 @@ import { buildWorkspaceStageDetails } from '../hermes/workspaceStageDetails'
 import DiandianOnboarding from '../components/DiandianOnboarding'
 import { ByokDialog } from '../components/ByokPanel'
 import { buildByokEvidence } from '../lib/byok'
+import { apiFetch, DEFAULT_TIMEOUT_MS } from '../lib/apiClient'
+import { isStatusData } from '../lib/validators'
+import { summarizeSourceFreshness, type SourceFreshnessReading } from '../lib/sourceFreshness'
+import SourceFreshnessSummary from '../hermes/SourceFreshnessSummary'
 
 export type ServiceMonitorState = 'checking' | 'ok' | 'empty' | 'stale' | 'error'
 
@@ -139,6 +143,10 @@ export default function HermesDashboard() {
   const [serviceMonitor, setServiceMonitor] = useState<Record<string, ServiceMonitorState>>({
     overview: 'checking', health: 'checking', sources: 'checking', history: 'checking', costs: 'checking',
   })
+  const [sourceReading, setSourceReading] = useState<SourceFreshnessReading>({ data: null, receivedAt: null, checking: true, failed: false })
+  const sourceSummary = useMemo(() => summarizeSourceFreshness(sourceReading.data, selectedId), [sourceReading.data, selectedId])
+  const sourceSummaryRef = useRef<HTMLDivElement>(null)
+  const [sourceSummaryHeight, setSourceSummaryHeight] = useState(0)
   const [boot, setBoot] = useState({ topbar: false, left: false, galaxy: false, right: false, bottom: false })
   const [loadError, setLoadError] = useState<string | null>(null)
   const requestedModule = searchParams.get('workspace')
@@ -150,6 +158,20 @@ export default function HermesDashboard() {
     ? buildWorkspaceStageDetails(activeModule, locale, moduleTelemetry)
     : []
   const selectedWorkspaceStage = workspaceStageDetails.find((stage) => stage.id === selectedStage)
+
+  useLayoutEffect(() => {
+    const element = sourceSummaryRef.current
+    if (!element) return
+    const measure = () => {
+      const height = element.getBoundingClientRect().height
+      if (Number.isFinite(height) && height >= 0) setSourceSummaryHeight(current => current === height ? current : height)
+    }
+    measure()
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null
+    observer?.observe(element)
+    window.addEventListener('resize', measure)
+    return () => { observer?.disconnect(); window.removeEventListener('resize', measure) }
+  }, [startupComplete, firstRunOpen, locale, sourceReading, selectedId])
 
   // N70（CEO：「新手模式不要動選單，動作是切回首頁、中間顯示新手板」）：
   // 新手模式原本的作用是把左軌導覽砍到只剩「分析」——把功能藏起來，新手反而
@@ -428,16 +450,33 @@ export default function HermesDashboard() {
 
   // 啟動時完整自檢；進入艦橋後持續監控所有唯讀系統通道。
   useEffect(() => {
+    let active = true
+    let generation = 0
     const controllers = new Set<AbortController>()
     const inspect = () => {
+      const requestGeneration = ++generation
       const controller = new AbortController()
       controllers.add(controller)
-      const checks: Record<string, string> = {
-        sources: '/api/status',
-      }
+      const isCurrent = () => active && !controller.signal.aborted && generation === requestGeneration
+      setSourceReading(current => ({ ...current, checking: true }))
+      const checks: Record<string, string> = { sources: '/api/status' }
       if (activeModule !== 'history') checks.history = '/api/history?coin=BTC&days=30'
       void Promise.all(Object.entries(checks).map(async ([name, url]) => {
         try {
+          if (name === 'sources') {
+            const result = await apiFetch(url, undefined, isStatusData, { signal: controller.signal, cache: 'no-store', timeoutMs: DEFAULT_TIMEOUT_MS })
+            if (!isCurrent()) return [name, 'checking'] as const
+            if (!result.ok) {
+              setSourceReading(current => ({ ...current, checking: false, failed: true }))
+              setServiceMonitor(current => ({ ...current, sources: 'error' }))
+              return [name, 'error'] as const
+            }
+            setSourceReading({ data: result.data, receivedAt: Date.now(), checking: false, failed: false })
+            const { fresh, stale, missing } = result.data.freshness
+            const state: ServiceMonitorState = fresh === 0 && stale === 0 && missing > 0 ? 'empty' : stale > 0 || missing > 0 ? 'stale' : 'ok'
+            setServiceMonitor(current => ({ ...current, sources: state }))
+            return [name, state] as const
+          }
           const response = await fetch(url, { signal: controller.signal, cache: 'no-store', headers: { Accept: 'application/json' } })
           const envelope: unknown = await response.json()
           if (!response.ok || typeof envelope !== 'object' || envelope === null || !('ok' in envelope) || envelope.ok !== true || !('data' in envelope)) {
@@ -445,30 +484,29 @@ export default function HermesDashboard() {
           }
           const data = envelope.data
           if (typeof data !== 'object' || data === null) return [name, 'error'] as const
-          if (name === 'sources' && 'freshness' in data && typeof data.freshness === 'object' && data.freshness !== null) {
-            const freshness = data.freshness as Record<string, unknown>
-            const fresh = typeof freshness.fresh === 'number' ? freshness.fresh : 0
-            const stale = typeof freshness.stale === 'number' ? freshness.stale : 0
-            const missing = typeof freshness.missing === 'number' ? freshness.missing : 0
-            if (fresh === 0 && stale === 0 && missing > 0) return [name, 'empty'] as const
-            if (stale > 0 || missing > 0) return [name, 'stale'] as const
-          }
           if (name === 'history' && 'history' in data && Array.isArray(data.history) && data.history.length === 0) {
             return [name, 'empty'] as const
           }
           return [name, 'ok'] as const
         } catch {
+          if (name === 'sources' && isCurrent()) {
+            setSourceReading(current => ({ ...current, checking: false, failed: true }))
+            setServiceMonitor(current => ({ ...current, sources: 'error' }))
+          }
           return [name, 'error'] as const
         }
       })).then((entries) => {
         controllers.delete(controller)
-        if (controller.signal.aborted) return
-        setServiceMonitor((current) => ({ ...current, ...Object.fromEntries(entries) }))
+        if (!active || controller.signal.aborted) return
+        // Sources publish through their generation guard above; history keeps
+        // its existing completion policy and cannot re-publish an older source result.
+        setServiceMonitor((current) => ({ ...current, ...Object.fromEntries(entries.filter(([name]) => name !== 'sources')) }))
       })
     }
     inspect()
     const timer = window.setInterval(inspect, activeModule ? 30_000 : 10_000)
     return () => {
+      active = false
       window.clearInterval(timer)
       controllers.forEach((controller) => controller.abort())
     }
@@ -642,7 +680,7 @@ export default function HermesDashboard() {
 
   return (
     <div className={`hermes-root hermes-dashboard${activeModule ? ' is-module-open' : ''}${qaMode ? ' is-qa-mode' : ''}`} style={{ width: '100vw', height: '100dvh', overflow: 'hidden', background: '#02040a' }}>
-      <div className="hermes-frame" style={{ width: '100%', height: '100%', position: 'relative', overflow: 'hidden', background: 'radial-gradient(ellipse at 50% 30%,var(--color-hermes-bg-hero) 0%,#02040a 72%)', color: 'var(--color-hermes-tx)', border: '1px solid rgba(140,190,210,.08)', boxShadow: '0 60px 160px rgba(0,0,0,.7)' }}>
+      <div className="hermes-frame" style={{ '--hermes-source-health-height': `${sourceSummaryHeight}px`, width: '100%', height: '100%', position: 'relative', overflow: 'hidden', background: 'radial-gradient(ellipse at 50% 30%,var(--color-hermes-bg-hero) 0%,#02040a 72%)', color: 'var(--color-hermes-tx)', border: '1px solid rgba(140,190,210,.08)', boxShadow: '0 60px 160px rgba(0,0,0,.7)' } as CSSProperties}>
         {/* scanline + vignette */}
         <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2, background: 'repeating-linear-gradient(rgba(255,255,255,.015) 0px,rgba(255,255,255,.015) 1px,transparent 1px,transparent 3px)' }} />
         <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2, boxShadow: 'inset 0 0 160px rgba(0,0,0,.65)' }} />
@@ -658,6 +696,9 @@ export default function HermesDashboard() {
 
         {byokOpen && <ByokDialog onClose={() => setByokOpen(false)} evidence={buildByokEvidence(moduleTelemetry?.analysis)} />}
       <HermesHeroTagline />
+        <div ref={sourceSummaryRef} className="hermes-source-health-strip">
+          <SourceFreshnessSummary summary={sourceSummary} reading={sourceReading} locale={locale} />
+        </div>
 
         {beginnerMode && !activeModule && <HermesBeginnerNarrative />}
 

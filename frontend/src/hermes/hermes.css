@@ -360,7 +360,7 @@
        --hermes-top     = 兩者之和，軌道/艦橋/工作台一律吃這個 */
   --hermes-topbar: 44px;
   --hermes-tagline: 35px;
-  --hermes-top: calc(var(--hermes-topbar) + var(--hermes-tagline));
+  --hermes-top: calc(var(--hermes-topbar) + var(--hermes-tagline) + var(--hermes-source-health-height, 0px));
   --hermes-bottom: clamp(94px, 13.4vh, 120px);
   --hermes-rail: clamp(230px, 20.84vw, 300px);
   --hermes-right-rail: var(--hermes-rail);
