@@ -312,9 +312,11 @@ export default function AdminPage() {
     if (!token || verifiedRef.current) return
     verifiedRef.current = true
     const controller = new AbortController()
+    let settled = false
     setChecking(true)
     getAdminConfig(token, controller.signal).then((res) => {
       if (controller.signal.aborted) return
+      settled = true
       setChecking(false)
       if (res.ok) {
         applyConfig(res.data)
@@ -325,7 +327,12 @@ export default function AdminPage() {
         setGateError(res.error)
       }
     })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      // A cancelled setup never verified this session. StrictMode's surviving
+      // setup must be able to perform its own read; stale results stay guarded.
+      if (!settled) verifiedRef.current = false
+    }
   }, [token, applyConfig, refreshAudit, refreshBackendProviders, lock])
 
   async function unlock(e: React.FormEvent) {

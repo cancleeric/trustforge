@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HermesI18nProvider, useHermesI18n } from '../hermes/hermesI18n'
 import type { AdminConfigData } from '../lib/types'
@@ -183,4 +184,40 @@ describe('WP08 admin token gate with real API client and fixture fetch only', ()
     expect(screen.getByLabelText('管理 token')).toHaveAttribute('type', 'password')
     expect(screen.getByLabelText('管理 token')).toHaveValue('')
   })
+  it('StrictMode retries an aborted stored-session validation and finishes the surviving read', async () => {
+    // Node 25 may expose a non-Storage WebStorage placeholder in this unit
+    // environment. Observe every attempted persistent write explicitly; the
+    // browser E2E separately verifies native localStorage contents.
+    const persistentWrite = vi.fn()
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: persistentWrite })
+    sessionStorage.setItem('tf-admin-token', 'synthetic-stored-session')
+    const signals: AbortSignal[] = []
+    const fetchMock = mockFetch(init => {
+      signals.push(init!.signal as AbortSignal)
+      return Promise.resolve(jsonResponse(200, { ok: true, data: config }))
+    })
+    render(<StrictMode><HermesI18nProvider><AdminPage /></HermesI18nProvider></StrictMode>)
+    expect(await screen.findByRole('button', { name: '鎖定並清除 token' })).toBeVisible()
+    expect(signals).toHaveLength(2)
+    expect(signals[0].aborted).toBe(true)
+    expect(signals[1].aborted).toBe(false)
+    expect(fetchMock.mock.calls.filter(([url]) => url === '/api/admin/config')).toHaveLength(2)
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true)
+    expect(sessionStorage.getItem('tf-admin-token')).toBe('synthetic-stored-session')
+    expect(persistentWrite).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late rejected read from the aborted StrictMode setup after a surviving success', async () => {
+    sessionStorage.setItem('tf-admin-token', 'synthetic-stored-session')
+    let releaseFirst!: (value: Response) => void
+    const first = new Promise<Response>(resolve => { releaseFirst = resolve })
+    let reads = 0
+    mockFetch(() => ++reads === 1 ? first : Promise.resolve(jsonResponse(200, { ok: true, data: config })))
+    render(<StrictMode><HermesI18nProvider><AdminPage /></HermesI18nProvider></StrictMode>)
+    expect(await screen.findByRole('button', { name: '鎖定並清除 token' })).toBeVisible()
+    await act(async () => { releaseFirst(jsonResponse(401, { ok: false, error: { code: 'unauthorized', message: 'stale fixture' } })); await first })
+    expect(screen.getByRole('button', { name: '鎖定並清除 token' })).toBeVisible()
+    expect(sessionStorage.getItem('tf-admin-token')).toBe('synthetic-stored-session')
+  })
+
 })
