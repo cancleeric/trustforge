@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.30.1 — 2026-12-14
+
+- release: automatic version preparation.
+
 ## v0.30.0 — 2026-12-14
 
 - Present truthful source counts and selected-coin freshness, with explicit unknown and snapshot-grid scope.
