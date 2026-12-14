@@ -365,7 +365,11 @@ describe('N74 頂欄下拉面板不得被工作區蓋住', () => {
   const css = readFileSync(path.join(__dirname, 'hermes.css'), 'utf8')
 
   it('頂欄本身要疊在 module deck 之上（它是 stacking context，面板加數字沒用）', () => {
-    const m = topbar.match(/height: 'var\(--hermes-top\)', zIndex: (\d+)/)
+    // N74 protects the parent stacking context, independently of its height.
+    // Bound the style object by the actual root class, never a child popover.
+    const root = topbar.match(/<div\b[^>]*?\bclassName="hermes-topbar"[^>]*?\bstyle=\{\{([\s\S]*?)\}\}/)
+    expect(root).not.toBeNull()
+    const m = root![1].match(/\bzIndex:\s*(\d+)/)
     expect(m).not.toBeNull()
     const topbarZ = Number(m![1])
     const deck = css.slice(css.indexOf('.hermes-module-deck'))
