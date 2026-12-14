@@ -100,6 +100,7 @@ Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certificatio
 
 | 文件 | 說明 |
 |------|------|
+| [qa/UI-UX-DELIVERY-2026-12-14.md](qa/UI-UX-DELIVERY-2026-12-14.md) | WP13：12包來源PR／19項處置與本機驗收固定收據；[v0.30.0 notes](RELEASE-NOTES-v0.30.0.md)為canonical單次minor升版準備；原生／HTTP／fixture與release仍待驗，不將來源測試當產品PASS |
 | [qa/QA-PLAN.md](qa/QA-PLAN.md) | P-2026 生產 CTA 死互動事故根因分析 + 連結/CTA/表單旅程測試補強計劃（現有測試全綠仍漏抓真實 UX bug 的教訓） |
 | [qa/STRESS-TEST.md](qa/STRESS-TEST.md) | P0-5 壓測結果（5 幣 × 3 題型矩陣，`scripts/stress_test.py` 產出） |
 | [qa/CONFORMAL-FINDING.md](qa/CONFORMAL-FINDING.md) | W4 Split Conformal Prediction 研究發現：數學實作完成、JOINT coverage 達標，但代理訊號 pseudo-AUC≈0.49（等同隨機）——誠實負結果，不接進 production |

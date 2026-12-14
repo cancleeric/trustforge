@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.30.0 — 2026-12-14
+
+- Present truthful source counts and selected-coin freshness, with explicit unknown and snapshot-grid scope.
+- Simplify the main task, empty and idle states, navigation and progressive report disclosure; keep score context and seven-day history independent.
+- Clarify Admin Token visibility/errors, multi-angle workload and user-paid BYOK boundaries without changing authentication or formal-run contracts.
+- Add conservative per-run capability disclosure and improve affected text, controls and reduced-motion presentation.
+- Prepare this version once through the canonical minor-bump tool; local product acceptance and release/production remain pending, linked from the QA delivery index.
+
 ## v0.29.6 — 2026-12-13
 
 - Preserve replay snapshot identity without lossy scope aliases and export its exact mint scope.
