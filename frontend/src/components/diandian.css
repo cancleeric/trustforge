@@ -39,6 +39,25 @@
   .diandian-avatar { width: 48px; height: 48px; }
 }
 
+/* The mobile rail uses display:contents. Anchor the full assistant control
+   in its existing navigation row, not over the global language button.
+   Reserve room for the 48px image, hover scale and thinking rotation. */
+@media (max-width: 560px) {
+  .hermes-dashboard .hermes-frame { --hermes-tagline: 64px; }
+  .hermes-dashboard .diandian-container {
+    top: calc(var(--hermes-topbar) + 6px);
+    right: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 48px;
+    height: 48px;
+  }
+  /* Touch-sized navigation has no safe floating-tooltip slot: keep the
+     assistant itself available, without covering language or source text. */
+  .hermes-dashboard .diandian-bubble { display: none; }
+}
+
 /* --- Animations --- */
 @keyframes diandian-nod {
   0%, 100% { transform: translateY(0); }

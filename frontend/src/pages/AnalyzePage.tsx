@@ -111,7 +111,7 @@ function useEmbeddedMobileComposer(embedded: boolean): boolean {
   return mobile
 }
 
-export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSignal }: { embedded?: boolean; onBusyChange?: (busy: boolean) => void; resubmitSignal?: number } = {}) {
+export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSignal, formalRunOpener }: { embedded?: boolean; onBusyChange?: (busy: boolean) => void; resubmitSignal?: number; formalRunOpener?: HTMLElement | null } = {}) {
   const { t } = useHermesI18n()
   const { setData: setHologramData } = useBridgeHologram()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -139,6 +139,7 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
   const confirmedDeepLinkKeysRef = useRef(new Set<string>())
   // #940：正式送出前的確認對話框 pending 意圖（null=未開）；確認後才真正 commit。
   const [pendingSubmit, setPendingSubmit] = useState<PendingFormalRun | null>(null)
+  const formalReturnFocusRef = useRef<HTMLElement | null>(formalRunOpener ?? null)
   // #940：embedded host（HermesDashboard.onSubmit）在 bump resubmitSignal 的
   // 同一拍就把新 params 寫進 URL，所以 URL 驅動的輪詢 effect 會在 confirm
   // 之前就自己送出。這個 ref 在 signal effect（宣告在前、同一拍先執行）裡同步
@@ -168,6 +169,7 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
   useEffect(() => {
     if (resubmitSignal !== undefined && resubmitSignal !== prevResubmitSignal.current) {
       prevResubmitSignal.current = resubmitSignal
+      formalReturnFocusRef.current = formalRunOpener ?? null
       // #940：embedded 重送是不可逆的正式 run——走與 composer 送出同一個 confirm
       // 閘門。host 已在此拍把新 params 寫進 URL，所以同時 arm ref gate 擋住輪詢
       // effect 的 URL 驅動送出，確認後才 bump nonce 真正觸發。sample demo 仍直送。
@@ -503,6 +505,7 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
     // #940：正式執行（非 sample demo）不可撤回——送出前先以確認對話框攔下，
     // 確認後才 commit。sample demo 立即送（無需確認）。
     if (!params.sample) {
+      formalReturnFocusRef.current = document.activeElement as HTMLElement | null
       setPendingSubmit({ kind: 'query', values })
       return
     }
@@ -580,6 +583,7 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
   }
 
   const handleFocusStart = () => {
+    formalReturnFocusRef.current = document.activeElement as HTMLElement | null
     const intent = BEGINNER_INTENTS.find((item) => item.id === focusIntent) ?? BEGINNER_INTENTS[0]
     // #940：初學者「首次分析」是不可逆的正式 run（非 sample）——走與 composer 相
     // 同的 confirm 閘門，確認後才 commit。commitSubmit 的 focus 旗標會把 focus=1
@@ -734,6 +738,7 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
           question={pendingSubmit.values.q}
           onConfirm={handleConfirmSubmit}
           onCancel={handleCancelSubmit}
+          returnFocusTarget={formalReturnFocusRef.current}
         />
       )}
     </main>

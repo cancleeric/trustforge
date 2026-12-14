@@ -91,7 +91,7 @@ export default function HermesTopBar({
            面板就被工作區標題壓在下面（實測 900/1024/1280/1440 四個寬度全中）。
            修法是抬頂欄本身，不是再加大面板的數字。32 > 18（工作區）
            且 < 49（drilldown 遮罩），所以 drilldown 打開時頂欄照樣被壓暗。 */
-        position: 'absolute', left: 0, right: 0, top: 0, height: 'var(--hermes-top)', zIndex: 32,
+        position: 'absolute', left: 0, right: 0, top: 0, height: 'var(--hermes-topbar)', zIndex: 32,
         display: 'flex', alignItems: 'center', gap: 14, padding: '0 20px',
         background: 'rgba(10,16,24,.62)', backdropFilter: 'blur(10px)', willChange: 'backdrop-filter',
         borderBottom: '1px solid var(--color-hermes-bd)',

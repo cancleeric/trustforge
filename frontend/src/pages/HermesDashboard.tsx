@@ -78,6 +78,7 @@ export default function HermesDashboard() {
   const [idlePipelineExpanded, setIdlePipelineExpanded] = useState(false)
   const [selectedStage, setSelectedStage] = useState<string | null>(null)
   const [phase, setPhase] = useState<'ready' | 'loading'>('ready')
+  const formalRunOpenerRef = useRef<HTMLElement | null>(null)
   // N13 fix: bumped on every explicit left-rail submit click, independent of
   // whether the coin/type/q/mode URL params actually changed. Forwarded to
   // AnalyzePage (via HermesModuleDeck) so it can tell "user explicitly
@@ -559,8 +560,9 @@ export default function HermesDashboard() {
     return () => window.removeEventListener('keydown', closeOnEscape)
   }, [selectedStage])
 
-  const onSubmit = useCallback(() => {
+  const onSubmit = useCallback((opener: HTMLElement) => {
     if (!query.trim()) return
+    formalRunOpenerRef.current = opener
     setPhase('loading')
     setLastOrder(true)
     const search = new URLSearchParams({
@@ -794,7 +796,7 @@ export default function HermesDashboard() {
           </>
         )}
 
-        {activeModule && <HermesModuleDeck module={activeModule} onClose={closeModule} onTelemetry={handleTelemetry} onBusyChange={handleModuleBusyChange} resubmitSignal={resubmitSignal} />}
+        {activeModule && <HermesModuleDeck module={activeModule} onClose={closeModule} onTelemetry={handleTelemetry} onBusyChange={handleModuleBusyChange} resubmitSignal={resubmitSignal} formalRunOpener={formalRunOpenerRef.current} />}
 
         {/* N72（CEO：「這把畫面擋住了，而且沒有疊層的感覺，使用者會誤會」）：
             升級控制台原本只有面板、沒有背幕，滿版蓋上去像換頁。補上跟

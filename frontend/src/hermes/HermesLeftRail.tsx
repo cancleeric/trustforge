@@ -57,7 +57,7 @@ interface HermesLeftRailProps {
   onRecallQuestion?: (question: string) => void
   onQuery: (v: string) => void
   onPickCompetitionQuestion?: (v: string) => void
-  onSubmit: () => void
+  onSubmit: (opener: HTMLElement) => void
   beginnerMode?: boolean
   onChooseIntent?: (mode: AnalysisModeId, question: string) => void
   random?: RandomSource
@@ -299,7 +299,7 @@ export default function HermesLeftRail({
             // 字」，不是送出，不擋就會在打字中途把半成品送出去。
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault()
-              if (!disabled) onSubmit()
+              if (!disabled) onSubmit(e.currentTarget)
             }
           }}
           rows={3}
@@ -321,7 +321,7 @@ export default function HermesLeftRail({
         <button
           className="hermes-task-submit tf-action tf-action-primary"
           type="button"
-          onClick={onSubmit}
+          onClick={(event) => onSubmit(event.currentTarget)}
           disabled={disabled}
           aria-label={submitLabel}
           title={submitLabel}

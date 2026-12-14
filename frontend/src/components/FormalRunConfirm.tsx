@@ -1,18 +1,24 @@
 import { useEffect, useId, useRef, type CSSProperties } from 'react'
 import { modeLabel, useHermesI18n } from '../hermes/hermesI18n'
 
-export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCancel }: { coin: string; mode: string; question: string; onConfirm: () => void; onCancel: () => void }) {
+export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCancel, returnFocusTarget }: { coin: string; mode: string; question: string; onConfirm: () => void; onCancel: () => void; returnFocusTarget?: HTMLElement | null }) {
   const { t } = useHermesI18n()
   const dialogRef = useRef<HTMLDivElement>(null)
   const confirmRef = useRef<HTMLButtonElement>(null)
   const confirming = useRef(false)
   const costHintId = useId()
+  const openerRef = useRef(returnFocusTarget)
+  const cancelRef = useRef(onCancel)
+  cancelRef.current = onCancel
 
   useEffect(() => {
-    const previouslyFocused = document.activeElement as HTMLElement | null
+    // The host remembers its actual opener before its loading/disabled commit.
+    // Capture once: callback rerenders must not replace that node with Confirm.
+    const previouslyFocused = openerRef.current ?? document.activeElement as HTMLElement | null
+    const dialog = dialogRef.current
     confirmRef.current?.focus()
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel()
+      if (e.key === 'Escape') cancelRef.current()
       if (e.key !== 'Tab') return
       const focusable = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [])
       if (!focusable.length) return
@@ -29,9 +35,21 @@ export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCanc
     document.addEventListener('keydown', handleKeyDown)
     return () => {
       document.removeEventListener('keydown', handleKeyDown)
-      previouslyFocused?.focus()
+      const restoreFocus = () => {
+        if (!previouslyFocused?.isConnected || previouslyFocused.matches(':disabled') || previouslyFocused.closest('[inert]')) return
+        const active = document.activeElement
+        if (active !== document.body && active !== document.documentElement && active !== previouslyFocused && !dialog?.contains(active)) return
+        previouslyFocused.focus({ preventScroll: true })
+      }
+      // Let the host's cancel/URL commit settle; never enable a control or
+      // change busy/run state merely to focus it. One frame covers a pending
+      // disabled→enabled commit, without waiting for a later running job.
+      queueMicrotask(() => {
+        if (previouslyFocused?.isConnected && previouslyFocused.matches(':disabled')) requestAnimationFrame(restoreFocus)
+        else restoreFocus()
+      })
     }
-  }, [onCancel])
+  }, [])
 
   const handleConfirm = () => {
     if (confirming.current) return
