@@ -2,34 +2,17 @@
 import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import test from 'node:test'
-import { createServer } from 'vite'
-import { chromium } from 'playwright'
+import { launchOfflineApp } from './offline-app.mjs'
 
 test('desktop/mobile drawer and Settings complete three-provider mock interpretation without storage', { timeout: 90000 }, async () => {
-  const vite = await createServer({ root: new URL('..', import.meta.url).pathname, server: { host: '127.0.0.1', port: 0 } })
-  await vite.listen()
-  const origin = `http://127.0.0.1:${vite.httpServer.address().port}`
-  const browser = await chromium.launch({ headless: true })
+  const app = await launchOfflineApp('byok')
   try {
-    for (const width of [1440, 390]) {
-      const context = await browser.newContext({ viewport: { width, height: 900 } })
-      await context.addCookies([
-        { name: 'trustforge_hermes_locale', value: 'en', url: origin },
-        { name: 'diandian_onboarding_done', value: '1', url: origin },
-      ])
+    for (const width of [1280, 390]) {
+      const origin = app.origin
       const calls = []
       let rejectNarrativeOnce = true
-      await context.route('**/*', async route => {
-        const request = route.request()
-        const url = new URL(request.url())
-        if (url.origin !== origin) return route.abort()
-        if (!url.pathname.startsWith('/api/')) return route.continue()
-        if (!url.pathname.startsWith('/api/byok/')) return route.fulfill({ status: 503, json: { error: { code: 'offline_mock' } } })
+      const handleByok = async (route, request, url) => {
         const action = url.pathname.split('/').at(-1)
-        if (action === 'providers') return route.fulfill({ json: { data: { enabled: true, providers: [
-          { id: 'deepseek', origin: 'https://api.deepseek.com' }, { id: 'openai', origin: 'https://api.openai.com' },
-          { id: 'openrouter', origin: 'https://openrouter.ai' },
-        ] } } })
         const body = request.postDataJSON()
         assert.equal(request.headers()['x-trustforge-provider-key'], 'synthetic-browser-canary-1234567890')
         assert.equal(JSON.stringify(body).includes('synthetic-browser-canary'), false)
@@ -42,9 +25,8 @@ test('desktop/mobile drawer and Settings complete three-provider mock interpreta
           provider: body.provider, requested_model: body.model, returned_model: body.model,
           text: '<script>Plain mock interpretation</script>', usage: null, usage_status: 'unknown', context_origin: 'general_question',
         } : { models: [{ id: 'mock-chat-model', label: 'mock-chat-model' }], model_access: 'not_tested' } } })
-      })
-      const page = await context.newPage()
-      page.setDefaultTimeout(7000)
+      }
+      await app.run('J01', { locale: 'en', width, height: width === 390 ? 844 : 800 }, async ({ page }) => {
       await page.goto(origin + '/?qa=1&reducedMotion=1')
       const entry = page.getByRole('button', { name: 'LLM interpretation', exact: true })
       if (width < 561) await page.locator('.hermes-rail-nav-trigger').click()
@@ -95,10 +77,9 @@ test('desktop/mobile drawer and Settings complete three-provider mock interpreta
       await page.getByRole('button', { name: /API/ }).click()
       await page.getByLabel('API key (page memory only)').waitFor()
       assert.equal(await page.getByLabel('API key (page memory only)').inputValue(), '')
-      await context.close()
+      }, Object.fromEntries(['models', 'test', 'narrative'].map(action => [`POST /api/byok/${action}`, handleByok])))
     }
   } finally {
-    await browser.close()
-    await vite.close()
+    await app.close()
   }
 })
