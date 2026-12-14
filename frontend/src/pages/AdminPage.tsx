@@ -482,7 +482,7 @@ export default function AdminPage() {
   // ── 閘門畫面 ────────────────────────────────────────────────────────
   if (!token || !config) {
     return (
-      <main className="mx-auto flex max-w-md flex-col gap-4 px-4 py-10 sm:px-6" style={{ background: 'radial-gradient(ellipse at 50% 0%,var(--color-tf-bg-hero) 0%,var(--color-tf-bg) 72%)', minHeight: 'calc(100vh - 57px)' }}>
+      <main className="tf-readable mx-auto flex max-w-md flex-col gap-4 px-4 py-10 sm:px-6" style={{ background: 'radial-gradient(ellipse at 50% 0%,var(--color-tf-bg-hero) 0%,var(--color-tf-bg) 72%)', minHeight: 'calc(100vh - 57px)' }}>
         <h1 className="text-lg font-semibold text-tf-text">{t('adminTitle')}</h1>
         <p className="text-sm text-tf-muted">
           {t('adminGateDescPre')}<code>TRUSTFORGE_ADMIN_TOKEN</code>{t('adminGateDescPost')}
@@ -507,11 +507,11 @@ export default function AdminPage() {
                 placeholder={t('adminTokenPlaceholder')}
                 aria-describedby={gateError ? 'tf-admin-gate-error' : undefined}
                 aria-invalid={gateError?.code === 'empty_token' || undefined}
-                className="min-w-0 flex-1 rounded-md border border-tf-border bg-tf-bg px-3 py-2 text-sm text-tf-text"
+                className="min-w-0 flex-1 rounded-md border border-tf-muted bg-tf-bg px-3 py-2 text-sm text-tf-text"
               />
               <button
                 type="button"
-                className={BTN_PLAIN}
+                className="tf-action tf-action-secondary"
                 aria-controls="tf-admin-token"
                 aria-pressed={showToken}
                 onClick={() => setShowToken((shown) => !shown)}
@@ -519,7 +519,7 @@ export default function AdminPage() {
                 {showToken ? t('adminHideToken') : t('adminShowToken')}
               </button>
             </div>
-            <button type="submit" className={BTN_PRIMARY} disabled={checking}>
+            <button type="submit" className="tf-action tf-action-primary" disabled={checking}>
               {t('adminEnterButton')}
             </button>
           </form>

@@ -310,26 +310,21 @@ export default function HermesLeftRail({
              三件事一起改：
                flexShrink: 0  不再讓 flex 壓縮輸入框（左軌本身 overflow-y:auto，
                               空間不夠就讓軌道滾，跟 N37 同一個處理原則）
-               minHeight: 74  rows=3 的實高（3×19.2 + padding 16 + border 2），
+               minHeight: 86  rows=3 的實高（3×22.4 + padding 16 + border 2），
                               明確給樓地板，不依賴 `rows` 這個會被 flex 蓋掉的值
                resize: 'vertical'  原本是 'none'，使用者連手動拉大都不行；
                               要寫長一點的任務描述時這是唯一的出路
-             字級 11.5→12.5：使用者在這裡打字，不是讀 telemetry。 */
-          style={{ width: '100%', resize: 'vertical', flexShrink: 0, minHeight: 74, background: 'var(--color-hermes-inset)', border: '1px solid var(--color-hermes-bd2)', borderRadius: 5, color: 'var(--color-hermes-tx)', fontFamily: 'var(--font-hermes-mono)', fontSize: 12.5, lineHeight: 1.6, padding: '8px 10px' }}
+             WP12：輸入正文 14px，使用既有 IBM Plex Sans。 */
+          style={{ width: '100%', resize: 'vertical', flexShrink: 0, minHeight: 86, background: 'var(--color-hermes-inset)', border: '1px solid var(--color-hermes-tx3)', borderRadius: 5, color: 'var(--color-hermes-tx)', fontFamily: 'var(--font-hermes-sans)', fontSize: 14, lineHeight: 1.6, padding: '8px 10px' }}
         />
 
         <button
-          className="hermes-task-submit"
+          className="hermes-task-submit tf-action tf-action-primary"
           type="button"
           onClick={onSubmit}
           disabled={disabled}
           aria-label={submitLabel}
           title={submitLabel}
-          style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--color-hermes-amber)', border: 'none', borderRadius: 6, color: '#1a1206', fontWeight: 700, fontSize: 13, lineHeight: 1.4, padding: '8px 12px', cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? .55 : 1, transition: 'filter .15s, transform .08s' }}
-          onMouseEnter={(e) => (e.currentTarget.style.filter = 'brightness(1.12)')}
-          onMouseLeave={(e) => (e.currentTarget.style.filter = 'none')}
-          onMouseDown={(e) => (e.currentTarget.style.transform = 'scale(.96)')}
-          onMouseUp={(e) => (e.currentTarget.style.transform = 'none')}
         >
           {submitLabel}
         </button>
@@ -354,14 +349,14 @@ export default function HermesLeftRail({
             <summary style={{ fontSize: 9, letterSpacing: 1, color: 'var(--color-hermes-cyan)', cursor: 'pointer', minHeight: 24, display: 'flex', alignItems: 'center' }}>
               {t('similarQuestions')}
             </summary>
-            <div role="note" style={{ fontSize: 9.5, lineHeight: 1.35, color: 'var(--color-hermes-amber)', margin: '5px 0' }}>
+            <div role="note" style={{ fontSize: 14, lineHeight: 1.6, color: 'var(--color-hermes-amber)', margin: '5px 0' }}>
               {t('historyDisclaimer')}
             </div>
 
             <div style={{ maxHeight: 108, overflowY: 'auto' }}>
             {questionContext.matches.length ? questionContext.matches.slice(0, 3).map((match) => (
               <button key={match.question_id} type="button" onClick={() => onRecallQuestion?.(match.question)} title={match.answer ?? '尚無完成快照'}
-                style={{ width: '100%', textAlign: 'left', background: 'transparent', border: 0, borderBottom: '1px solid var(--color-hermes-bd)', color: 'var(--color-hermes-tx2)', font: 'inherit', fontSize: 11, lineHeight: 1.4, padding: '7px 2px', minHeight: 24, cursor: 'pointer' }}>
+                style={{ width: '100%', textAlign: 'left', background: 'transparent', border: 0, borderBottom: '1px solid var(--color-hermes-bd)', color: 'var(--color-hermes-tx2)', fontFamily: 'var(--font-hermes-sans)', fontSize: 14, lineHeight: 1.6, padding: '7px 2px', minHeight: 24, cursor: 'pointer' }}>
                 <b style={{ color: 'var(--color-hermes-amber)' }}>{Math.round(match.similarity * 100)}%</b> · {match.coin}/{modeLabel(match.mode, t)} · {match.question}
               </button>
             )) : (
@@ -424,7 +419,7 @@ export default function HermesLeftRail({
                       border: `1px solid ${b.latest ? 'var(--color-hermes-amber)' : mine ? 'var(--color-hermes-bd2)' : 'var(--color-hermes-bd)'}`,
                       borderRadius: mine ? '8px 8px 2px 8px' : '2px 8px 8px 8px',
                       padding: '9px 11px',
-                      fontSize: 12.5,
+                      fontSize: 14,
                       lineHeight: 1.6,
                       color: mine ? 'var(--color-hermes-tx2)' : 'var(--color-hermes-tx)',
                       overflowWrap: 'anywhere',

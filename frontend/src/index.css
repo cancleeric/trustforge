@@ -64,7 +64,7 @@
   --color-tf-bg-hero: #0d1117;
 
   --font-sans:
-    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    'IBM Plex Sans', system-ui, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, Consolas, monospace;
 }
 
@@ -114,7 +114,7 @@ body {
 
 /* focus ring：鍵盤可達性，對比度符合 WCAG AA（見 UX Round1 稽核要求）。 */
 :focus-visible {
-  outline: 2px solid var(--color-tf-accent);
+  outline: 2px solid var(--color-tf-link);
   outline-offset: 2px;
 }
 
@@ -164,3 +164,65 @@ html[data-tf-beginner="1"] .tf-glossary > button { text-decoration: underline do
   animation-iteration-count: 1 !important;
   transition-duration: 0.001ms !important;
 }
+
+/* WP12: shared reading and action roles; state remains owned by native controls. */
+.tf-readable {
+  min-width: 0;
+  font: 14px/1.6 var(--font-hermes-sans);
+  overflow-wrap: anywhere;
+}
+:root .tf-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--color-tf-muted);
+  border-radius: 6px;
+  font: 600 14px/1.5 var(--font-hermes-sans);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+  cursor: pointer;
+}
+:root .tf-action.tf-action-primary {
+  background: var(--color-hermes-cyan);
+  color: var(--color-hermes-bg);
+  border-color: var(--color-hermes-cyan);
+  font-weight: 700;
+}
+:root .tf-action.tf-action-secondary {
+  background: var(--color-tf-well);
+  color: var(--color-tf-text);
+}
+:root .tf-action.tf-action-danger {
+  background: var(--color-tf-well);
+  color: var(--color-tf-bad);
+  border-color: var(--color-tf-bad);
+}
+:root .tf-action:hover:not(:disabled) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+:root .tf-action:focus-visible {
+  outline: 2px solid var(--color-tf-link);
+  outline-offset: 3px;
+}
+:root .tf-action:disabled {
+  background: var(--color-tf-well);
+  color: var(--color-tf-muted);
+  border-color: var(--color-tf-muted);
+  border-style: dashed;
+  opacity: 1;
+  cursor: not-allowed;
+}
+/* Native and manual low-motion preferences also stop smooth scrolling. */
+@media (prefers-reduced-motion: reduce) {
+  html, *, *::before, *::after { scroll-behavior: auto !important; }
+}
+:root[data-reduced-motion],
+:root[data-reduced-motion] *,
+:root[data-reduced-motion] *::before,
+:root[data-reduced-motion] *::after { scroll-behavior: auto !important; }

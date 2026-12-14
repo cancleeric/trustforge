@@ -18,7 +18,7 @@ export default function ScoreContext({ score, generatedAt, coin, showScore = fal
   const tier = known ? tierOf(score) : null
   const time = generatedAt && hasValidReportTime(generatedAt) ? generatedAt : t('homeReportTimeUnknown')
   return (
-    <div className={`text-xs text-tf-muted ${className}`} data-testid="score-context">
+    <div className={`tf-readable text-tf-muted ${className}`} data-testid="score-context">
       {showScore && <p>{t('trustScore')}: {known ? score : '—'} / 100</p>}
       <p>{t('scoreBandCurrent')}: {tier === null ? t('homeReportTimeUnknown') : tier === 'healthy' ? t('highTrust') : tier === 'moderate' ? t('moderateTrust') : t('lowTrust')}</p>
       <p>{t('scoreBands')}</p>

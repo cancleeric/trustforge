@@ -83,17 +83,17 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
       <p>{BYOK_PROVIDERS.find(p => p.id === provider)?.origin}</p>
       <label>{m.key}<input type="password" value={key} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={4096}
         onChange={e => { cancel(); setKey(e.target.value); setModels([]); setModel(''); setConsent(false); setResult(null); setStatus(e.target.value && !/^[!-~]{1,4096}$/.test(e.target.value) ? 'invalid_request' : '') }} /></label>
-      <button type="button" disabled={busy || !keyValid} onClick={() => void run('models')}>{m.discover}</button>
+      <button type="button" className="tf-action tf-action-secondary" disabled={busy || !keyValid} onClick={() => void run('models')}>{m.discover}</button>
       <label>{m.model}<select aria-label={m.model} value={model} disabled={!models.length} onChange={e => { cancel(); setModel(e.target.value); setConsent(false); setResult(null); setStatus('') }}>
         <option value="">{m.choose}</option>{models.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
       </select></label>
-      <button type="button" disabled={busy || !keyValid || !model} onClick={() => void run('test')}>{m.test}</button>
+      <button type="button" className="tf-action tf-action-secondary" disabled={busy || !keyValid || !model} onClick={() => void run('test')}>{m.test}</button>
       <label>{m.question}<textarea value={question} maxLength={2000} onChange={e => { cancel(); setResult(null); setQuestion(e.target.value); setConsent(false) }} /></label>
       {evidence ? <label className="byok-check"><input type="checkbox" checked={includeEvidence} disabled={busy} onChange={e => { setIncludeEvidence(e.target.checked); setConsent(false) }} />{m.evidence}</label> : <p>{m.noEvidence}</p>}
       <label className="byok-check"><input type="checkbox" checked={consent} disabled={busy} onChange={e => setConsent(e.target.checked)} />{m.consent}</label>
-      <button type="button" disabled={busy || !keyValid || !model || !question.trim() || !consent} onClick={() => void run('narrative')}>{m.send}</button>
-      {busy && <button type="button" onClick={() => { cancel(); setConsent(false); setStatus('provider_timeout_unknown') }}>{m.cancel}</button>}
-      <button type="button" onClick={clear}>{m.clear}</button>
+      <button type="button" className="tf-action tf-action-primary" disabled={busy || !keyValid || !model || !question.trim() || !consent} onClick={() => void run('narrative')}>{m.send}</button>
+      {busy && <button type="button" className="tf-action tf-action-secondary" onClick={() => { cancel(); setConsent(false); setStatus('provider_timeout_unknown') }}>{m.cancel}</button>}
+      <button type="button" className="tf-action tf-action-danger" onClick={clear}>{m.clear}</button>
       <p role="status" aria-live="polite">{busy ? m.loading : message}</p>
       <p>{m.warning}</p>
       {result && <article className="byok-result"><h3>{m.result}</h3>
@@ -112,6 +112,6 @@ export function ByokDialog({ onClose, evidence }: { onClose: () => void; evidenc
   useEffect(() => { const dialog = ref.current; if (dialog && !dialog.open) dialog.showModal() }, [])
   const close = () => { ref.current?.close(); onClose() }
   return <dialog ref={ref} className="byok-dialog" aria-label={m.title} onCancel={event => { event.preventDefault(); close() }} onClose={onClose}>
-    <button type="button" onClick={close} autoFocus>{m.close}</button><ByokPanel evidence={evidence} />
+    <button type="button" className="tf-action tf-action-secondary" onClick={close} autoFocus>{m.close}</button><ByokPanel evidence={evidence} />
   </dialog>
 }

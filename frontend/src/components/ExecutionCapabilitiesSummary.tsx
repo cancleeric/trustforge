@@ -15,7 +15,7 @@ export default function ExecutionCapabilitiesSummary({ value, execution, scope =
     ['extraction', copy.extraction], ['stance', copy.stance], ['narration', copy.narration],
   ] as const
   return (
-    <section aria-labelledby={headingId} className="min-w-0 rounded-lg border border-tf-border bg-tf-card p-4 text-sm text-tf-text2" data-testid="execution-capabilities-summary">
+    <section aria-labelledby={headingId} className="tf-readable min-w-0 rounded-lg border border-tf-border bg-tf-card p-4 text-sm text-tf-text2" data-testid="execution-capabilities-summary">
       <h3 id={headingId} className="font-semibold text-tf-text">{copy.title}</h3>
       <p className="mt-1">{copy.intro}</p>
       <dl className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
