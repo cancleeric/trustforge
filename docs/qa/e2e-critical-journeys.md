@@ -36,3 +36,20 @@ Each suite has a private prebundle directory inside its own `out/e2e/<run>/` art
 `negative-control.test.mjs` expects three deliberate failures: unknown API must fail the allowlist, a request intentionally bypassing browser interception must be denied by the test listener, and a changed cell fixture must fail the ordinary visible-count assertion. Each control verifies the specific assertion error; an unexpected green or unrelated error fails the control. The ledger labels these expected rejections separately from positive journeys.
 
 Historical failures and the baseline remain in the author evidence; they must not be overwritten by a later successful run. The immutable author evidence retains the diagnostic program bytes and hashes for the original 9fd focus and development-session reproductions and the existing compiled local artifact counterexample. Those forensic snapshots are outside the normal test glob; they did not build or contact a production service.
+
+## Review-A sub-obligations (same #57 scope)
+
+The original d0d2046 receipt remains immutable: its 60 passing Node tests establish the earlier bounded contracts, not every audit sub-obligation. The supplement adds explicit assertions below. Execution status belongs to the new exact-SHA receipt; the table is an assertion inventory and does not predeclare a pass or whole-product percentage.
+
+| ID | Added executable obligation | Representative selection |
+| --- | --- | --- |
+| J02 | Space opens real mobile menus, Tab enters only when expanded, Escape closes and restores trigger, collapsed links/buttons cannot take keyboard or programmatic focus. | Home and standalone Header menus, existing two mobile locales. |
+| J03 | Confirm→Tab wraps to Cancel and Shift+Tab wraps to Confirm; cancelled clean history returns with no dialog/q/formal write. | Existing viewport/locale journeys; synchronization observes actual dialog initial focus. |
+| J05 | Completed report clears loading, re-enables submit and retains the exact original limits list through real disclosure/risk-tab interaction. | Existing accepted→queued→running→partial report case. |
+| J07 | Mode and question mismatch each fail closed in addition to the existing coin mismatch. | New variants only at English desktop; no all-axis Cartesian expansion. |
+| J08 | Show's aria-controls/type/pressed state, visible credential disappearing on successful submit and masked again after Lock, console contains no synthetic credential canary. | Existing admin journey; failures separately assert masking. |
+| J09 | Every tested neutral failure remains masked; a second request appears only after explicit manual submission, and remains unpersisted. | Existing failure cases, browser virtual clock for timeout. |
+| J10 | Requested Bedrock is labelled as request, call details explicitly disclaim adoption/success/score updates, conservative unknown does not become positive, raw score and exact limits remain unchanged. | Existing projection cases plus one English-desktop called-but-adoption-unverified fixture. |
+| J12 | System no-preference and reduce each reach real Home, match the real media/HTML preference and CSS transition, and retain functional menu/helper keyboard behavior. | English mobile pair on normal Home URL without qa/reducedMotion query flags. |
+
+These are synthetic application/browser contracts. Remaining external limits still include BYOK zh-TW and the complete Settings-generation path, real provider/key/usage, native IME/physical devices, all browser engines, full-site WCAG/zoom and production/backend provenance. Invocation does not establish adoption. A cancelled old poll can be aborted before delivery; that path proves the observable new result remains intact, not that an aborted response was accepted by the browser.

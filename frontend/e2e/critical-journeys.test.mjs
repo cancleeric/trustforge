@@ -27,6 +27,30 @@ async function follow(page, path) {
   if (!await link.isVisible()) await page.locator('.app-header-nav-trigger').click()
   await link.click()
 }
+async function mobileMenuKeyboard(page, triggerSelector, menuSelector) {
+  const trigger = page.locator(triggerSelector), menu = page.locator(menuSelector)
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+  await trigger.focus()
+  await page.keyboard.press('Tab')
+  assert.equal(await menu.evaluate(e => e.contains(document.activeElement)), false, 'collapsed navigation is absent from the Tab order')
+  await trigger.focus()
+  await page.keyboard.press('Space')
+  await page.waitForFunction(e => e.getAttribute('aria-expanded') === 'true', await trigger.elementHandle())
+  await page.keyboard.press('Tab')
+  assert.equal(await menu.evaluate(e => e.contains(document.activeElement)), true, 'keyboard enters the expanded navigation')
+  await page.keyboard.press('Escape')
+  await focused(trigger)
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+  assert.equal(await menu.isVisible(), false)
+  await menu.locator('a,button').first().evaluate(e => e.focus())
+  await focused(trigger)
+}
+async function reportLimits(page, data) {
+  await page.locator('#technical-analysis > summary').click()
+  await page.locator('#technical-analysis [role="tab"]').nth(2).click()
+  await page.locator('#known-limits').waitFor()
+  assert.deepEqual(await page.locator('#known-limits li').allTextContents(), data.report.limits)
+}
 const formal = page => page.getByRole('dialog')
 async function dialogReady(page, c) {
   await formal(page).waitFor()
@@ -50,6 +74,7 @@ for (const v of variants) {
       await page.goto(url(origin, '/home'))
       await page.waitForURL(origin + '/')
       await home(page, origin)
+      if (v.width < 560) await mobileMenuKeyboard(page, '.hermes-rail-nav-trigger', '#home-navigation')
       for (const [module, name] of [['analyze', v.locale === 'en' ? 'ANALYZE' : '分析'], ['compare', v.locale === 'en' ? 'Two-coin comparison' : '雙幣比較']]) {
         const action = page.locator(`#home-navigation button[aria-describedby$="description-${module}"]`)
         assert.equal(await action.innerText(), name)
@@ -75,6 +100,7 @@ for (const v of variants) {
       assert.equal(new URL(page.url()).searchParams.get('coin'), 'ETH')
       assert.equal(new URL(page.url()).searchParams.get('days'), '7')
       assert.equal(await page.locator('a[aria-current="page"][href="/history"]').count(), 1)
+      if (v.width < 560) await mobileMenuKeyboard(page, '.app-header-nav-trigger', '#app-header-navigation')
       assert.deepEqual(posts(calls), [])
     })
   })
@@ -92,6 +118,10 @@ for (const v of variants) {
       assert.equal(await formal(page).count(), 0, 'composition Enter does not submit')
       await page.getByRole('button', { name: c.submit, exact: true }).click()
       await dialogReady(page, c)
+      await page.keyboard.press('Tab')
+      await focused(formal(page).getByRole('button', { name: c.cancel, exact: true }))
+      await page.keyboard.press('Shift+Tab')
+      await focused(formal(page).getByRole('button', { name: c.confirm, exact: true }))
       assert.deepEqual(posts(calls), [])
       await page.keyboard.press('Escape')
       await formal(page).waitFor({ state: 'detached' })
@@ -126,6 +156,10 @@ for (const v of variants) {
       }
       await page.reload()
       await page.locator('.hermes-dashboard').waitFor()
+      await page.goBack()
+      await page.waitForURL(origin + '/?qa=1&reducedMotion=1')
+      await page.locator('.hermes-dashboard').waitFor()
+      assert.equal(new URL(page.url()).searchParams.has('q'), false)
       assert.equal(await formal(page).count(), 0)
       assert.deepEqual(posts(calls), [], 'cancel/reload never creates a formal job')
     })
@@ -187,6 +221,9 @@ for (const v of variants) {
       gate.release()
       await page.getByText(data.report.market_judgment, { exact: true }).waitFor()
       await page.getByText(/Partial|部分|降級/).first().waitFor()
+      await page.locator('.tf-loading-state').waitFor({ state: 'detached' })
+      assert.equal(await page.locator('form button[type="submit"]').isEnabled(), true)
+      await reportLimits(page, data)
       assert.equal(posts(calls).length, 1)
     }, {
       'POST /api/analysis-question': route => route.fulfill({ json: receipt('e2e-job-1', v.locale) }),
@@ -241,8 +278,9 @@ for (const v of variants) {
   })
 
   test(`J07 existing job reconnect and mismatched job fail closed ${label}`, { timeout: 30000 }, async () => {
-    for (const mismatch of [false, true]) {
-      await app.run(mismatch ? 'J07-mismatch' : 'J07', v, async ({ page, origin, calls }) => {
+    for (const kind of ['matching', 'coin', ...(v.locale === 'en' && v.width === 1280 ? ['mode', 'question'] : [])]) {
+      const mismatch = kind !== 'matching'
+      await app.run(mismatch ? `J07-mismatch-${kind}` : 'J07', v, async ({ page, origin, calls }) => {
         await page.goto(url(origin, `/analyze?coin=BTC&mode=risk&q=${encodeURIComponent(q)}&job=e2e-job-1`))
         if (mismatch) await page.getByText('analysis_job_mismatch', { exact: true }).waitFor()
         else {
@@ -254,7 +292,7 @@ for (const v of variants) {
         assert.deepEqual(posts(calls), [])
       }, { 'GET /api/analysis-job': route => route.fulfill({ json: {
         ...job('completed', q, report('reconnect')),
-        data: { ...job('completed', q, report('reconnect')).data, coin: mismatch ? 'ETH' : 'BTC' },
+        data: { ...job('completed', q, report('reconnect')).data, coin: kind === 'coin' ? 'ETH' : 'BTC', mode: kind === 'mode' ? 'sentiment' : 'risk', question: kind === 'question' ? `${q} different` : q },
       } }) })
     }
   })
@@ -297,15 +335,21 @@ for (const v of variants) {
   test(`J08 admin draft masking, session reuse and lock ${label}`, { timeout: 30000 }, async () => {
     const marker = 'synthetic-admin-123456'
     await app.run('J08', v, async ({ page, origin, calls, context }) => {
+      const consoleMessages = []
+      page.on('console', message => consoleMessages.push(message.text()))
       await page.goto(url(origin, '/admin'))
       const input = page.getByLabel(c.admin, { exact: true })
       await page.getByRole('button', { name: c.enter, exact: true }).click()
       assert.equal(calls.filter(x => x.path === '/api/admin/config').length, 0)
       await input.fill(`  ${marker}  `)
       assert.equal(await input.getAttribute('type'), 'password')
+      const showControl = page.locator('button[aria-controls="tf-admin-token"]')
+      assert.equal(await showControl.getAttribute('aria-pressed'), 'false')
+      assert.equal(await showControl.getAttribute('type'), 'button')
       await page.getByRole('button', { name: c.show, exact: true }).focus()
       await page.keyboard.press('Space')
       assert.equal(await input.getAttribute('type'), 'text')
+      assert.equal(await showControl.getAttribute('aria-pressed'), 'true')
       assert.equal(calls.filter(x => x.path === '/api/admin/config').length, 0, 'keyboard Show never submits')
       await follow(page, '/settings')
       await page.waitForURL('**/settings')
@@ -316,8 +360,12 @@ for (const v of variants) {
       assert.equal(await input.inputValue(), '', 'unsubmitted draft does not survive leaving the page')
       assert.equal(await input.getAttribute('type'), 'password')
       await input.fill(`  ${marker}  `)
+      await showControl.click()
+      assert.equal(await input.getAttribute('type'), 'text')
       await page.getByRole('button', { name: c.enter, exact: true }).click()
       await page.getByRole('button', { name: c.lock, exact: true }).waitFor()
+      assert.equal(await input.count(), 0, 'successful submit replaces the credential field; no visible token remains')
+      assert.equal((await page.locator('body').innerText()).includes(marker), false)
       const policies = await page.evaluate(() => window.__trustforgeE2ERequestPolicies.filter(x => x.path === '/api/admin/config'))
       assert.deepEqual(policies.map(x => [x.method, x.cache]), [['GET', 'no-store']])
       assert.equal(await page.evaluate(() => sessionStorage.getItem('tf-admin-token')), marker)
@@ -327,6 +375,7 @@ for (const v of variants) {
       assert.equal(await input.inputValue(), '')
       assert.equal(await input.getAttribute('type'), 'password')
       assert.equal(await page.evaluate(() => sessionStorage.getItem('tf-admin-token')), null)
+      assert.equal(await showControl.getAttribute('aria-pressed'), 'false')
       assert.deepEqual(posts(calls), [])
       const other = await context.newPage(); await other.goto(origin + '/admin')
       assert.equal(await other.getByLabel(c.admin, { exact: true }).inputValue(), '')
@@ -335,6 +384,7 @@ for (const v of variants) {
       await page.getByRole('button', { name: c.lock, exact: true }).waitFor()
       await page.reload()
       await page.getByRole('button', { name: c.lock, exact: true }).waitFor()
+      assert.equal(consoleMessages.some(text => text.includes(marker)), false, 'credential canary is absent from browser console')
     }, {
       'GET /api/admin/config': (route, request) => {
         assert.equal(request.headers()['x-admin-token'], marker)
@@ -392,6 +442,8 @@ for (const v of variants) {
         await page.clock.install()
         await page.goto(origin + '/admin')
         await page.getByLabel(c.admin, { exact: true }).fill('synthetic-admin-123456')
+        await page.getByRole('button', { name: c.show, exact: true }).click()
+        assert.equal(await page.getByLabel(c.admin, { exact: true }).getAttribute('type'), 'text')
         await page.getByRole('button', { name: c.enter, exact: true }).click()
         if (http === 'timeout') {
           await seen.promise
@@ -402,6 +454,17 @@ for (const v of variants) {
         assert.equal(calls.filter(x => x.path === '/api/admin/config').length, 1)
         assert.equal(await page.evaluate(() => sessionStorage.getItem('tf-admin-token')), null)
         assert.equal((await page.locator('body').innerText()).includes('Raw backend detail'), false)
+        assert.equal(await page.getByLabel(c.admin, { exact: true }).getAttribute('type'), 'password')
+        assert.equal(await page.locator('button[aria-controls="tf-admin-token"]').getAttribute('aria-pressed'), 'false')
+        const manualRead = page.waitForRequest(request => new URL(request.url()).pathname === '/api/admin/config')
+        await page.getByRole('button', { name: c.enter, exact: true }).click()
+        await manualRead
+        if (http === 'timeout') await page.clock.fastForward(10001)
+        await page.getByText(message).waitFor()
+        await page.clock.fastForward(20000)
+        assert.equal(calls.filter(x => x.path === '/api/admin/config').length, 2, 'only explicit manual retry creates the second read')
+        assert.equal(await page.evaluate(() => sessionStorage.getItem('tf-admin-token')), null)
+        assert.equal(await page.getByLabel(c.admin, { exact: true }).getAttribute('type'), 'password')
       }, { 'GET /api/admin/config': route => {
         seen.release()
         if (http === 'network') return route.abort('connectionrefused')
@@ -413,13 +476,14 @@ for (const v of variants) {
   })
 
   test(`J10 same-run capability projection fails closed ${label}`, { timeout: 30000 }, async () => {
-    for (const kind of ['positive', 'current-unknown', 'legacy', 'mismatch', 'bad-version', 'bad-enum']) {
+    for (const kind of ['positive', 'current-unknown', 'legacy', 'mismatch', 'bad-version', 'bad-enum', ...(v.locale === 'en' && v.width === 1280 ? ['called-unverified'] : [])]) {
       const data = report(`capability-${kind}`)
       if (kind === 'current-unknown') {
         data.execution_capabilities.reason_codes = ['result_adoption_unverified']
         data.execution_capabilities.data.status = 'unknown'
         for (const step of ['extraction', 'stance', 'narration']) data.execution_capabilities[step] = { status: 'unknown', model_invoked: null }
       }
+      if (kind === 'called-unverified') data.execution_capabilities.reason_codes = ['result_adoption_unverified']
       if (kind === 'bad-version') data.execution_capabilities.schema_version = 2
       if (kind === 'bad-enum') data.execution_capabilities.data.status = 'unverified-positive'
       if (kind === 'legacy') delete data.execution_capabilities
@@ -433,6 +497,17 @@ for (const v of variants) {
           assert.match(values.join('|'), /Cache|快取/)
           assert.match(values.join('|'), /Rule-based|規則/)
         } else assert.deepEqual(values, Array(4).fill(v.locale === 'en' ? 'Unknown' : '未知'), 'all four capabilities must be unknown')
+        if (['positive', 'current-unknown', 'called-unverified'].includes(kind)) {
+          await cap.getByText(v.locale === 'en' ? 'Requested at submission (not actual execution)' : '送出時的請求（不代表實際執行）', { exact: true }).waitFor()
+          assert.match(await cap.innerText(), /Bedrock/)
+          await cap.locator('details > summary').click()
+          await cap.getByText(v.locale === 'en' ? 'An observed call does not establish adoption, success, or an updated trust score.' : '觀察到呼叫不代表結果已採用或成功，也不代表信任分數已更新。', { exact: true }).waitFor()
+          assert.match(await cap.locator('li').nth(2).innerText(), kind === 'positive' ? /Model call recorded|記錄到模型呼叫/ : /Model-call status unknown|呼叫情況未知/)
+          if (kind !== 'positive') assert.equal(await cap.getByTestId('capability-narration').innerText(), v.locale === 'en' ? 'Unknown' : '未知')
+        }
+        const score = page.locator('section[aria-labelledby="executive-summary-title"]').getByTestId('score-context')
+        assert.match(await score.locator('p').first().innerText(), new RegExp(`${Math.round(data.report.confidence * 100)}\\s*/\\s*100`))
+        await reportLimits(page, data)
         assert.deepEqual(posts(calls), [])
       }, { 'GET /api/analysis-job': route => route.fulfill({ json: job('completed', q, data) }) })
     }
@@ -526,3 +601,24 @@ for (const v of variants) {
     })
   })
 }
+
+
+test('J12 system motion preferences preserve real navigation and helper interaction', { timeout: 30000 }, async () => {
+  for (const motion of ['no-preference', 'reduce']) {
+    await app.run(`J12-motion-${motion}`, { locale: 'en', width: 390, height: 844, motion }, async ({ page, origin, calls }) => {
+      await page.goto(origin + '/')
+      await page.locator('.source-freshness-summary dl').waitFor()
+      assert.equal(await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches), motion === 'reduce')
+      assert.equal(await page.locator('html').getAttribute('data-reduced-motion') !== null, motion === 'reduce')
+      assert.equal(await page.locator('.hermes-boot-layer').first().evaluate(e => getComputedStyle(e).transitionDuration), motion === 'reduce' ? '0s' : '0.5s')
+      await mobileMenuKeyboard(page, '.hermes-rail-nav-trigger', '#home-navigation')
+      const helper = page.getByRole('button', { name: '點點助手', exact: true })
+      await helper.click()
+      await page.getByRole('dialog', { name: '點點導覽' }).waitFor()
+      await page.keyboard.press('Escape')
+      await page.getByRole('dialog').waitFor({ state: 'detached' })
+      await focused(helper)
+      assert.deepEqual(posts(calls), [])
+    })
+  }
+})

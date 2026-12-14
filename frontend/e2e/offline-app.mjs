@@ -107,7 +107,7 @@ export async function launchOfflineApp(suiteName = 'critical-journeys', { dist =
   return {
     origin,
     async run(id, variant, body, handlers = {}) {
-      const context = await browser.newContext({ viewport: variant, reducedMotion: 'reduce', serviceWorkers: 'block' })
+      const context = await browser.newContext({ viewport: { width: variant.width, height: variant.height }, reducedMotion: variant.motion || 'reduce', serviceWorkers: 'block' })
       const calls = [], unexpected = [], blockedExternal = [], blockedWebSockets = [], pageErrors = [], fixtureErrors = []
       await context.addInitScript(() => {
         const nativeFetch = window.fetch
