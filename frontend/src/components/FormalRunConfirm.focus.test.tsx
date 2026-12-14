@@ -10,6 +10,45 @@ beforeEach(() => { document.cookie = 'trustforge_hermes_locale=zh-TW; path=/' })
 afterEach(() => vi.restoreAllMocks())
 
 describe('FormalRunConfirm original opener lifecycle', () => {
+  it.each(['absent', 'undefined', 'null'] as const)('StrictMode caches the legal optional fallback=%s through cancel and unmount', async (fallback) => {
+    const cancel = vi.fn()
+    const confirm = vi.fn()
+    const targetProps = fallback === 'absent' ? {} : { returnFocusTarget: fallback === 'null' ? null : undefined }
+    function Host({ allowDialog }: { allowDialog: boolean }) {
+      const [open, setOpen] = useState(false)
+      return <><button onClick={() => setOpen(true)}>fallback opener</button>
+        {open && allowDialog && <FormalRunConfirmDialog coin="BTC" mode="risk" question="Synthetic fallback fixture"
+          {...targetProps} onConfirm={confirm} onCancel={() => { cancel(); setOpen(false) }} />}</>
+    }
+    const tree = (allow: boolean) => <StrictMode><HermesI18nProvider><Host allowDialog={allow} /></HermesI18nProvider></StrictMode>
+    const view = render(tree(true))
+    const opener = screen.getByRole('button', { name: 'fallback opener' })
+    opener.focus()
+    fireEvent.click(opener)
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByRole('button', { name: '確認執行' })).toHaveFocus()
+    expect(cancel).not.toHaveBeenCalled()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(opener).toHaveFocus())
+    expect(opener.isConnected).toBe(true)
+    expect(opener).toBeEnabled()
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(confirm).not.toHaveBeenCalled()
+    // A real dialog unmount without a cancel callback also preserves the same
+    // still-connected opener, rather than a Confirm node captured by replay.
+    fireEvent.click(opener)
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByRole('button', { name: '確認執行' })).toHaveFocus()
+    view.rerender(tree(false))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(opener).toHaveFocus())
+    expect(opener.isConnected).toBe(true)
+    expect(opener).toBeEnabled()
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(confirm).not.toHaveBeenCalled()
+  })
+
   it.each([false, true])('StrictMode keeps focus in the open dialog when stale cleanup used RAF=%s', async (disableInitially) => {
     const cancel = vi.fn()
     const confirm = vi.fn()

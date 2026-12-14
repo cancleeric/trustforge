@@ -17,7 +17,9 @@ export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCanc
     const generation = ++focusGenerationRef.current
     // The host remembers its actual opener before its loading/disabled commit.
     // Capture once: callback rerenders must not replace that node with Confirm.
-    const previouslyFocused = openerRef.current ?? document.activeElement as HTMLElement | null
+    // Persist the fallback too, so replay cannot recapture Confirm itself.
+    openerRef.current ??= document.activeElement as HTMLElement | null
+    const previouslyFocused = openerRef.current
     const dialog = dialogRef.current
     confirmRef.current?.focus()
     const handleKeyDown = (e: KeyboardEvent) => {
