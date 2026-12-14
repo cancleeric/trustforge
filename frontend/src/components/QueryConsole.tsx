@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type RefObject } from 'react'
 import { Link } from 'react-router-dom'
 import CoinSelect from './CoinSelect'
 import { useHermesI18n } from '../hermes/hermesI18n'
@@ -27,6 +27,7 @@ interface Props {
   onSubmit: (values: QueryValues) => void
   disabled?: boolean
   random?: RandomSource
+  focusRefs?: { question: RefObject<HTMLTextAreaElement | null>; submit: RefObject<HTMLButtonElement | null> }
 }
 
 // 單幣分析的預設問題文字——跟 `AnalyzePage.tsx::paramsFromSearch` 是同一份
@@ -37,7 +38,7 @@ function defaultAnalyzeQuery(coin: string): string {
   return `分析${coin}近期市場狀況，整合多源資料`
 }
 
-export default function QueryConsole({ initial, onSubmit, disabled = false, random = Math.random }: Props) {
+export default function QueryConsole({ initial, onSubmit, disabled = false, random = Math.random, focusRefs }: Props) {
   const { t } = useHermesI18n()
   const [coin, setCoin] = useState(initial.coin)
   const [type, setType] = useState(initial.type)
@@ -150,6 +151,7 @@ export default function QueryConsole({ initial, onSubmit, disabled = false, rand
           {t('competitionQuestionPickerHint')}
         </span>
         <textarea
+          ref={focusRefs?.question}
           id="qc-q"
           value={q}
           onChange={(e) => {
@@ -161,6 +163,7 @@ export default function QueryConsole({ initial, onSubmit, disabled = false, rand
         />
       </div>
       <button
+        ref={focusRefs?.submit}
         type="submit"
         disabled={disabled}
         className="rounded-[8px] px-5 py-[13px] text-[13px] font-bold tracking-[0.06em] text-tf-bg hover:opacity-90"

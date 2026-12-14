@@ -1,13 +1,15 @@
 import { useEffect, useId, useRef, type CSSProperties } from 'react'
 import { modeLabel, useHermesI18n } from '../hermes/hermesI18n'
 
-export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCancel, returnFocusTarget }: { coin: string; mode: string; question: string; onConfirm: () => void; onCancel: () => void; returnFocusTarget?: HTMLElement | null }) {
+export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCancel, returnFocusTarget, returnFocusFallback }: { coin: string; mode: string; question: string; onConfirm: () => void; onCancel: () => void; returnFocusTarget?: HTMLElement | null; returnFocusFallback?: () => HTMLElement | null }) {
   const { t } = useHermesI18n()
   const dialogRef = useRef<HTMLDivElement>(null)
   const confirmRef = useRef<HTMLButtonElement>(null)
   const confirming = useRef(false)
   const costHintId = useId()
   const openerRef = useRef(returnFocusTarget)
+  const fallbackRef = useRef(returnFocusFallback)
+  fallbackRef.current = returnFocusFallback
   const focusGenerationRef = useRef(0)
   const cancelRef = useRef(onCancel)
   cancelRef.current = onCancel
@@ -37,11 +39,24 @@ export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCanc
         first.focus()
       }
     }
+    const visible = (target: HTMLElement | null | undefined) => {
+      if (!target?.isConnected) return false
+      for (let node: HTMLElement | null = target; node; node = node.parentElement) {
+        const style = getComputedStyle(node)
+        if (node.hidden || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false
+      }
+      return true
+    }
+    // A responsive host can keep the old opener connected but hidden. Only
+    // that host may supply the current equivalent control through an explicit ref.
+    const target = () => visible(previouslyFocused) ? previouslyFocused : fallbackRef.current?.()
     const restoreFocus = () => {
-      if (focusGenerationRef.current !== generation || !previouslyFocused?.isConnected || previouslyFocused.matches(':disabled') || previouslyFocused.closest('[inert]')) return
+      if (focusGenerationRef.current !== generation) return
+      const current = target()
+      if (!visible(current) || !current || current.matches(':disabled') || current.closest('[inert]')) return
       const active = document.activeElement
       if (active !== document.body && active !== document.documentElement && active !== previouslyFocused && !dialog?.contains(active)) return
-      previouslyFocused.focus({ preventScroll: true })
+      current.focus({ preventScroll: true })
     }
     document.addEventListener('keydown', handleKeyDown)
     return () => {
@@ -50,7 +65,7 @@ export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCanc
       // change busy/run state merely to focus it. One frame covers a pending
       // disabled→enabled commit, without waiting for a later running job.
       queueMicrotask(() => {
-        if (previouslyFocused?.isConnected && previouslyFocused.matches(':disabled')) requestAnimationFrame(restoreFocus)
+        if (target()?.matches(':disabled')) requestAnimationFrame(restoreFocus)
         else restoreFocus()
       })
     }

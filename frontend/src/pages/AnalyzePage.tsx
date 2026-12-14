@@ -140,6 +140,8 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
   // #940：正式送出前的確認對話框 pending 意圖（null=未開）；確認後才真正 commit。
   const [pendingSubmit, setPendingSubmit] = useState<PendingFormalRun | null>(null)
   const formalReturnFocusRef = useRef<HTMLElement | null>(formalRunOpener ?? null)
+  const questionFocusRef = useRef<HTMLTextAreaElement>(null)
+  const submitFocusRef = useRef<HTMLButtonElement>(null)
   // #940：embedded host（HermesDashboard.onSubmit）在 bump resubmitSignal 的
   // 同一拍就把新 params 寫進 URL，所以 URL 驅動的輪詢 effect 會在 confirm
   // 之前就自己送出。這個 ref 在 signal effect（宣告在前、同一拍先執行）裡同步
@@ -681,7 +683,7 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
           {/* 桌面 embedded 時（workspace 參數存在 + 左欄可見），隱藏 QueryConsole 避免重複 composer。
               手機 ≤560px 左欄被 CSS 隱藏，此時 QueryConsole 必須保留作為唯一入口。 */}
           {showComposer && <aside className={`lg:sticky lg:top-4 lg:self-start${(embedded || searchParams.get('workspace')) ? ' hidden-when-left-rail-visible' : ''}`}>
-            <QueryConsole initial={{ coin: params.coin, type: params.type, mode, q: params.q }} onSubmit={handleSubmit} disabled={loading} />
+            <QueryConsole initial={{ coin: params.coin, type: params.type, mode, q: params.q }} onSubmit={handleSubmit} disabled={loading} focusRefs={{ question: questionFocusRef, submit: submitFocusRef }} />
           </aside>}
 
           <section className="flex flex-col gap-4">
@@ -739,6 +741,13 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
           onConfirm={handleConfirmSubmit}
           onCancel={handleCancelSubmit}
           returnFocusTarget={formalReturnFocusRef.current}
+          returnFocusFallback={() => {
+            if (!embeddedMobileComposer) return null
+            const opener = formalReturnFocusRef.current
+            if (opener?.tagName === 'TEXTAREA') return questionFocusRef.current
+            if (opener?.tagName === 'BUTTON') return submitFocusRef.current
+            return null
+          }}
         />
       )}
     </main>

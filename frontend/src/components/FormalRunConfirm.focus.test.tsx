@@ -178,4 +178,61 @@ describe('FormalRunConfirm original opener lifecycle', () => {
     expect(focus).not.toHaveBeenCalled()
     expect(cancel).not.toHaveBeenCalled()
   })
+  it.each(['button', 'textarea'] as const)('returns to the current visible %s when the host opener became hidden', async (kind) => {
+    function Host() {
+      const [open, setOpen] = useState(false)
+      const [moduleOpen, setModuleOpen] = useState(false)
+      const original = useRef<HTMLElement>(null)
+      const current = useRef<HTMLElement>(null)
+      const start = () => { setModuleOpen(true); setOpen(true) }
+      return <>
+        {kind === 'button'
+          ? <button ref={node => { original.current = node }} style={{ display: moduleOpen ? 'none' : undefined }} onClick={start}>original task</button>
+          : <textarea ref={node => { original.current = node }} aria-label="original task" style={{ display: moduleOpen ? 'none' : undefined }} onKeyDown={e => { if (e.key === 'Enter') start() }} />}
+        {moduleOpen && (kind === 'button' ? <button ref={node => { current.current = node }}>current task</button> : <textarea ref={node => { current.current = node }} aria-label="current task" />)}
+        {open && <FormalRunConfirmDialog coin="BTC" mode="risk" question="Synthetic responsive task"
+          returnFocusTarget={original.current} returnFocusFallback={() => current.current}
+          onConfirm={vi.fn()} onCancel={() => setOpen(false)} />}
+      </>
+    }
+    render(<StrictMode><HermesI18nProvider><Host /></HermesI18nProvider></StrictMode>)
+    const original = screen.getByRole(kind === 'button' ? 'button' : 'textbox', { name: 'original task' })
+    original.focus()
+    if (kind === 'button') fireEvent.click(original)
+    else fireEvent.keyDown(original, { key: 'Enter' })
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByRole('button', { name: '確認執行' })).toHaveFocus()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(screen.getByRole(kind === 'button' ? 'button' : 'textbox', { name: 'current task' })).toHaveFocus())
+    expect(original.isConnected).toBe(true)
+    expect(original).not.toBeVisible()
+  })
+
+  it.each(['disabled', 'inert', 'other-focus'] as const)('does not bypass fallback %s protection', async (guard) => {
+    const opener = document.createElement('button')
+    const current = document.createElement('button')
+    const other = document.createElement('button')
+    const section = document.createElement('section')
+    section.append(current)
+    document.body.append(opener, section, other)
+    try {
+      opener.focus()
+      opener.style.display = 'none'
+      if (guard === 'disabled') current.disabled = true
+      if (guard === 'inert') section.setAttribute('inert', '')
+      const view = render(<StrictMode><HermesI18nProvider><FormalRunConfirmDialog coin="BTC" mode="risk"
+        question="Synthetic fallback guard" returnFocusTarget={opener} returnFocusFallback={() => current}
+        onConfirm={vi.fn()} onCancel={vi.fn()} /></HermesI18nProvider></StrictMode>)
+      await act(async () => { await Promise.resolve() })
+      expect(screen.getByRole('button', { name: '確認執行' })).toHaveFocus()
+      const focus = vi.spyOn(current, 'focus')
+      if (guard === 'other-focus') other.focus()
+      view.unmount()
+      await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())) })
+      expect(focus).not.toHaveBeenCalled()
+      if (guard === 'other-focus') expect(other).toHaveFocus()
+    } finally { opener.remove(); section.remove(); other.remove() }
+  })
+
 })
