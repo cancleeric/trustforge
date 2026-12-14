@@ -170,10 +170,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify == bool(args.bump):
         parser.error("choose exactly one of --verify or --bump")
     if args.bump:
-        tags = list_release_tags()
-        previous = highest_release_version(tags)
+        current = package_version(ROOT)
+        sources = version_sources(ROOT)
+        mismatches = {source: value for source, value in sources.items() if value != current}
+        if mismatches:
+            raise RuntimeError(f"refusing to bump inconsistent version sources: {mismatches}")
+        tags = list_release_tags(ROOT)
+        # main can legitimately be ahead of the last production release tag.
+        # Never generate an already-delivered local version again.
+        previous = max(parse_version(current), highest_release_version(tags))
         version = bumped_version(previous, args.bump)
-        update_version_files(version)
+        update_version_files(version, ROOT)
         print(f"release version updated: v{version} (from v{'.'.join(map(str, previous))})")
         return 0
     verify(args.ref)

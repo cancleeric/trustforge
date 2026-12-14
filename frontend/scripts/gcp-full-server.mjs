@@ -102,6 +102,13 @@ async function proxyRequest(request, response, pathWithQuery, backend, getToken,
     const value = request.headers[name]
     if (value !== undefined) headers.set(name, value)
   }
+  const byokPost = request.method === 'POST' && ['/api/byok/models', '/api/byok/test', '/api/byok/narrative'].includes(pathWithQuery)
+  if (byokPost) {
+    const values = request.rawHeaders.filter((_, index) => index % 2 === 0)
+      .filter(name => name.toLowerCase() === 'x-trustforge-provider-key')
+    if (values.length !== 1) return sendJson(response, 400, 'invalid_request')
+    headers.set('X-TrustForge-Provider-Key', request.headers['x-trustforge-provider-key'])
+  }
   let body
   if (!['GET', 'HEAD'].includes(request.method)) {
     body = await readBounded(request.iterator({ destroyOnReturn: false }), maxBody)
@@ -110,6 +117,7 @@ async function proxyRequest(request, response, pathWithQuery, backend, getToken,
       return sendJson(response, 413, 'payload_too_large')
     }
   }
+  if (body !== undefined) headers.set('Content-Length', String(body.length))
   headers.set('X-Forwarded-Proto', forwardedProto(request))
   headers.set('X-Serverless-Authorization', `Bearer ${await getToken()}`)
   const upstream = await fetchRequest(new URL(pathWithQuery, backend), {

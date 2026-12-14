@@ -148,6 +148,16 @@ from a row above or an equivalent explicit, colon-free, non-content-derived
 scope; a caller with no documented scope is a contract violation that #960 MUST
 close (add the caller's scope source or refactor it through a path that has one).
 
+Snapshot identifiers MUST NOT be made colon-free by lossy replacement:
+`a:b` and `a-b` must not mint the same scope. Replay preserves ordinary
+accepted explicit ids exactly and rejects malformed explicit ids plus only the
+existing anonymous format `^replay-[0-9a-f]{64}$`. The content-hash fallback is
+reserved for an absent `snapshot_id`, not a present malformed value. Replay
+exports carry the actual mint invocation's top-level `run_scope_id`; this
+identity context is not an authorization proof. Previously exported artifacts
+are not rewritten and historical collisions are not declared repaired.
+This validation-only recovery changes no persistence, schema or stored data.
+
 `run_scope_id` MUST NOT be derived from claim content (that would re-introduce
 cross-run stability). It MUST match `^[^:]+$` (colon-free — colons would
 ambiguously delimit the canonical id `clm1:{run_scope_id}:{fingerprint}`); an

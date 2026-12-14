@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useDialogFocus } from '../lib/useDialogFocus'
 
 const STEPS = [
   {
@@ -68,10 +69,11 @@ export default function DiandianOnboarding({ onClose }: Props) {
     try { document.cookie = 'diandian_onboarding_done=1; path=/; max-age=31536000; SameSite=Lax' } catch {}
     onClose()
   }
+  const dialog = useDialogFocus<HTMLDivElement>(true, handleSkip)
 
   return (
     <div className="diandian-onboarding-overlay" onClick={handleSkip}>
-      <div className="diandian-onboarding-card" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialog} className="diandian-onboarding-card" role="dialog" aria-modal="true" aria-label="點點導覽" tabIndex={-1} onClick={(e) => e.stopPropagation()}>
         {/* 點點頭像 */}
         <div className="diandian-onboarding-avatar">
           <img
@@ -97,7 +99,7 @@ export default function DiandianOnboarding({ onClose }: Props) {
         <div className="diandian-onboarding-actions">
           {step === 0 ? (
             <>
-              <button className="diandian-btn-primary" onClick={handleNext}>
+              <button className="diandian-btn-primary" data-dialog-initial-focus onClick={handleNext}>
                 好的，帶我看看
               </button>
               <button className="diandian-btn-secondary" onClick={handleSkip}>
@@ -106,7 +108,7 @@ export default function DiandianOnboarding({ onClose }: Props) {
             </>
           ) : (
             <>
-              <button className="diandian-btn-primary" onClick={handleNext}>
+              <button className="diandian-btn-primary" data-dialog-initial-focus onClick={handleNext}>
                 {isLast ? '開始使用！' : '下一步 →'}
               </button>
               <button className="diandian-btn-secondary" onClick={handleSkip}>

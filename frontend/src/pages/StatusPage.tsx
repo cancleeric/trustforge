@@ -7,6 +7,8 @@ import { DegradedBadge, FreshnessStatusBadge } from '../components/Badges'
 import { ErrorState } from '../components/StatusStates'
 import { useBridgeHologram } from '../components/BridgeHologramContext'
 import GlossaryTerm from '../components/GlossaryTerm'
+import TrainingStatusCard from '../components/TrainingStatusCard'
+import { useHermesI18n } from '../hermes/hermesI18n'
 
 // 鮮度矩陣預設排序：把需要注意的格子排前面（missing 沒資料最該關注、
 // stale 次之、fresh 最後），而不是照 API 回傳原始順序（逐 source × coin
@@ -100,6 +102,8 @@ function CostSummaryCard({
 }
 
 export default function StatusPage() {
+  const { locale } = useHermesI18n()
+  const [learningOpen, setLearningOpen] = useState(false)
   const { setData: setHologramData } = useBridgeHologram()
   const [status, setStatus] = useState<StatusData | null>(null)
   const [statusError, setStatusError] = useState<{ code: string; message: string } | null>(null)
@@ -188,6 +192,11 @@ export default function StatusPage() {
         <h1 className="mt-1 text-2xl font-bold text-tf-text">系統狀態</h1>
         <p className="mt-1 text-sm text-tf-text2">快取連線與來源新鮮度的即時監控；異常資料會排在清單前方。</p>
       </div>
+
+      <details className="hermes-system-learning rounded-lg border border-tf-border bg-tf-card p-4" onToggle={event => setLearningOpen(event.currentTarget.open)}>
+        <summary className="cursor-pointer text-sm font-semibold text-tf-text">{locale === 'zh-TW' ? '系統學習資訊' : 'System learning information'}</summary>
+        {learningOpen && <TrainingStatusCard />}
+      </details>
 
       {loading && null}
       {!loading && statusError && <ErrorState code={statusError.code} message={statusError.message} />}

@@ -86,3 +86,56 @@ def test_replay_range_records_missing_days_without_fabricating_data():
     results, skipped = replay_date_range("BTC", datetime(2021, 7, 1).date(), datetime(2021, 7, 2).date(), query="test", load_snapshot=lambda _coin, day: available.get(day))
     assert len(results) == 1
     assert skipped == [{"date": "2021-07-02", "reason": "snapshot_missing"}]
+
+
+@pytest.mark.parametrize("snapshot_id", ["a:b", "", None, 123, False])
+def test_replay_rejects_malformed_identity_before_pipeline(monkeypatch, snapshot_id):
+    snapshot = _snapshot({"id": "a", "text": "BTC update", "published_at": "2021-06-30T12:00:00Z"})
+    snapshot["snapshot_id"] = snapshot_id
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("invalid identity must not reach the pipeline")
+
+    monkeypatch.setattr("trustforge.historical_replay.run_agent_pipeline", forbidden)
+    with pytest.raises(ValueError, match="snapshot_id must be a non-empty, colon-free string"):
+        replay_snapshot(snapshot, query="test")
+
+
+def test_replay_preserves_distinct_valid_snapshot_scopes():
+    snapshot = _snapshot({"id": "a", "text": "BTC update", "published_at": "2021-06-30T12:00:00Z"})
+    results = []
+    for identity in ("a-b", "a-c"):
+        snapshot["snapshot_id"] = identity
+        result = replay_snapshot(snapshot, query="test")
+        assert result["run_scope_id"] == identity
+        assert result["evidence"]
+        assert all(item["claim_id"].startswith(f"clm1:{identity}:") for item in result["evidence"])
+        results.append({item["claim_id"] for item in result["evidence"]})
+    assert results[0].isdisjoint(results[1])
+
+
+def test_replay_exports_deterministic_anonymous_scope_and_reserves_it():
+    snapshot = _snapshot({"id": "a", "text": "BTC update", "published_at": "2021-06-30T12:00:00Z"})
+    first = replay_snapshot(snapshot, query="test")
+    again = replay_snapshot(snapshot, query="test")
+    assert first["run_scope_id"] == again["run_scope_id"]
+    assert first["evidence"] == again["evidence"]
+    snapshot["snapshot_id"] = first["run_scope_id"]
+    with pytest.raises(ValueError, match="reserved anonymous replay namespace"):
+        replay_snapshot(snapshot, query="test")
+
+
+@pytest.mark.parametrize("snapshot_id", [
+    "snapshot-id-v1-7265706c61792d627463",
+    "replay-btc-2021-07-01",
+    "replay-ABC",
+    "replay-" + "A" * 64,
+    "replay-" + "a" * 63,
+    "replay-" + "a" * 65,
+])
+def test_replay_preserves_ids_outside_exact_anonymous_format(snapshot_id):
+    snapshot = _snapshot({"id": "a", "text": "BTC update", "published_at": "2021-06-30T12:00:00Z"})
+    snapshot["snapshot_id"] = snapshot_id
+    result = replay_snapshot(snapshot, query="test")
+    assert result["run_scope_id"] == snapshot_id
+    assert all(item["claim_id"].startswith(f"clm1:{snapshot_id}:") for item in result["evidence"])

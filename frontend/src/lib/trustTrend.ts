@@ -39,12 +39,17 @@ export function computeTrendDelta(history: TrustHistoryEntry[]): TrendDelta {
 
 /** `date` 皆為 `/api/history` 回傳的 `YYYY-MM-DD` 字串（UTC 日期，無時區
  * 位移疑慮），用 `Date.UTC` 換算天數差，避免本地時區/夏令時把差值算歪。 */
-function daysBetween(earlierDate: string, laterDate: string): number {
-  const [ey, em, ed] = earlierDate.split('-').map(Number)
-  const [ly, lm, ld] = laterDate.split('-').map(Number)
-  const earlier = Date.UTC(ey, em - 1, ed)
-  const later = Date.UTC(ly, lm - 1, ld)
-  return Math.round((later - earlier) / 86_400_000)
+function utcDay(date: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null
+  const value = Date.parse(`${date}T00:00:00Z`)
+  return Number.isFinite(value) && new Date(value).toISOString().slice(0, 10) === date ? value : null
+}
+
+/** Describe actual returned dates only; never pad or infer the requested window. */
+export function historyDateRange(history: TrustHistoryEntry[]): { start: string; end: string } | null {
+  if (!history.length || history.some(entry => utcDay(entry.date) === null)) return null
+  const dates = history.map(entry => entry.date).sort()
+  return { start: dates[0], end: dates[dates.length - 1] }
 }
 
 /** codex 複審 MEDIUM 修復（CEO 終批方案一）：`computeTrendDelta()` 的
@@ -52,8 +57,10 @@ function daysBetween(earlierDate: string, laterDate: string): number {
  * 好幾天），文案不能一律寫「較昨日」——真的相鄰（差 1 天）才顯示
  * 「較昨日」這個特例；其餘一律誠實標「較前次快照（YYYY-MM-DD）」，把
  * 對比基準日期攤開給使用者自己判斷，不裝作是連續每日比較。 */
-export function trendComparisonLabel(previous: TrustHistoryEntry, latest: TrustHistoryEntry): string {
-  const gapDays = daysBetween(previous.date, latest.date)
-  if (gapDays === 1) return '較昨日'
-  return `較前次快照（${previous.date}）`
+export function trendComparisonLabel(previous: TrustHistoryEntry, latest: TrustHistoryEntry, locale: 'zh-TW' | 'en' = 'zh-TW'): string {
+  const earlier = utcDay(previous.date)
+  const later = utcDay(latest.date)
+  if (earlier === null || later === null) return locale === 'en' ? 'Previous snapshot date unavailable' : '前次快照日期未提供'
+  if ((later - earlier) / 86_400_000 === 1) return locale === 'en' ? 'Compared with the previous UTC day' : '較昨日'
+  return locale === 'en' ? `Compared with previous snapshot (${previous.date})` : `較前次快照（${previous.date}）`
 }

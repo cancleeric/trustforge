@@ -10,6 +10,7 @@ import { COIN_POOL } from '../lib/constants'
 import { BEGINNER_INTENTS, beginnerQuestion, beginnerTypeForMode, type BeginnerIntent } from '../lib/beginnerExperience'
 import QueryConsole, { type QueryValues } from '../components/QueryConsole'
 import AnalysisReportView from '../components/AnalysisReportView'
+import ExecutionCapabilitiesSummary from '../components/ExecutionCapabilitiesSummary'
 import { FormalRunConfirmDialog, PartialResultBanner, ReconnectingBanner } from '../components/FormalRunConfirm'
 import { ErrorState, LoadingState } from '../components/StatusStates'
 import { useBridgeHologram } from '../components/BridgeHologramContext'
@@ -110,7 +111,7 @@ function useEmbeddedMobileComposer(embedded: boolean): boolean {
   return mobile
 }
 
-export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSignal }: { embedded?: boolean; onBusyChange?: (busy: boolean) => void; resubmitSignal?: number } = {}) {
+export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSignal, formalRunOpener }: { embedded?: boolean; onBusyChange?: (busy: boolean) => void; resubmitSignal?: number; formalRunOpener?: HTMLElement | null } = {}) {
   const { t } = useHermesI18n()
   const { setData: setHologramData } = useBridgeHologram()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -138,6 +139,9 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
   const confirmedDeepLinkKeysRef = useRef(new Set<string>())
   // #940：正式送出前的確認對話框 pending 意圖（null=未開）；確認後才真正 commit。
   const [pendingSubmit, setPendingSubmit] = useState<PendingFormalRun | null>(null)
+  const formalReturnFocusRef = useRef<HTMLElement | null>(formalRunOpener ?? null)
+  const questionFocusRef = useRef<HTMLTextAreaElement>(null)
+  const submitFocusRef = useRef<HTMLButtonElement>(null)
   // #940：embedded host（HermesDashboard.onSubmit）在 bump resubmitSignal 的
   // 同一拍就把新 params 寫進 URL，所以 URL 驅動的輪詢 effect 會在 confirm
   // 之前就自己送出。這個 ref 在 signal effect（宣告在前、同一拍先執行）裡同步
@@ -167,6 +171,7 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
   useEffect(() => {
     if (resubmitSignal !== undefined && resubmitSignal !== prevResubmitSignal.current) {
       prevResubmitSignal.current = resubmitSignal
+      formalReturnFocusRef.current = formalRunOpener ?? null
       // #940：embedded 重送是不可逆的正式 run——走與 composer 送出同一個 confirm
       // 閘門。host 已在此拍把新 params 寫進 URL，所以同時 arm ref gate 擋住輪詢
       // effect 的 URL 驅動送出，確認後才 bump nonce 真正觸發。sample demo 仍直送。
@@ -502,6 +507,7 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
     // #940：正式執行（非 sample demo）不可撤回——送出前先以確認對話框攔下，
     // 確認後才 commit。sample demo 立即送（無需確認）。
     if (!params.sample) {
+      formalReturnFocusRef.current = document.activeElement as HTMLElement | null
       setPendingSubmit({ kind: 'query', values })
       return
     }
@@ -579,6 +585,7 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
   }
 
   const handleFocusStart = () => {
+    formalReturnFocusRef.current = document.activeElement as HTMLElement | null
     const intent = BEGINNER_INTENTS.find((item) => item.id === focusIntent) ?? BEGINNER_INTENTS[0]
     // #940：初學者「首次分析」是不可逆的正式 run（非 sample）——走與 composer 相
     // 同的 confirm 閘門，確認後才 commit。commitSubmit 的 focus 旗標會把 focus=1
@@ -676,7 +683,7 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
           {/* 桌面 embedded 時（workspace 參數存在 + 左欄可見），隱藏 QueryConsole 避免重複 composer。
               手機 ≤560px 左欄被 CSS 隱藏，此時 QueryConsole 必須保留作為唯一入口。 */}
           {showComposer && <aside className={`lg:sticky lg:top-4 lg:self-start${(embedded || searchParams.get('workspace')) ? ' hidden-when-left-rail-visible' : ''}`}>
-            <QueryConsole initial={{ coin: params.coin, type: params.type, mode, q: params.q }} onSubmit={handleSubmit} disabled={loading} />
+            <QueryConsole initial={{ coin: params.coin, type: params.type, mode, q: params.q }} onSubmit={handleSubmit} disabled={loading} focusRefs={{ question: questionFocusRef, submit: submitFocusRef }} />
           </aside>}
 
           <section className="flex flex-col gap-4">
@@ -691,6 +698,13 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
               </div>
             )}
             {!loading && error && !data && <ErrorState code={error.code} message={error.message} onRetry={() => setTransportRetryNonce((value) => value + 1)} />}
+            {!loading && error && data && (
+              <div className="rounded-lg border border-tf-border bg-tf-card p-4" role="alert">
+                <p className="text-sm text-tf-text">{t('errorTitleGeneric')}</p>
+                <p className="mt-2 text-sm text-tf-text2">{t('errorDescGeneric')}</p>
+                <p className="mt-2 text-sm text-tf-muted">{t('previousAnalysisResult')}</p>
+              </div>
+            )}
             {data && isPartialResult && <PartialResultBanner />}
             {data && focusMode && (
               <BeginnerResult data={data} onShowFullAnalysis={showFullAnalysis} />
@@ -704,17 +718,17 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
               <MultiAngleOverview
                 coin={params.coin}
                 snapshotId={searchParams.get('snapshot') || undefined}
+                emptyState={!loading && !error && !data ? (
+                  <div className="hermes-clip border border-tf-border bg-tf-card p-5 text-center" role="status">
+                    <p className="text-base font-semibold text-tf-text">{t('noAnalysisData')}</p>
+                    <p className="mt-2 text-sm text-tf-text2">
+                      {hasExplicitRequest
+                        ? t('noAnalysisDataPendingHint')
+                        : t('noAnalysisDataEmptyHint')}
+                    </p>
+                  </div>
+                ) : null}
               />
-            )}
-            {!loading && !error && !data && (
-              <div className="hermes-clip border border-tf-border bg-tf-card p-5 text-center" role="status">
-                <p className="text-base font-semibold text-tf-text">{t('noAnalysisData')}</p>
-                <p className="mt-2 text-sm text-tf-text2">
-                  {hasExplicitRequest
-                    ? t('noAnalysisDataPendingHint')
-                    : t('noAnalysisDataEmptyHint')}
-                </p>
-              </div>
             )}
           </section>
         </div>}
@@ -726,6 +740,14 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
           question={pendingSubmit.values.q}
           onConfirm={handleConfirmSubmit}
           onCancel={handleCancelSubmit}
+          returnFocusTarget={formalReturnFocusRef.current}
+          returnFocusFallback={() => {
+            if (!embeddedMobileComposer) return null
+            const opener = formalReturnFocusRef.current
+            if (opener?.tagName === 'TEXTAREA') return questionFocusRef.current
+            if (opener?.tagName === 'BUTTON') return submitFocusRef.current
+            return null
+          }}
         />
       )}
     </main>
@@ -746,6 +768,7 @@ function BeginnerResult({ data, onShowFullAnalysis }: { data: AnalyzeData; onSho
       <div className="mt-4 rounded-md border border-tf-border bg-tf-bg p-3 text-sm text-tf-text2">
         {t('beginnerResultCurrentState')}{data.report.decision_state === 'abstain' ? t('beginnerResultInsufficientData') : data.report.direction || t('beginnerResultNeedsWatching')}
       </div>
+      <div className="mt-4"><ExecutionCapabilitiesSummary value={data.execution_capabilities} execution={data.execution} /></div>
       <section className="mt-5">
         <h3 className="text-sm font-semibold text-tf-text">{t('beginnerResultReasonsTitle')}</h3>
         <ol className="mt-2 grid gap-2 text-sm text-tf-text2">

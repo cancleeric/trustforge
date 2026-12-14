@@ -139,3 +139,60 @@ it.each([
     document.cookie = previous ? `trustforge_hermes_locale=${previous}; path=/` : 'trustforge_hermes_locale=; path=/; max-age=0'
   }
 })
+
+it.each([
+  { locale: 'zh-TW', name: '雙幣比較', purpose: '並排查看兩個幣種各自的分析與證據' },
+  { locale: 'en', name: 'Two-coin comparison', purpose: 'View independent analysis and evidence for two coins side by side' },
+])('WP06 gives the comparison one named control and preserves disclosure in $locale', ({ locale, name, purpose }) => {
+  document.cookie = `trustforge_hermes_locale=${locale}; path=/`
+  const onModuleSelect = vi.fn()
+  const onSubmit = vi.fn()
+  const onHome = vi.fn()
+  try {
+    const { container } = render(<MemoryRouter><HermesI18nProvider><HermesLeftRail hermesMessage="" hasOrder={false} focus="risk" coin="BTC" query="" submitLabel="送出" onQuery={vi.fn()} onSubmit={onSubmit} onModuleSelect={onModuleSelect} onHome={onHome} /></HermesI18nProvider></MemoryRouter>)
+    expect(container.querySelectorAll('[aria-current="page"]')).toHaveLength(1)
+    const trigger = container.querySelector<HTMLButtonElement>('[aria-controls="home-navigation"]')!
+    const compare = screen.getByRole('button', { name })
+    expect(screen.getAllByRole('button', { name })).toHaveLength(1)
+    expect(compare).toHaveAccessibleDescription(new RegExp(purpose))
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(trigger)
+    compare.focus()
+    fireEvent.keyDown(compare, { key: 'Escape' })
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(trigger).toHaveFocus()
+    fireEvent.click(trigger)
+    fireEvent.click(compare)
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(trigger).toHaveFocus()
+    expect(onModuleSelect).toHaveBeenCalledExactlyOnceWith('compare')
+    expect(onSubmit).not.toHaveBeenCalled()
+    expect(onHome).not.toHaveBeenCalled()
+  } finally {
+    document.cookie = 'trustforge_hermes_locale=; path=/; max-age=0'
+  }
+})
+
+it.each([
+  { locale: 'zh-TW', name: 'LLM 解讀', boundary: /自己的金鑰.*自付供應商費用.*獨立解讀.*不更新正式分析或信任分數/ },
+  { locale: 'en', name: 'LLM interpretation', boundary: /your own key.*pay your provider.*independent interpretation only.*Formal analysis and trust scores stay unchanged/ },
+])('WP09 exposes user-key interpretation as a separate action in $locale', ({ locale, name, boundary }) => {
+  const previous = document.cookie.split('; ').find(item => item.startsWith('trustforge_hermes_locale='))?.split('=')[1]
+  document.cookie = 'trustforge_hermes_locale=' + locale + '; path=/'
+  const onByok = vi.fn()
+  const onSubmit = vi.fn()
+  const onModuleSelect = vi.fn()
+  try {
+    render(<MemoryRouter><HermesI18nProvider><HermesLeftRail hermesMessage="" hasOrder={false} focus="risk" coin="BTC" query="" submitLabel="送出" onQuery={vi.fn()} onSubmit={onSubmit} onModuleSelect={onModuleSelect} onByok={onByok} /></HermesI18nProvider></MemoryRouter>)
+    const trigger = screen.getByRole('button', { name })
+    expect(trigger).toHaveAccessibleDescription(boundary)
+    expect(trigger).toHaveAttribute('aria-haspopup', 'dialog')
+    expect(screen.getByText(boundary)).toBeInTheDocument()
+    fireEvent.click(trigger)
+    expect(onByok).toHaveBeenCalledTimes(1)
+    expect(onSubmit).not.toHaveBeenCalled()
+    expect(onModuleSelect).not.toHaveBeenCalled()
+  } finally {
+    document.cookie = previous ? 'trustforge_hermes_locale=' + previous + '; path=/' : 'trustforge_hermes_locale=; path=/; max-age=0'
+  }
+})

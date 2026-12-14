@@ -545,6 +545,31 @@ export interface PriceProvenanceEntry {
 /** key 目前觀察到如 "ohlcv"；後端未固定列舉，保留 string 索引。 */
 export type PriceProvenance = Record<string, PriceProvenanceEntry>
 
+/** Per-report response projection, separate from stored Report and global flags.
+ * model_invoked describes an observed call, not result adoption or success. */
+export interface ExecutionCapabilities {
+  schema_version: 1
+  references: {
+    execution_run_id: string | null
+    report_run_id: string | null
+    snapshot_id: string | null
+  }
+  requested: {
+    data_mode: 'sample' | 'live' | 'unknown'
+    llm_mode: 'off' | 'bedrock' | 'unknown'
+  }
+  data: { status: 'sample' | 'cache' | 'official' | 'mixed' | 'unknown' }
+  extraction: ExecutionCapabilityStep
+  stance: ExecutionCapabilityStep
+  narration: ExecutionCapabilityStep
+  reason_codes: string[]
+}
+
+export interface ExecutionCapabilityStep {
+  status: 'rules' | 'cached' | 'model' | 'mixed' | 'not_run' | 'unknown'
+  model_invoked: boolean | null
+}
+
 export interface AnalyzeData {
   version: string
   report: Report
@@ -554,6 +579,8 @@ export interface AnalyzeData {
   price_provenance: PriceProvenance
   /** Hermes workflow envelope. Optional while old cached responses age out. */
   execution?: ExecutionManifest
+  /** Optional for old responses. Missing provenance must remain unknown. */
+  execution_capabilities?: ExecutionCapabilities
   execution_log: ExecutionEvent[]
 }
 
@@ -617,6 +644,9 @@ export interface ComparisonAnalyzeData {
   trust_components_aggregate_b: TrustComponentsAggregate
   price_provenance_b: PriceProvenance
   execution?: ExecutionManifest
+  /** Never apply a shared comparison log's claims to both reports. */
+  execution_capabilities_a?: ExecutionCapabilities
+  execution_capabilities_b?: ExecutionCapabilities
   execution_log: ExecutionEvent[]
   /** CA-06：結構化比較報告（`ComparisonReport.to_dict()`）；需要 `build_comparison_report`
    *  的規則層介入，不一定每次都有（離線／樣本例可能為 null）。 */

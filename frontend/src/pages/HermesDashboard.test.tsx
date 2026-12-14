@@ -73,6 +73,8 @@ function DashboardHistoryControls() {
   return (
     <>
       <button onClick={() => navigate('/?qa=1&coin=SOL')}>plain entry</button>
+      <button onClick={() => navigate(-1)}>history back</button>
+      <button onClick={() => navigate(1)}>history forward</button>
       <button onClick={() => navigate('/?qa=1&workspace=compare')}>compare entry</button>
     </>
   )
@@ -82,7 +84,7 @@ function LocationProbe() {
   return <output aria-label="location">{useLocation().search}</output>
 }
 
-function RightRailTruthHarness({ tier = 'moderate', crossSignal }: { tier?: HermesTier; crossSignal?: CrossSourceSignal }) {
+function RightRailTruthHarness({ tier = 'moderate', crossSignal, onOpenDivergence = () => {} }: { tier?: HermesTier; crossSignal?: CrossSourceSignal; onOpenDivergence?: () => void }) {
   const fallback = buildGalaxyModel(null).coins[0]
   const score = tier === 'healthy' ? 90 : tier === 'moderate' ? 70 : 40
   const coin = { ...fallback, score, tier, comps: [score, score, score, score] }
@@ -94,7 +96,7 @@ function RightRailTruthHarness({ tier = 'moderate', crossSignal }: { tier?: Herm
       derivation={derivation}
       crossSignal={crossSignal}
       onOpenComposite={vi.fn()}
-      onOpenDivergence={vi.fn()}
+      onOpenDivergence={onOpenDivergence}
     />
   )
 }
@@ -112,6 +114,9 @@ function LocaleSwitcher() {
 describe('HermesDashboard workspace navigation', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    // Workspace tests exercise a returning user. The first-visit tutorial is
+    // now an accessible modal and is covered explicitly below.
+    document.cookie = 'diandian_onboarding_done=1; path=/'
     vi.mocked(registerAnalysisQuestion).mockResolvedValue({
       ok: true,
       data: dashboardFormalReceipt(),
@@ -132,6 +137,22 @@ describe('HermesDashboard workspace navigation', () => {
     })))
   })
 
+  it('opens the first-visit tutorial only on request and dismisses it with Escape', () => {
+    document.cookie = 'diandian_onboarding_done=; path=/; max-age=0'
+    render(
+      <MemoryRouter initialEntries={['/?qa=1']}>
+        <HermesI18nProvider><HermesDashboard /></HermesI18nProvider>
+      </MemoryRouter>,
+    )
+    expect(screen.queryByRole('dialog', { name: '點點導覽' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '點點助手' }))
+    const tutorial = screen.getByRole('dialog', { name: '點點導覽' })
+    expect(tutorial.contains(document.activeElement)).toBe(true)
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: '點點導覽' })).not.toBeInTheDocument()
+    expect(document.cookie).toContain('diandian_onboarding_done=1')
+  })
+
   it('keeps Analyze workspace open after top-bar click', async () => {
     vi.useRealTimers()
     render(
@@ -150,6 +171,26 @@ describe('HermesDashboard workspace navigation', () => {
     expect(registerAnalysisQuestion).not.toHaveBeenCalled()
   }, 15_000)
 
+  it('WP06 keeps workspace URLs clean and restores URL/current on back and forward without a formal run', async () => {
+    render(<MemoryRouter initialEntries={['/?qa=1&coin=ETH&workspace=analyze&q=existing&type=hypothesis&mode=news']}><HermesI18nProvider><HermesDashboard /></HermesI18nProvider><LocationProbe /><DashboardHistoryControls /></MemoryRouter>)
+    fireEvent.click(screen.getByRole('button', { name: '雙幣比較' }))
+    expect(screen.getByLabelText('location').textContent).toBe('?workspace=compare&coin=ETH')
+    expect(screen.getByRole('button', { name: '雙幣比較' })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('heading', { name: '雙幣比較' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'history back' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '分析' })).toHaveAttribute('aria-current', 'page'))
+    const previous = new URLSearchParams(screen.getByLabelText('location').textContent!)
+    expect(previous.get('q')).toBe('existing')
+    expect(previous.get('type')).toBe('hypothesis')
+    expect(previous.get('mode')).toBe('news')
+    expect(previous.get('coin')).toBe('ETH')
+    fireEvent.click(screen.getByRole('button', { name: 'history forward' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: '雙幣比較' })).toHaveAttribute('aria-current', 'page'))
+    fireEvent.click(screen.getByRole('button', { name: '雙幣比較' }))
+    expect(screen.getByLabelText('location').textContent).toBe('?coin=ETH')
+    expect(registerAnalysisQuestion).not.toHaveBeenCalled()
+  })
+
   it('closes an open homepage drilldown when switching workspaces and exposes workspace details', async () => {
     render(
       <MemoryRouter initialEntries={['/?qa=1']}>
@@ -158,6 +199,7 @@ describe('HermesDashboard workspace navigation', () => {
       </MemoryRouter>,
     )
 
+    fireEvent.click(screen.getByRole('button', { name: /空閒管線/ }))
     fireEvent.click(screen.getByRole('button', { name: /來源掃描/ }))
     expect(screen.getByRole('dialog', { name: /Bitcoin — 來源掃描/ })).toBeInTheDocument()
 
@@ -210,51 +252,40 @@ describe('HermesDashboard workspace navigation', () => {
     random.mockRestore()
   }, 15_000)
 
-  it('opens the divergence drilldown through the native button click', () => {
-    render(
-      <MemoryRouter initialEntries={['/?qa=1']}>
-        <HermesI18nProvider><HermesDashboard /></HermesI18nProvider>
-      </MemoryRouter>,
-    )
-
-    const drilldown = screen.getByRole('button', { name: /跨來源分歧：.*；點擊查看/ })
-    expect(drilldown).toHaveProperty('tabIndex', 0)
-    drilldown.focus()
-    expect(drilldown).toHaveFocus()
+  it('does not offer a synthetic divergence or component result on home without a report', () => {
+    render(<MemoryRouter initialEntries={['/?qa=1']}><HermesI18nProvider><HermesDashboard /></HermesI18nProvider></MemoryRouter>)
+    const drilldown = screen.getByRole('button', { name: /跨來源分歧：尚無已查看的真實報告/ })
+    expect(drilldown).toBeDisabled()
     fireEvent.click(drilldown)
-
-    expect(screen.getByRole('dialog')).toHaveTextContent('跨來源分歧')
-  })
-
-  it.each(['Enter', ' '])('does not manually open the drilldown on raw %s keydown', (key) => {
-    render(
-      <MemoryRouter initialEntries={['/?qa=1']}>
-        <HermesI18nProvider><HermesDashboard /></HermesI18nProvider>
-      </MemoryRouter>,
-    )
-
-    fireEvent.keyDown(screen.getByRole('button', { name: /跨來源分歧：.*；點擊查看/ }), { key })
-
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByTestId('right-rail-score')).toHaveTextContent('—')
+    expect(screen.queryByTestId('right-rail-component-reputation')).not.toBeInTheDocument()
   })
 
-  it('opens and escapes the divergence glossary without opening the drilldown', () => {
-    render(
-      <MemoryRouter initialEntries={['/?qa=1']}>
-        <HermesI18nProvider><HermesDashboard /></HermesI18nProvider>
-      </MemoryRouter>,
-    )
-
-    const glossary = screen.getAllByRole('button', { name: /跨來源分歧/ })
-      .find((button) => button.hasAttribute('aria-expanded'))
-    expect(glossary).toBeDefined()
-    fireEvent.click(glossary!)
-
+  it('keeps the report divergence control as a native click action', () => {
+    const onOpen = vi.fn()
+    render(<HermesI18nProvider><RightRailTruthHarness crossSignal={{ type: 'divergence', summary: 'Real signal' }} onOpenDivergence={onOpen} /></HermesI18nProvider>)
+    const button = screen.getByRole('button', { name: /跨來源分歧：Real signal/ })
+    button.focus()
+    expect(button).toHaveFocus()
+    fireEvent.click(button)
+    expect(onOpen).toHaveBeenCalledTimes(1)
+  })
+  it.each(['Enter', ' '])('leaves raw %s keydown to native button activation', key => {
+    const onOpen = vi.fn()
+    render(<HermesI18nProvider><RightRailTruthHarness crossSignal={{ type: 'divergence', summary: 'Real signal' }} onOpenDivergence={onOpen} /></HermesI18nProvider>)
+    fireEvent.keyDown(screen.getByRole('button', { name: /跨來源分歧：Real signal/ }), { key })
+    expect(onOpen).not.toHaveBeenCalled()
+  })
+  it('keeps the glossary separate from opening the report drilldown', () => {
+    const onOpen = vi.fn()
+    render(<HermesI18nProvider><RightRailTruthHarness crossSignal={{ type: 'divergence', summary: 'Real signal' }} onOpenDivergence={onOpen} /></HermesI18nProvider>)
+    const glossary = screen.getAllByRole('button', { name: /跨來源分歧/ }).find(button => button.hasAttribute('aria-expanded'))!
+    fireEvent.click(glossary)
     expect(screen.getByRole('note')).toHaveTextContent('不同來源對同一問題得出互相衝突的訊號')
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-
+    expect(onOpen).not.toHaveBeenCalled()
     fireEvent.keyDown(document, { key: 'Escape' })
-    expect(screen.queryByRole('note')).not.toBeInTheDocument()
+    expect(screen.queryByRole('note')).toBeNull()
   })
 
   it('uses the live divergence summary for both visible and accessible truth', () => {
@@ -342,6 +373,9 @@ describe('HermesDashboard workspace navigation', () => {
     fireEvent.click(screen.getByRole('button', { name: /^(確認執行|Confirm run)$/ }))
     expect(registerAnalysisQuestion).toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Hermes 自動分析中…' })).toBeDisabled()
+
+    expect(await screen.findByText('正在分析 Bitcoin，來源掃描數尚未取得…')).toBeInTheDocument()
+    expect(screen.queryByText(/交叉核對 \d+ 個來源/)).not.toBeInTheDocument()
 
     await act(async () => {
       settleRegistration({
@@ -490,7 +524,7 @@ describe('N70 控制項位置', () => {
     const labels = [...(rail?.querySelectorAll('.hermes-nav-item') ?? [])].map((el) => el.textContent?.trim())
     // 這條排在 LocaleSwitcher 測試之後，語系 cookie 已被寫成 en，所以斷言用
     // 英文標籤（跟同檔其他測試一樣依位置決定語系）。
-    for (const label of ['ANALYZE', 'COMPARE', 'HISTORY', 'SOURCES', 'COSTS']) {
+    for (const label of ['ANALYZE', 'Two-coin comparison', 'HISTORY', 'SOURCES', 'COSTS']) {
       expect(labels).toContain(label)
     }
   })
@@ -535,8 +569,9 @@ describe('N70 控制項位置', () => {
     )
     const galaxy = container.querySelector("[data-region='galaxy']")
     expect(galaxy).not.toBeNull()
-    expect(galaxy).toHaveClass('hermes-galaxy-background')
-    expect(galaxy).toHaveAttribute('aria-hidden', 'true')
-    expect(galaxy).toHaveAttribute('inert')
+    expect(galaxy).toHaveClass('hermes-galaxy-auxiliary')
+    expect(galaxy).not.toHaveAttribute('aria-hidden')
+    expect(galaxy).not.toHaveAttribute('inert')
+    expect(screen.getByRole('button', { name: /Focus Ethereum|聚焦 Ethereum/ })).toBeInTheDocument()
   })
 })

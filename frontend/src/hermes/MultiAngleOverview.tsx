@@ -4,7 +4,8 @@
  * Desktop: table layout
  * Mobile: card layout (via CSS grid)
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { jobStateLabel, useHermesI18n } from './hermesI18n'
 import type { MessageKey } from './hermesI18n'
 import ConflictBadge from './ConflictBadge'
@@ -58,10 +59,12 @@ interface MultiAngleOverviewProps {
   coin: string
   snapshotId?: string
   onAngleClick?: (angle: AngleResult) => void
+  emptyState?: ReactNode
 }
 
-export default function MultiAngleOverview({ coin, snapshotId, onAngleClick }: MultiAngleOverviewProps) {
+export default function MultiAngleOverview({ coin, snapshotId, onAngleClick, emptyState }: MultiAngleOverviewProps) {
   const { t, locale } = useHermesI18n()
+  const costHintId = useId()
   const modeLabels = locale === 'en' ? MODE_LABELS_EN : MODE_LABELS_ZH
   const [report, setReport] = useState<MultiAngleReport | null>(null)
   const [loading, setLoading] = useState(false)
@@ -216,7 +219,7 @@ export default function MultiAngleOverview({ coin, snapshotId, onAngleClick }: M
   }, [expanded?.jobId, onAngleClick, t])
 
   if (loading) {
-    return <div className="animate-pulse text-center py-8 text-gray-400">{t('maTitle')}...</div>
+    return <div className="animate-pulse text-center py-8 text-gray-400" role="status">{t('maTitle')}...</div>
   }
 
   const submitControls = (
@@ -227,10 +230,11 @@ export default function MultiAngleOverview({ coin, snapshotId, onAngleClick }: M
         className="px-4 py-2 rounded-lg font-medium transition-colors"
         style={{ backgroundColor: submitting ? '#374151' : '#7c3aed', color: '#fff' }}
         aria-label={t('maSubmit')}
+        aria-describedby={costHintId}
       >
         {submitting ? t('maSubmitting') : `⚡ ${t('maSubmit')}`}
       </button>
-      <p className="text-xs text-gray-500 mt-2">{t('maCostWarning')}</p>
+      <p id={costHintId} className="text-xs text-gray-500 mt-2">{t('maCostWarning')}</p>
       {submitting && submittedResult && (
         <div className="mt-4 space-y-2" role="status" aria-live="polite">
           <p className="text-sm text-gray-400">
@@ -254,14 +258,16 @@ export default function MultiAngleOverview({ coin, snapshotId, onAngleClick }: M
           })}
         </div>
       )}
-      {error && <p className="text-red-400 mt-2 text-sm">{error}</p>}
+      {error && <p className="text-red-400 mt-2 text-sm" role="alert">{error}</p>}
     </div>
   )
 
   if (!report) {
     return (
       <div className="text-center py-8">
-        <p className="text-gray-400 mb-4">{t('maNoResult')}</p>
+        {!submitting && !error && (emptyState === undefined
+          ? <p className="text-gray-400 mb-4">{t('maNoResult')}</p>
+          : emptyState)}
         {submitControls}
       </div>
     )
@@ -279,6 +285,7 @@ export default function MultiAngleOverview({ coin, snapshotId, onAngleClick }: M
 
   return (
     <section aria-label={t('maTitle')} className="rounded-xl border border-gray-700 p-4">
+      {(submitting || error) && <p className="mb-3 text-sm text-gray-400">{t('previousAnalysisResult')}</p>}
       {/* Header */}
       <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4">
         <h3 className="text-lg font-bold">{coin} {t('maTitle')}</h3>

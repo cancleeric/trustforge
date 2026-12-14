@@ -7,7 +7,7 @@
 // HermesI18nProvider and reads screen text / accessible names, matching the
 // "斷言要真的渲染頁面掃可見文字節點與 aria-label" rule.
 
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import CurrencyGalaxy from './CurrencyGalaxy'
@@ -87,7 +87,7 @@ describe('N26: zh-TW mode has no residual English strings', () => {
     expect(screen.getByText('全域幣種星系')).toBeInTheDocument()
   })
 
-  it('StageBar: engine activity strip + engine badge are localized under zh-TW', () => {
+  it('StageBar: no-report ready state stays idle while the separate engine badge remains localized', () => {
     const { coin } = galaxyHarness()
     const derivation = deriveSelected(coin)
     render(
@@ -101,9 +101,16 @@ describe('N26: zh-TW mode has no residual English strings', () => {
     // engine badge
     expect(screen.queryByText('ENGINE · CONTINUOUS')).not.toBeInTheDocument()
     expect(screen.getByText('引擎 · 持續運作')).toBeInTheDocument()
-    // continuous state label (no active work)
+    // Engine availability is separate from evidence that a task has completed.
+    const pipeline = screen.getByRole('region', { name: 'Hermes 能量管線' })
+    expect(pipeline).toHaveAttribute('data-pipeline-state', 'idle')
+    const activity = within(pipeline).getByRole('status')
+    expect(activity).toHaveTextContent('尚無執行結果')
+    expect(activity).not.toHaveTextContent('已完成')
+    expect(activity).not.toHaveTextContent('run ')
+    expect(activity).not.toHaveTextContent('snapshot ')
     expect(screen.queryByText('CONTINUOUS')).not.toBeInTheDocument()
-    expect(screen.getByText('持續運作')).toBeInTheDocument()
+    expect(screen.queryByText('持續運作')).not.toBeInTheDocument()
   })
 
   it.each(['analyze', 'compare', 'history', 'status', 'costs', 'whale'] as const)(
@@ -231,16 +238,37 @@ describe('N26: zh-TW mode has no residual English strings', () => {
     expect(screen.getByText(/模式：風險評估/)).toBeInTheDocument()
   })
 
-  it('HermesTopBar: "HERMES: <status>" active-state badge uses a localized separator under zh-TW', () => {
+  it('HermesTopBar: localized telemetry disclosure preserves real service states without the duplicate active badge', () => {
     render(
       <HermesI18nProvider>
-        <HermesTopBar />
+        <HermesTopBar version="v0.wp05" trackedCount={5} degradedMessage="overview uplink unavailable" serviceMonitor={{ overview: 'error', health: 'ok' }} />
       </HermesI18nProvider>,
     )
-    // the raw ASCII "HERMES:" (half-width colon) must not leak into zh-TW —
-    // only the fully-localized "HERMES：" (full-width colon) form may appear.
-    expect(screen.queryByText(/HERMES: /)).not.toBeInTheDocument()
-    expect(screen.getByText(/HERMES：/)).toBeInTheDocument()
+    expect(screen.queryByText('HERMES: ACTIVE')).not.toBeInTheDocument()
+    expect(screen.queryByText('HERMES： 運作中')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('下降')).toBeInTheDocument()
+    const chip = screen.getByRole('button', { name: '市場遙測', expanded: false })
+    expect(screen.queryByRole('group', { name: '市場遙測' })).not.toBeInTheDocument()
+    fireEvent.click(chip)
+    expect(chip).toHaveAttribute('aria-expanded', 'true')
+    const panel = screen.getByRole('group', { name: '市場遙測' })
+    expect(within(panel).getByText('部署版本')).toBeInTheDocument()
+    expect(within(panel).getByText('v0.wp05 · dev')).toBeInTheDocument()
+    expect(within(panel).getByText('追蹤資產')).toBeInTheDocument()
+    expect(within(panel).getByText('5')).toBeInTheDocument()
+    expect(within(panel).getByRole('status')).toHaveTextContent('overview uplink unavailable')
+    expect(within(panel).getByText('overview · DOWN')).toBeInTheDocument()
+    expect(within(panel).getByText('health · UP')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '切換語言' }))
+    expect(screen.queryByRole('group', { name: '市場遙測' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'GALAXY TELEMETRY', expanded: true })).toBeInTheDocument()
+    expect(screen.getByLabelText('DEGRADED')).toBeInTheDocument()
+    const englishPanel = screen.getByRole('group', { name: 'GALAXY TELEMETRY' })
+    expect(within(englishPanel).getByText('Deployment version')).toBeInTheDocument()
+    expect(within(englishPanel).getByText('Assets tracked')).toBeInTheDocument()
+    expect(within(englishPanel).getByRole('status')).toHaveTextContent('overview uplink unavailable')
+    expect(within(englishPanel).getByText('overview · DOWN')).toBeInTheDocument()
+    expect(within(englishPanel).getByText('health · UP')).toBeInTheDocument()
   })
 })
 
@@ -419,11 +447,11 @@ describe('N34-1: batch 1 components render localized copy in both locales', () =
       </HermesI18nProvider>,
     )
     expect(await screen.findByText('目前無 asset:arb 的同層比較資料。')).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Peer 同層比較' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '同層資產比較' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'go en' }))
     expect(await screen.findByText('No peer comparison data available for asset:arb yet.')).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Peer Comparison' })).toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: 'Peer 同層比較' })).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Peer asset comparison' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '同層資產比較' })).not.toBeInTheDocument()
   })
 
   it('EcoLinkPage: title switches between zh-TW and en', async () => {

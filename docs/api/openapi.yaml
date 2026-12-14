@@ -2484,6 +2484,189 @@ paths:
         "409": {description: 核准前尚未通過 sandbox 或已有終局決策}
         "429": {$ref: "#/components/responses/AdminAuthRateLimited"}
 
+  /api/byok/providers:
+    get:
+      summary: Ephemeral user-key interpretation registry and default-off policy
+      description: No key, no provider I/O, no-store, no CORS. Does not change formal analysis authority.
+      responses:
+        '200':
+          description: Three official providers, enabled state and operation limits
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OkEnvelope'}
+  /api/byok/models:
+    post:
+      summary: Authenticated metadata only, no generation or inference authorization guarantee
+      description: |
+        Default OFF. Exact configured Origin and secure transport required. No queries,
+        redirects, retries, environment credentials or custom URLs. Key is request-scoped.
+        OpenRouter authenticates with /key before the public models catalog.
+        JSON body <=64 KiB; aggregate evidence context <=12000 characters.
+        Narrative has at most 1024 output tokens and a 30-second total deadline.
+        Timeout/cancel may still incur charges. No formal job, score update or persistence.
+        No-store responses; no CORS. Errors never contain raw provider bodies.
+      parameters:
+        - in: header
+          name: X-TrustForge-Provider-Key
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 4096, writeOnly: true}
+        - in: header
+          name: Origin
+          required: true
+          schema: {type: string}
+        - in: header
+          name: Content-Length
+          required: true
+          schema: {type: integer, minimum: 1, maximum: 65536}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [provider]
+              properties:
+                provider: {type: string, enum: [deepseek, openai, openrouter]}
+      responses:
+        '200':
+          description: Credential accepted now; model_access not_tested, metadata is not generation permission
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OkEnvelope'}
+        '400':
+          description: Invalid request or unavailable model
+        '401':
+          description: Provider authentication or access denied
+        '429':
+          description: Process concurrency cap or provider rate limit; no retry
+        '502':
+          description: Sanitized provider error, unsafe response or unknown timeout outcome
+        '503':
+          description: BYOK disabled before provider I/O
+  /api/byok/test:
+    post:
+      summary: Authenticated metadata only, no generation or inference authorization guarantee
+      description: |
+        Default OFF. Exact configured Origin and secure transport required. No queries,
+        redirects, retries, environment credentials or custom URLs. Key is request-scoped.
+        OpenRouter authenticates with /key before the public models catalog.
+        JSON body <=64 KiB; aggregate evidence context <=12000 characters.
+        Narrative has at most 1024 output tokens and a 30-second total deadline.
+        Timeout/cancel may still incur charges. No formal job, score update or persistence.
+        No-store responses; no CORS. Errors never contain raw provider bodies.
+      parameters:
+        - in: header
+          name: X-TrustForge-Provider-Key
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 4096, writeOnly: true}
+        - in: header
+          name: Origin
+          required: true
+          schema: {type: string}
+        - in: header
+          name: Content-Length
+          required: true
+          schema: {type: integer, minimum: 1, maximum: 65536}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [provider, model]
+              properties:
+                provider: {type: string, enum: [deepseek, openai, openrouter]}
+                model: {type: string, minLength: 1, maxLength: 200}
+      responses:
+        '200':
+          description: Credential accepted now; model_access not_tested, metadata is not generation permission
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OkEnvelope'}
+        '400':
+          description: Invalid request or unavailable model
+        '401':
+          description: Provider authentication or access denied
+        '429':
+          description: Process concurrency cap or provider rate limit; no retry
+        '502':
+          description: Sanitized provider error, unsafe response or unknown timeout outcome
+        '503':
+          description: BYOK disabled before provider I/O
+  /api/byok/narrative:
+    post:
+      summary: One user-paid interpretation, never a formal run
+      description: |
+        Default OFF. Exact configured Origin and secure transport required. No queries,
+        redirects, retries, environment credentials or custom URLs. Key is request-scoped.
+        OpenRouter authenticates with /key before the public models catalog.
+        JSON body <=64 KiB; aggregate evidence context <=12000 characters.
+        Narrative has at most 1024 output tokens and a 30-second total deadline.
+        Timeout/cancel may still incur charges. No formal job, score update or persistence.
+        No-store responses; no CORS. Errors never contain raw provider bodies.
+      parameters:
+        - in: header
+          name: X-TrustForge-Provider-Key
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 4096, writeOnly: true}
+        - in: header
+          name: Origin
+          required: true
+          schema: {type: string}
+        - in: header
+          name: Content-Length
+          required: true
+          schema: {type: integer, minimum: 1, maximum: 65536}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [provider, model, question, confirm_paid]
+              properties:
+                provider: {type: string, enum: [deepseek, openai, openrouter]}
+                model: {type: string, minLength: 1, maxLength: 200}
+                question: {type: string, minLength: 1, maxLength: 2000}
+                confirm_paid: {type: boolean, const: true}
+                evidence_context:
+                  type: object
+                  additionalProperties: false
+                  required: [coin, generated_at, excerpts]
+                  properties:
+                    coin: {type: string, minLength: 1, maxLength: 20}
+                    generated_at: {type: string, minLength: 1, maxLength: 80}
+                    excerpts:
+                      type: array
+                      minItems: 1
+                      maxItems: 20
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required: [source, claim]
+                        properties:
+                          source: {type: string, minLength: 1, maxLength: 120}
+                          claim: {type: string, minLength: 1, maxLength: 1000}
+      responses:
+        '200':
+          description: Plain-text interpretation with requested/returned model, known or unknown usage, formal_run false and persisted false
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OkEnvelope'}
+        '400':
+          description: Invalid request or unavailable model
+        '401':
+          description: Provider authentication or access denied
+        '429':
+          description: Process concurrency cap or provider rate limit; no retry
+        '502':
+          description: Sanitized provider error, unsafe response or unknown timeout outcome
+        '503':
+          description: BYOK disabled before provider I/O
+
 components:
   schemas:
     FormalRunRequest:

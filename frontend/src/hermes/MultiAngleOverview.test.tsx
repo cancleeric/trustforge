@@ -114,6 +114,11 @@ describe('MultiAngleOverview', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /五角度綜合分析|Multi-angle/ })).toBeInTheDocument()
     })
+    expect(screen.getByText('尚無五角度綜合分析結果')).toBeInTheDocument()
+    const submit = screen.getByRole('button', { name: '執行五角度綜合分析' })
+    expect(submit).toHaveAccessibleDescription(/多項分析工作.*未提供本次執行的單次報價.*費用依模型與用量而定/)
+    expect(screen.queryByText(/5×/)).not.toBeInTheDocument()
+    expect(mockSubmitMultiAngle).not.toHaveBeenCalled()
   })
 
   // T5: Submit shows per-angle progress bars
@@ -259,6 +264,8 @@ describe('MultiAngleOverview', () => {
     mockFetchMultiAngleReport.mockResolvedValue({ multi_angle: makeReport({ consensus: '偏多' }) })
     renderWithProvider(<MultiAngleOverview coin="BTC" />)
     expect(await screen.findByText('📈 Bullish', undefined, { timeout: 5000 })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run multi-angle analysis' })).toHaveAccessibleDescription(/multiple analysis tasks.*No per-run price quote is provided.*model and usage/)
+    expect(screen.queryByText(/5×/)).not.toBeInTheDocument()
   })
 
   // T13: decision_state i18n
@@ -341,14 +348,16 @@ describe('MultiAngleOverview', () => {
     renderWithProvider(<MultiAngleOverview coin="BTC" />)
     await act(() => vi.runAllTimersAsync())
     expect(screen.getByText('old summary')).toBeInTheDocument()
-    expect(screen.getByText(/5×/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /五角度綜合分析/ })).toHaveAccessibleDescription(/未提供本次執行的單次報價/)
 
     fireEvent.click(screen.getByRole('button', { name: /五角度綜合分析/ }))
     expect(screen.getByText('old summary')).toBeInTheDocument()
+    expect(screen.getByText(/目前保留顯示上一份分析結果/)).toBeInTheDocument()
     await act(() => vi.advanceTimersByTimeAsync(1200))
 
     expect(screen.queryByText('old summary')).not.toBeInTheDocument()
     expect(screen.getByText('new summary')).toBeInTheDocument()
+    expect(screen.queryByText(/目前保留顯示上一份分析結果/)).not.toBeInTheDocument()
     expect(screen.getByText(/snap-new/)).toBeInTheDocument()
     vi.useRealTimers()
   })
@@ -368,6 +377,7 @@ describe('MultiAngleOverview', () => {
 
     expect(screen.getByText('trusted old report')).toBeInTheDocument()
     expect(screen.getByText('rerun failed')).toBeInTheDocument()
+    expect(screen.getByText(/目前保留顯示上一份分析結果/)).toBeInTheDocument()
     vi.useRealTimers()
   })
 

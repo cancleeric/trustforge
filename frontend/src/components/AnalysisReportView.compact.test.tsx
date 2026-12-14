@@ -38,6 +38,19 @@ function renderWithCompact(compact: boolean) {
 }
 
 describe('AnalysisReportView compact 模式（比較頁）', () => {
+  it('places raw score context beside the gauge without applying its bands to calibrated completeness', () => {
+    const data = makeData()
+    data.report.confidence = 0.49
+    data.report.calibrated_confidence = 0.95
+    data.report.coin = 'ETH'
+    render(<HermesI18nProvider><MemoryRouter><AnalysisReportView data={data} /></MemoryRouter></HermesI18nProvider>)
+    const context = screen.getByTestId('score-context')
+    expect(context).toHaveTextContent('信任分數: 49 / 100')
+    expect(context).toHaveTextContent('本分數的介面區間: 低信任')
+    expect(context).toHaveTextContent('2026-08-01T00:00:00Z')
+    expect(context.parentElement?.querySelector('svg')).toHaveAttribute('aria-label', '資訊完整度（校準後） 95%')
+    expect(within(context).getByRole('link')).toHaveAttribute('href', '/history?coin=ETH&days=7')
+  })
   it('compact=true 時標題用 text-base 而非 text-xl', () => {
     const { container } = renderWithCompact(true)
     const h2 = container.querySelector('h2')!

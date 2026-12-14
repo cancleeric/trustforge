@@ -1,3 +1,5 @@
+import { COMPARISON_NAMES } from '../lib/workspaceNavigation'
+import { useHermesLocaleOptional } from '../hermes/hermesI18n'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { getComparisonSnapshot, registerAnalysisComparison } from '../lib/endpoints'
@@ -119,6 +121,7 @@ function CompareForm({ initial, onSubmit }: { initial: FormState; onSubmit: (val
 }
 
 export default function ComparePage() {
+  const locale = useHermesLocaleOptional()
   const { setData: setHologramData } = useBridgeHologram()
   const [searchParams, setSearchParams] = useSearchParams()
   const params = paramsFromSearch(searchParams)
@@ -200,7 +203,7 @@ export default function ComparePage() {
     <main className="mx-auto flex max-w-6xl flex-col gap-4 px-4 py-6 sm:px-6" style={{ background: 'radial-gradient(ellipse at 50% 0%,var(--color-tf-bg-hero) 0%,var(--color-tf-bg) 72%)', minHeight: 'calc(100vh - 57px)' }}>
       <div className="border-b border-tf-border pb-4">
         <p className="font-mono text-xs font-semibold uppercase text-tf-link">Parallel Hermes runs</p>
-        <h1 className="mt-1 text-2xl font-bold text-tf-text">雙幣比較</h1>
+        <h1 className="mt-1 text-2xl font-bold text-tf-text">{COMPARISON_NAMES.compare[locale]}</h1>
         <p className="mt-1 text-sm text-tf-text2">
           兩份獨立分析並列呈現，各自的信任分/資訊完整度/證據互不干擾，供相對強弱比較。
         </p>
@@ -216,7 +219,7 @@ export default function ComparePage() {
         to="/peer-metrics"
         className="hermes-clip block rounded-lg border border-tf-border bg-tf-card p-3 text-xs text-tf-link no-underline hover:border-tf-link"
       >
-        查看同層 Peer 比較（含 L2 資產，例：asset:arb）→
+        {COMPARISON_NAMES.peer[locale]}{locale === 'zh-TW' ? '（含 L2 資產，例：asset:arb）' : ' (including L2 assets, e.g. asset:arb)'} →
       </Link>
 
       {loading && !data && <LoadingState label={`讀取 ${params.coin} / ${params.coin2} 比較快照中…`} />}
@@ -237,6 +240,7 @@ export default function ComparePage() {
             <AnalysisReportView
               heading={`幣種 A · ${data.report_a.coin}`}
               compact
+              capabilityScope="comparison-side"
               data={{
                 version: data.version,
                 report: data.report_a,
@@ -245,11 +249,13 @@ export default function ComparePage() {
                 trust_components_aggregate: data.trust_components_aggregate_a,
                 price_provenance: data.price_provenance_a,
                 execution_log: data.execution_log,
+                execution_capabilities: data.execution_capabilities_a,
               }}
             />
             <AnalysisReportView
               heading={`幣種 B · ${data.report_b.coin}`}
               compact
+              capabilityScope="comparison-side"
               data={{
                 version: data.version,
                 report: data.report_b,
@@ -258,6 +264,7 @@ export default function ComparePage() {
                 trust_components_aggregate: data.trust_components_aggregate_b,
                 price_provenance: data.price_provenance_b,
                 execution_log: data.execution_log,
+                execution_capabilities: data.execution_capabilities_b,
               }}
             />
           </div>

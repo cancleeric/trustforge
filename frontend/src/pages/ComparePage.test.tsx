@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
-import { render, screen } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { fireEvent, render, screen, within } from '@testing-library/react'
+import { MemoryRouter, useNavigate } from 'react-router-dom'
 import { waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { BridgeHologramProvider } from '../components/BridgeHologramContext'
 import { HermesI18nProvider } from '../hermes/hermesI18n'
-import { getComparisonSnapshot } from '../lib/endpoints'
+import { getComparisonSnapshot, registerAnalysisComparison } from '../lib/endpoints'
 import ComparePage from './ComparePage'
 
 vi.mock('../lib/endpoints', () => ({
@@ -65,7 +65,7 @@ function baseReportPayload() {
 describe('ComparePage · 同層 Peer 比較入口（模組③ Wave 3）', () => {
   it('提供連到獨立 /peer-metrics 頁的連結，不把 Peer 比較掛在 COIN_POOL 雙幣表單上', () => {
     renderPage()
-    const link = screen.getByRole('link', { name: /查看同層 Peer 比較/ })
+    const link = screen.getByRole('link', { name: /同層資產比較/ })
     expect(link).toHaveAttribute('href', '/peer-metrics')
   })
 
@@ -192,4 +192,55 @@ describe('ComparePage · 同層 Peer 比較入口（模組③ Wave 3）', () => 
     // cleanup: 恢復 window size
     window.innerWidth = originalWidth
   })
+})
+
+it.each([
+  { locale: 'zh-TW', compare: '雙幣比較', peer: '同層資產比較' },
+  { locale: 'en', compare: 'Two-coin comparison', peer: 'Peer asset comparison' },
+])('WP06 preserves deep-linked two-coin inputs with localized destination names in $locale', ({ locale, compare, peer }) => {
+  vi.mocked(getComparisonSnapshot).mockClear()
+  vi.mocked(registerAnalysisComparison).mockClear()
+  document.cookie = `trustforge_hermes_locale=${locale}; path=/`
+  try {
+    renderPage('/compare?coin=ETH&coin2=SOL')
+    expect(screen.getByRole('heading', { name: compare })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: new RegExp(peer) })).toHaveAttribute('href', '/peer-metrics')
+    expect(within(screen.getByRole('radiogroup', { name: '幣種 A' })).getByRole('radio', { name: 'ETH' })).toHaveAttribute('aria-checked', 'true')
+    expect(within(screen.getByRole('radiogroup', { name: '幣種 B' })).getByRole('radio', { name: 'SOL' })).toHaveAttribute('aria-checked', 'true')
+    expect(getComparisonSnapshot).not.toHaveBeenCalled()
+    expect(registerAnalysisComparison).not.toHaveBeenCalled()
+  } finally {
+    document.cookie = 'trustforge_hermes_locale=; path=/; max-age=0'
+  }
+})
+
+function ComparisonHistoryButtons() {
+  const navigate = useNavigate()
+  return <><button onClick={() => navigate(-1)}>Back</button><button onClick={() => navigate(1)}>Forward</button></>
+}
+
+it('WP06 aligns coin/coin2/question with history entries without registering analysis', async () => {
+  vi.mocked(registerAnalysisComparison).mockClear()
+  vi.mocked(getComparisonSnapshot).mockResolvedValue({ ok: false, error: { code: 'snapshot_pending', message: 'pending' } })
+  render(<MemoryRouter initialEntries={['/compare?coin=BTC&coin2=ETH&q=first', '/compare?coin=SOL&coin2=BNB&q=second']} initialIndex={1}><HermesI18nProvider><ComparisonHistoryButtons /><BridgeHologramProvider value={{ data: null, setData: vi.fn() }}><ComparePage /></BridgeHologramProvider></HermesI18nProvider></MemoryRouter>)
+  expect(screen.getByLabelText('問題')).toHaveValue('second')
+  fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+  await waitFor(() => expect(screen.getByLabelText('問題')).toHaveValue('first'))
+  expect(within(screen.getByRole('radiogroup', { name: '幣種 A' })).getByRole('radio', { name: 'BTC' })).toHaveAttribute('aria-checked', 'true')
+  expect(within(screen.getByRole('radiogroup', { name: '幣種 B' })).getByRole('radio', { name: 'ETH' })).toHaveAttribute('aria-checked', 'true')
+  fireEvent.click(screen.getByRole('button', { name: 'Forward' }))
+  await waitFor(() => expect(screen.getByLabelText('問題')).toHaveValue('second'))
+  expect(within(screen.getByRole('radiogroup', { name: '幣種 A' })).getByRole('radio', { name: 'SOL' })).toHaveAttribute('aria-checked', 'true')
+  expect(registerAnalysisComparison).not.toHaveBeenCalled()
+})
+
+it('WP06 keeps the existing ComparePage caller without an i18n provider', () => {
+  document.cookie = 'trustforge_hermes_locale=en; path=/'
+  try {
+    render(<MemoryRouter><BridgeHologramProvider value={{ data: null, setData: vi.fn() }}><ComparePage /></BridgeHologramProvider></MemoryRouter>)
+    expect(screen.getByRole('heading', { name: 'Two-coin comparison' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /Peer asset comparison/ })).toHaveAttribute('href', '/peer-metrics')
+  } finally {
+    document.cookie = 'trustforge_hermes_locale=; path=/; max-age=0'
+  }
 })

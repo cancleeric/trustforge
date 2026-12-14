@@ -75,3 +75,41 @@ def test_version_sources_exposes_derived_mismatch(tmp_path: Path) -> None:
     package_path = tmp_path / "frontend/package.json"
     package_path.write_text('{"name":"frontend","version":"9.9.9"}\n', encoding="utf-8")
     assert release_version.version_sources(tmp_path)["frontend/package.json"] == "9.9.9"
+
+
+@pytest.mark.parametrize(
+    ("current", "tags", "level", "expected"),
+    [
+        ("0.29.3", ["v0.29.2"], "patch", "0.29.4"),
+        ("0.29.3", ["v0.30.1"], "patch", "0.30.2"),
+        ("0.29.3", ["v0.29.2"], "minor", "0.30.0"),
+        ("0.29.3", ["v0.29.2"], "major", "1.0.0"),
+        ("0.29.3", [], "patch", "0.29.4"),
+    ],
+)
+def test_main_bump_uses_greater_of_current_and_release_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    current: str, tags: list[str], level: str, expected: str,
+) -> None:
+    _repo(tmp_path, current)
+    monkeypatch.setattr(release_version, "ROOT", tmp_path)
+    monkeypatch.setattr(release_version, "list_release_tags", lambda root: tags)
+    assert release_version.main(["--bump", level]) == 0
+    assert set(release_version.version_sources(tmp_path).values()) == {expected}
+    assert f"## v{expected}" in (tmp_path / "CHANGELOG.md").read_text()
+    assert (tmp_path / f"docs/RELEASE-NOTES-v{expected}.md").is_file()
+
+
+def test_main_bump_rejects_metadata_mismatch_before_any_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _repo(tmp_path, "0.29.3")
+    package = tmp_path / "frontend/package.json"
+    package.write_text('{"name":"frontend","version":"0.29.2"}\n')
+    before = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    monkeypatch.setattr(release_version, "ROOT", tmp_path)
+    monkeypatch.setattr(release_version, "list_release_tags", lambda root: pytest.fail("must reject before remote lookup"))
+    with pytest.raises(RuntimeError, match="inconsistent version sources"):
+        release_version.main(["--bump", "patch"])
+    after = {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert after == before

@@ -141,8 +141,21 @@ export default function AdminPage() {
   // token 主存 React state；初始值嘗試從 sessionStorage 撈（同分頁 reload）
   const [token, setToken] = useState<string | null>(() => loadSessionToken())
   const [tokenInput, setTokenInput] = useState('')
+  const [showToken, setShowToken] = useState(false)
   const [gateError, setGateError] = useState<{ code: string; message: string } | null>(null)
   const [checking, setChecking] = useState(false)
+
+  useEffect(() => {
+    const maskToken = () => setShowToken(false)
+    window.addEventListener('blur', maskToken)
+    window.addEventListener('pagehide', maskToken)
+    document.addEventListener('visibilitychange', maskToken)
+    return () => {
+      window.removeEventListener('blur', maskToken)
+      window.removeEventListener('pagehide', maskToken)
+      document.removeEventListener('visibilitychange', maskToken)
+    }
+  }, [])
 
   const [config, setConfig] = useState<AdminConfigData | null>(null)
   const [audit, setAudit] = useState<AdminAuditRecord[] | null>(null)
@@ -275,6 +288,8 @@ export default function AdminPage() {
 
   const lock = useCallback(() => {
     clearSessionToken()
+    setShowToken(false)
+    setTokenInput('')
     setToken(null)
     setConfig(null)
     setAudit(null)
@@ -297,9 +312,11 @@ export default function AdminPage() {
     if (!token || verifiedRef.current) return
     verifiedRef.current = true
     const controller = new AbortController()
+    let settled = false
     setChecking(true)
     getAdminConfig(token, controller.signal).then((res) => {
       if (controller.signal.aborted) return
+      settled = true
       setChecking(false)
       if (res.ok) {
         applyConfig(res.data)
@@ -310,14 +327,20 @@ export default function AdminPage() {
         setGateError(res.error)
       }
     })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      // A cancelled setup never verified this session. StrictMode's surviving
+      // setup must be able to perform its own read; stale results stay guarded.
+      if (!settled) verifiedRef.current = false
+    }
   }, [token, applyConfig, refreshAudit, refreshBackendProviders, lock])
 
   async function unlock(e: React.FormEvent) {
     e.preventDefault()
+    setShowToken(false)
     const candidate = tokenInput.trim()
     if (!candidate) {
-      setGateError({ code: 'bad_request', message: t('adminEnterTokenPrompt') })
+      setGateError({ code: 'empty_token', message: t('adminEnterTokenPrompt') })
       return
     }
     setChecking(true)
@@ -466,7 +489,7 @@ export default function AdminPage() {
   // ── 閘門畫面 ────────────────────────────────────────────────────────
   if (!token || !config) {
     return (
-      <main className="mx-auto flex max-w-md flex-col gap-4 px-4 py-10 sm:px-6" style={{ background: 'radial-gradient(ellipse at 50% 0%,var(--color-tf-bg-hero) 0%,var(--color-tf-bg) 72%)', minHeight: 'calc(100vh - 57px)' }}>
+      <main className="tf-readable mx-auto flex max-w-md flex-col gap-4 px-4 py-10 sm:px-6" style={{ background: 'radial-gradient(ellipse at 50% 0%,var(--color-tf-bg-hero) 0%,var(--color-tf-bg) 72%)', minHeight: 'calc(100vh - 57px)' }}>
         <h1 className="text-lg font-semibold text-tf-text">{t('adminTitle')}</h1>
         <p className="text-sm text-tf-muted">
           {t('adminGateDescPre')}<code>TRUSTFORGE_ADMIN_TOKEN</code>{t('adminGateDescPost')}
@@ -475,26 +498,50 @@ export default function AdminPage() {
           <LoadingState label={t('adminVerifying')} />
         ) : (
           <form onSubmit={unlock} className="flex flex-col gap-3">
-            <input
-              type="password"
-              // harper LOW / qa L5：`autoComplete="off"` 對現代瀏覽器的密碼
-              // 管理器幾乎無效，反而抑制不了「要不要儲存這個密碼」的提示
-              // ——違反本頁「token 不落任何持久儲存」的哲學（讓瀏覽器密碼
-              // 管理器存了 admin token，等於繞過我們刻意不用 localStorage
-              // 的防線）。`"new-password"` 是瀏覽器公認會抑制儲存提示的值。
-              autoComplete="new-password"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder={t('adminTokenPlaceholder')}
-              aria-label={t('adminTokenAriaLabel')}
-              className="rounded-md border border-tf-border bg-tf-bg px-3 py-2 text-sm text-tf-text"
-            />
-            <button type="submit" className={BTN_PRIMARY} disabled={checking}>
+            <label htmlFor="tf-admin-token" className="text-sm font-medium text-tf-text">
+              {t('adminTokenAriaLabel')}
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <input
+                id="tf-admin-token"
+                type={showToken ? 'text' : 'password'}
+                // Retain the existing browser password-manager hint and storage contract.
+                autoComplete="new-password"
+                autoCapitalize="none"
+                spellCheck={false}
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                placeholder={t('adminTokenPlaceholder')}
+                aria-describedby={gateError ? 'tf-admin-gate-error' : undefined}
+                aria-invalid={gateError?.code === 'empty_token' || undefined}
+                className="min-w-0 flex-1 rounded-md border border-tf-muted bg-tf-bg px-3 py-2 text-sm text-tf-text"
+              />
+              <button
+                type="button"
+                className="tf-action tf-action-secondary"
+                aria-controls="tf-admin-token"
+                aria-pressed={showToken}
+                onClick={() => setShowToken((shown) => !shown)}
+              >
+                {showToken ? t('adminHideToken') : t('adminShowToken')}
+              </button>
+            </div>
+            <button type="submit" className="tf-action tf-action-primary" disabled={checking}>
               {t('adminEnterButton')}
             </button>
           </form>
         )}
-        {gateError && <ErrorState code={gateError.code} message={gateError.message} />}
+        {gateError && (
+          <p id="tf-admin-gate-error" role="alert" className="rounded-md border border-tf-bad p-3 text-sm text-tf-text2">
+            {gateError.code === 'empty_token' ? t('adminEnterTokenPrompt')
+              : gateError.code === 'unauthorized' ? t('adminGateUnauthorized')
+                : gateError.code === 'rate_limited' ? t('adminGateRateLimited')
+                  : gateError.code === 'not_found' || gateError.code === 'parse_error' ? t('adminGateUnavailable')
+                    : gateError.code === 'upstream_error' || gateError.code === 'network_error' ? t('adminGateTemporary')
+                      : gateError.code === 'timeout' ? t('adminGateTimeout')
+                        : t('adminGateFailure')}
+          </p>
+        )}
       </main>
     )
   }

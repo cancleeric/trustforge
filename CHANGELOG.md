@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.30.1 — 2026-12-14
+
+- release: automatic version preparation.
+
+## v0.30.0 — 2026-12-14
+
+- Present truthful source counts and selected-coin freshness, with explicit unknown and snapshot-grid scope.
+- Simplify the main task, empty and idle states, navigation and progressive report disclosure; keep score context and seven-day history independent.
+- Clarify Admin Token visibility/errors, multi-angle workload and user-paid BYOK boundaries without changing authentication or formal-run contracts.
+- Add conservative per-run capability disclosure and improve affected text, controls and reduced-motion presentation.
+- Prepare this version once through the canonical minor-bump tool; local product acceptance and release/production remain pending, linked from the QA delivery index.
+
+## v0.29.6 — 2026-12-13
+
+- Preserve replay snapshot identity without lossy scope aliases and export its exact mint scope.
+- Restore keyboard focus, Escape dismissal and focus return for the three existing onboarding/upgrade dialogs.
+- Make the handoff concurrency test surface worker errors and release its threads reliably.
+
+## v0.29.5 — 2026-12-13
+
+- Added opt-in ephemeral user-key interpretation for DeepSeek, OpenAI and OpenRouter, separate from formal analysis.
+
+## v0.29.4 — 2026-12-12
+
+- fix: explicitly selected private JSON admin configuration and atomic durable audit for isolated local runtimes.
+- fix: automatic version bumps advance beyond both the current canonical version and release tags, rejecting inconsistent metadata before writes.
+
+## v0.29.3 — 2026-12-12
+
+- release: automatic version preparation.
+
 ## v0.29.2 — 2026-12-12
 
 - release: automatic version preparation.

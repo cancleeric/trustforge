@@ -1,14 +1,21 @@
 import type { ReactNode } from 'react'
+import ScoreContext from '../components/ScoreContext'
 import { TIER_COLOR, type GalaxyCoin, type SelectedDerivation, type TrustComponent } from '../lib/hermesData'
 import { jobStateLabel, modeLabel, useHermesI18n } from './hermesI18n'
 import type { AnalysisFlowData, AnalysisJourneyData } from '../lib/endpoints'
-import type { CrossSourceSignal } from '../lib/types'
+import type { CrossSourceSignal, Report } from '../lib/types'
 import GlossaryTerm, { type GlossaryKey } from '../components/GlossaryTerm'
 import WhaleActivityPanel, { type WhaleSummary } from '../components/WhaleActivityPanel'
 
 interface HermesRightRailProps {
+  showScoreContext?: boolean
+  reportRequired?: boolean
+  beginnerMode?: boolean
+  report?: Report
+  runId?: string
   selCoin: GalaxyCoin
   components: TrustComponent[]
+  unavailableComponents?: string[]
   derivation: SelectedDerivation
   displayScore?: number
   derived?: boolean
@@ -22,14 +29,15 @@ interface HermesRightRailProps {
 }
 
 export default function HermesRightRail({
-  selCoin, components, derivation, displayScore, derived, flow, journey, crossSignal, trainingStatus, whaleSummary, onOpenComposite, onOpenDivergence,
+  showScoreContext = true, reportRequired = false, beginnerMode = false, report, runId, selCoin, components, unavailableComponents = [], derivation, displayScore, derived, flow, journey, crossSignal, trainingStatus, whaleSummary, onOpenComposite, onOpenDivergence,
 }: HermesRightRailProps) {
   const { t } = useHermesI18n()
+  const noReport = reportRequired && !report
   const { score, tier, full } = selCoin
   const scoreColor = TIER_COLOR[tier]
-  const scoreLabel = tier === 'healthy' ? t('highTrust') : tier === 'moderate' ? t('moderateTrust') : t('lowTrust')
+  const scoreLabel = noReport ? t('homeReportUnavailable') : tier === 'healthy' ? t('highTrust') : tier === 'moderate' ? t('moderateTrust') : t('lowTrust')
   const scoreDim = tier === 'healthy' ? 'rgba(77,216,224,.13)' : tier === 'moderate' ? 'rgba(232,179,77,.13)' : 'rgba(255,95,95,.14)'
-  const gaugeScore = displayScore ?? score
+  const gaugeScore = noReport ? 0 : displayScore ?? score
   const activeStages = flow?.stages.filter((stage) => stage.current) ?? []
   const queued = flow?.stages.reduce((sum, stage) => sum + stage.queued, 0) ?? 0
   const latestJob = journey?.jobs.find((job) => job.coin === selCoin.name || job.coin === selCoin.id?.toUpperCase())
@@ -41,7 +49,8 @@ export default function HermesRightRail({
 
   const divDock = derivation
   const dockColor = divDock.divColor
-  const divergenceSummary = crossSignal ? crossSignal.summary
+  const divergenceSummary = noReport ? t('homeReportUnavailable') : crossSignal ? crossSignal.summary
+    : report ? t('homeReportNoCrossSignal')
     : tier === 'healthy' ? `${t('alignment')} · Δ ${divDock.divergence}%`
       : tier === 'moderate' ? `${t('monitor')} · Δ ${divDock.divergence}%`
         : `${t('conflict')} · Δ ${divDock.divergence}%`
@@ -66,6 +75,9 @@ export default function HermesRightRail({
       <div style={{ flexShrink: 0, padding: '14px 16px 10px', borderBottom: '1px solid var(--color-hermes-bd)' }}>
       <div style={{ fontSize: 10, letterSpacing: '1.2px', color: 'var(--color-hermes-tx2)' }}>{t('focused')}: <b style={{ color: 'var(--color-hermes-cyan)' }}>{full}</b></div>
 
+      <p className="hermes-score-provenance">{report
+        ? <>{t('homeReportTitle')} · {report.generated_at || t('homeReportTimeUnknown')} · run {runId || t('homeReportTimeUnknown')}</>
+        : noReport ? t('homeReportUnavailable') : t('homeScoreOverview')}</p>
       {/* gauge */}
       <div data-testid="right-rail-trust-panel" style={{ background: 'transparent', padding: 14, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
         <div style={{ alignSelf: 'flex-start', fontSize: 10, letterSpacing: '1.2px', color: 'var(--color-hermes-tx3)', marginBottom: 6 }}><GlossaryTerm term="trustScore" label={t('trustScore')} compact /></div>
@@ -75,12 +87,13 @@ export default function HermesRightRail({
             <circle cx="100" cy="100" r="80" fill="none" style={{ stroke: scoreColor } as React.CSSProperties} strokeWidth="16" strokeLinecap="round" strokeDasharray={arcVal} transform="rotate(135 100 100)" />
           </svg>
           <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}>
-            <div data-testid="right-rail-score" style={{ fontWeight: 700, fontSize: 32, lineHeight: 1, color: scoreColor }}>{gaugeScore}</div>
+            <div data-testid="right-rail-score" style={{ fontWeight: 700, fontSize: 32, lineHeight: 1, color: scoreColor }}>{noReport ? '—' : gaugeScore}</div>
             <div style={{ fontSize: 10, color: 'var(--color-hermes-tx3)', marginTop: 2 }}>/ 100</div>
           </div>
         </div>
         <div style={{ marginTop: 6, fontSize: 11, fontWeight: 600, letterSpacing: '.5px', color: scoreColor, background: scoreDim, border: `1px solid ${scoreColor}`, borderRadius: 4, padding: '3px 10px' }}>{scoreLabel}</div>
       </div>
+      {showScoreContext && <ScoreContext score={noReport ? null : report ? displayScore ?? score : null} generatedAt={report?.generated_at} coin={report?.coin ?? selCoin.name} />}
 
       <div data-testid="right-rail-engine-panel" style={{ background: 'transparent', padding: '9px 12px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9, letterSpacing: 1, color: 'var(--color-hermes-tx3)', marginBottom: 7 }}>
@@ -110,15 +123,18 @@ export default function HermesRightRail({
           改 `flex: 1 0 auto`（可長不可縮）＋拿掉 minHeight:0：右軌自己已經是 overflow-y:auto
           （實測 clientHeight 647 / scrollHeight 686 本來就在滾），空間不夠時讓右軌滾，
           而不是把面板壓扁讓內容逃出去。 */}
-      <div className="hermes-clip" style={{ flex: '1 0 auto', background: 'var(--color-hermes-card)', border: '1px solid var(--color-hermes-bd)', borderRadius: 8, padding: '12px 14px', display: 'flex', flexDirection: 'column' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 10, letterSpacing: '1.6px', color: 'var(--color-hermes-tx3)', marginBottom: 10 }}>
+      <details open={!beginnerMode} className="hermes-clip hermes-score-breakdown" style={{ flex: '1 0 auto', background: 'var(--color-hermes-card)', border: '1px solid var(--color-hermes-bd)', borderRadius: 8, padding: '12px 14px', display: 'flex', flexDirection: 'column' }}>
+        <summary style={{ fontSize: 12, color: 'var(--color-hermes-tx2)', cursor: 'pointer', minHeight: 28 }}>
           {t('trustBreakdown')}
-          {derived && (
+        </summary>
+        <p>{t('homeScoreIndependent')}</p>
+        <div>
+          {derived && !noReport && (
             <GlossaryTerm term="proxy" label={t('overviewProxy')} compact />
           )}
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
-          {components.map((comp) => (
+          {noReport ? <p>{t('homeReportNoReasons')}</p> : components.map((comp) => (
             <div key={comp.label} data-testid={`right-rail-component-${comp.label.toLowerCase().replaceAll(' ', '-')}`} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ width: 7, height: 7, borderRadius: 2, background: comp.barColor, flexShrink: 0 }} />
@@ -131,7 +147,9 @@ export default function HermesRightRail({
             </div>
           ))}
         </div>
+        {!noReport && unavailableComponents.map(label => <p key={label}>{componentLabel(label)}: {t('homeReportTimeUnknown')}</p>)}
         <button
+          disabled={noReport}
           onClick={onOpenComposite}
           style={{ marginTop: 'auto', width: '100%', background: 'transparent', border: '1px solid var(--color-hermes-bd2)', borderRadius: 5, color: 'var(--color-hermes-tx2)', fontSize: 10.5, padding: 7, cursor: 'pointer' }}
           onMouseEnter={(e) => { e.currentTarget.style.borderColor = 'var(--color-hermes-cyan)'; e.currentTarget.style.color = 'var(--color-hermes-tx)' }}
@@ -139,7 +157,7 @@ export default function HermesRightRail({
         >
           {t('fullBreakdown')} →
         </button>
-      </div>
+      </details>
 
       {trainingStatus && <div className="hermes-training-status-slot">{trainingStatus}</div>}
 
@@ -151,7 +169,7 @@ export default function HermesRightRail({
         className="hermes-clip hermes-divergence-dock"
         style={{
           background: divDock.divDim, border: `1px solid ${divDock.divBd}`, borderRadius: 8, padding: '11px 14px',
-          animation: tier === 'danger' ? 'hermes-alert-flash 2.4s ease-in-out infinite' : undefined,
+          animation: !noReport && tier === 'danger' ? 'hermes-alert-flash 2.4s ease-in-out infinite' : undefined,
         }}
         onMouseEnter={(e) => (e.currentTarget.style.transform = 'translateY(-1px)')}
         onMouseLeave={(e) => (e.currentTarget.style.transform = 'none')}
@@ -165,6 +183,7 @@ export default function HermesRightRail({
         <button
           type="button"
           aria-label={`${t('divergence')}：${divergenceSummary}；${t('tapReview')}`}
+          disabled={noReport}
           onClick={onOpenDivergence}
           style={{
             // N36: padding:0 + fontSize 10.5 讓這顆實測只有 204x16，低於 24px。

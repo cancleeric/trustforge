@@ -179,24 +179,6 @@ export const STAGE_DEFS: StageDef[] = [
   { id: 'composite', step: 'STAGE 5', icon: 'Σ', label: 'Composite Score' },
 ]
 
-const SOURCE_CLASSES = [
-  'Primary Market Feed',
-  'Macro Research Desk',
-  'Independent Analyst Network',
-  'Regulatory Filings Monitor',
-  'On-Chain / Settlement Data',
-  'Social Sentiment Scanner',
-]
-const SOURCE_NOTES = [
-  'Directly reflects venue-reported pricing and volume; refreshed live.',
-  'Synthesizes macro desk commentary across major institutions.',
-  'Aggregates independent analyst reads, weighted by track record.',
-  'Tracks official filings and policy announcements as they post.',
-  'Live settlement / on-chain data with no editorial layer.',
-  'Unmoderated social channel — treated as lowest-trust tier by default.',
-]
-const SOURCE_TIMES = ['14:02', '09:18', '14:00', '08:44', '13:50', '11:07']
-
 export interface ScanItem {
   name: string
   time: string
@@ -217,8 +199,8 @@ export interface StageReasoningStep {
 }
 
 export interface SelectedDerivation {
-  scanned: number
-  passedCount: number
+  scanned: number | null
+  passedCount: number | null
   flaggedCount: number
   divergence: number
   divColor: string
@@ -232,14 +214,9 @@ export interface SelectedDerivation {
   steps: StageReasoningStep[]
   components: TrustComponent[]
   /** 階段指標（供底部 StageBar 顯示 metric）。 */
-  stageMetrics: Record<string, { metric: string; unit: string }>
+  stageMetrics: Record<string, { metric: string | null; unit: string }>
 }
 
-const DROP_POOL = [
-  { name: 'Social Sentiment Scanner', reason: 'coordinated posting cluster detected' },
-  { name: 'Community Forum Mirror', reason: 'unverifiable claim, no primary source' },
-  { name: 'Aggregator Relay #4', reason: 'duplicate of already-flagged content' },
-]
 const MANIP_POOL = [
   'Elevated social-sentiment coordination detected on secondary channels',
   'Thin liquidity depth increases susceptibility to short-term shocks',
@@ -248,34 +225,28 @@ const MANIP_POOL = [
   'Single-source dependency on one regional data feed',
 ]
 
-/** 對選定貨幣衍生階段管線 / 掃描 / 跨源背離（移植自設計稿邏輯，
- *  但 scanned 數以 econ 為基準、不依賴真實掃描事件數）。 */
+/** 總覽未提供來源掃描／過濾事件，相關計數必須保持未知。
+ *  econ 僅控制星系大小；同次報告的證據由消費端另外接入。 */
 export function deriveSelected(coin: GalaxyCoin): SelectedDerivation {
-  const { score, tier, econ, full, name } = coin
+  const { score, tier, full, name } = coin
   const divColor = TIER_COLOR[tier]
   const divDim = tier === 'healthy' ? 'rgba(77,216,224,.13)' : tier === 'moderate' ? 'rgba(232,179,77,.13)' : 'rgba(255,95,95,.14)'
   const divBd = tier === 'healthy' ? 'rgba(77,216,224,.4)' : tier === 'moderate' ? 'rgba(232,179,77,.4)' : 'rgba(255,95,95,.45)'
 
-  const scanned = Math.round(60 + econ * 0.9)
-  const passRate = tier === 'healthy' ? 0.14 : tier === 'moderate' ? 0.12 : 0.09
-  const passedCount = Math.round(scanned * passRate)
+  const scanned = null
+  const passedCount = null
   const flaggedCount = tier === 'danger' ? 9 : tier === 'moderate' ? 5 : 2
   const divergence = Math.max(8, Math.min(70, 100 - score - 6))
 
-  const rep = coin.comps[0]
-  const scanItems: ScanItem[] = SOURCE_CLASSES.map((nm, i) => {
-    const cred = Math.max(5, Math.min(99, rep - i * 4 - (i === 5 ? 22 : 0)))
-    return { name: nm, time: SOURCE_TIMES[i], credibility: cred, note: SOURCE_NOTES[i] }
-  })
-  const passedItems = SOURCE_CLASSES.filter((n) => n !== 'Social Sentiment Scanner')
-  const droppedItems = DROP_POOL.slice(0, tier === 'danger' ? 3 : tier === 'moderate' ? 2 : 1)
+  const scanItems: ScanItem[] = []
+  const passedItems: string[] = []
+  const droppedItems: { name: string; reason: string }[] = []
   const crossItems: CrossItem[] = [
     { stance: '▲ BULLISH', claim: `${full} shows resilient demand with steady settlement / usage activity across tracked venues.`, source: 'Macro Research Desk', color: HERMES_CYAN },
     { stance: '▼ BEARISH', claim: `${full} faces policy and macro uncertainty that keep near-term conviction capped.`, source: 'Regulatory Filings Monitor', color: HERMES_RED },
   ]
   const manipulationItems = MANIP_POOL.slice(0, tier === 'danger' ? 4 : tier === 'moderate' ? 2 : 1)
   const steps: StageReasoningStep[] = [
-    { kind: 'FACTS', indent: 0, color: HERMES_CYAN, text: `${scanned} sources scanned across primary, analytical, and social channels for ${name}; ${passedCount} passed reputation and relevance filtering.` },
     { kind: 'INFERENCE', indent: 22, color: HERMES_AMBER, text: `Composite signal reflects ${tier} agreement across corroborating sources, with ${divergence}% divergence between the strongest bullish and bearish reads.` },
     { kind: 'CONCLUSION', indent: 44, color: tier === 'danger' ? HERMES_RED : HERMES_CYAN, text: tier === 'healthy' ? `Confidence is well-supported — ${name} scores ${score}/100, a HIGH TRUST read.` : tier === 'moderate' ? `Confidence is directionally positive but capped by unresolved divergence and manipulation risk — ${score}/100, MODERATE TRUST.` : `Confidence is materially impaired by concentrated manipulation risk and wide source divergence — ${score}/100, LOW TRUST. Treat signals with caution.` },
   ]
@@ -287,9 +258,9 @@ export function deriveSelected(coin: GalaxyCoin): SelectedDerivation {
     barColor: TIER_COLOR[tierOf(coin.comps[i])],
   }))
 
-  const stageMetrics: Record<string, { metric: string; unit: string }> = {
-    scan: { metric: String(scanned), unit: 'scanned' },
-    filter: { metric: String(passedCount), unit: 'passed' },
+  const stageMetrics: Record<string, { metric: string | null; unit: string }> = {
+    scan: { metric: scanned, unit: 'scanned' },
+    filter: { metric: passedCount, unit: 'passed' },
     crossverify: { metric: `${divergence}%`, unit: 'divergence' },
     manipulation: { metric: String(manipulationItems.length), unit: 'flagged' },
     composite: { metric: String(score), unit: '/ 100' },

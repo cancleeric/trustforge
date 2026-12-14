@@ -12,6 +12,10 @@ import { HermesI18nProvider } from '../hermes/hermesI18n'
 import AnalyzePage from './AnalyzePage'
 
 vi.mock('../lib/analysisWip', () => ({ ANALYSIS_FORMAL_WIP: false }))
+vi.mock('../lib/multiAngleEndpoints', async (original) => ({
+  ...await original<typeof import('../lib/multiAngleEndpoints')>(),
+  fetchMultiAngleReport: vi.fn().mockResolvedValue({ multi_angle: null }),
+}))
 vi.mock('../components/AnalysisReportView', () => ({
   default: ({ data }: { data: AnalyzeData }) => (
     <div aria-label="analysis report">{`${data.report.coin}:${data.execution?.run_id}`}</div>
@@ -101,6 +105,7 @@ async function startReplacementRun() {
 describe('AnalyzePage complete-result preservation (#1433)', () => {
   beforeEach(() => {
     sessionStorage.clear()
+    document.cookie = 'trustforge_hermes_locale=; expires=Thu, 01 Jan 1970 00:00:00 UTC'
   })
   afterEach(() => {
     vi.clearAllMocks()
@@ -127,12 +132,13 @@ describe('AnalyzePage complete-result preservation (#1433)', () => {
     )
     await startReplacementRun()
 
-    // The replacement settles as failed: the full-screen error state is only
-    // allowed when there is no prior data (AnalyzePage render contract);
-    // the prior complete result must survive untouched.
+    // Replacement failure is visible beside the retained report; it does not
+    // add a transport retry that could change the existing formal-run contract.
     await waitFor(() => expect(document.querySelector('.hermes-analysis-pending')).toBeNull())
     expect(screen.getByLabelText('analysis report')).toHaveTextContent('BTC:run-prior')
-    expect(screen.queryByRole('button', { name: /^(重試|Retry)$/ })).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('服務異常')
+    expect(screen.getByRole('alert')).toHaveTextContent('目前保留顯示上一份分析結果')
+    expect(screen.queryByTitle('重試')).toBeNull()
   })
 
   it('swaps to the replacement result only once it completes', async () => {

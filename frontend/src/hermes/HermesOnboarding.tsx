@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { rememberHermesOnboarding } from '../lib/beginnerExperience'
+import { useDialogFocus } from '../lib/useDialogFocus'
 import { useHermesI18n } from './hermesI18n'
 
 export default function HermesOnboarding({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -16,16 +17,18 @@ export default function HermesOnboarding({ open, onClose }: { open: boolean; onC
     if (open) setStep(0)
   }, [open])
 
-  if (!open) return null
-  const item = steps[step]
   const finish = () => {
     rememberHermesOnboarding()
     onClose()
   }
+  const dialog = useDialogFocus<HTMLDivElement>(open, finish)
+
+  if (!open) return null
+  const item = steps[step]
 
   return (
-    <div className="hermes-onboarding" role="dialog" aria-modal="true" aria-labelledby="hermes-onboarding-title">
-      <button className="hermes-onboarding-scrim" type="button" aria-label={t('obCloseAria')} onClick={finish} />
+    <div ref={dialog} className="hermes-onboarding" role="dialog" aria-modal="true" aria-labelledby="hermes-onboarding-title" tabIndex={-1}>
+      <button className="hermes-onboarding-scrim" type="button" tabIndex={-1} aria-label={t('obCloseAria')} onClick={finish} />
       <section className="hermes-onboarding-card">
         <div className="hermes-onboarding-eyebrow">{item.eyebrow}</div>
         <h2 id="hermes-onboarding-title">{item.title}</h2>
@@ -43,7 +46,7 @@ export default function HermesOnboarding({ open, onClose }: { open: boolean; onC
           <button type="button" className="is-quiet" onClick={finish}>{t('obSkip')}</button>
           <div>
             {step > 0 && <button type="button" className="is-secondary" onClick={() => setStep((value) => value - 1)}>{t('obPrev')}</button>}
-            <button type="button" className="is-primary" onClick={() => step === steps.length - 1 ? finish() : setStep((value) => value + 1)}>
+            <button type="button" className="is-primary" data-dialog-initial-focus onClick={() => step === steps.length - 1 ? finish() : setStep((value) => value + 1)}>
               {step === steps.length - 1 ? t('obFinish') : t('obNext')}
             </button>
           </div>

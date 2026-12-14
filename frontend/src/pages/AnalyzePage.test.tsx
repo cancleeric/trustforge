@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { useState } from 'react'
 import { MemoryRouter, useNavigate, useSearchParams } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -17,6 +17,10 @@ function LocaleSwitcher({ to }: { to: 'en' | 'zh-TW' }) {
 }
 
 vi.mock('../lib/analysisWip', () => ({ ANALYSIS_FORMAL_WIP: false }))
+vi.mock('../lib/multiAngleEndpoints', async (original) => ({
+  ...await original<typeof import('../lib/multiAngleEndpoints')>(),
+  fetchMultiAngleReport: vi.fn().mockResolvedValue({ multi_angle: null }),
+}))
 vi.mock('../components/AnalysisReportView', () => ({
   default: ({ data }: { data: AnalyzeData }) => <div aria-label="analysis report">{data.report.coin}</div>,
 }))
@@ -162,8 +166,11 @@ describe('AnalyzePage manual execution', () => {
     expect(registerAnalysisQuestion).not.toHaveBeenCalled()
 
     fireEvent.click(screen.getByRole('button', { name: /立即重新分析/ }))
-    // #940：正式送出現在先經確認對話框，確認後才真正註冊。
-    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    // Formal execution and independent user-key interpretation are different actions.
+    const confirmation = screen.getByRole('dialog')
+    expect(confirmation).toHaveTextContent('正式執行僅一次，送出後無法撤回。')
+    expect(within(confirmation).getByRole('button', { name: '確認執行' })).toHaveAccessibleDescription(/未提供本次執行的單次報價.*付費模型/)
+    expect(confirmation).not.toHaveTextContent(/自己的金鑰|獨立解讀|不更新正式分析/)
     fireEvent.click(screen.getByRole('button', { name: '確認執行' }))
     await waitFor(() => expect(registerAnalysisQuestion).toHaveBeenCalledTimes(1))
   })
@@ -493,6 +500,10 @@ describe('AnalyzePage manual execution', () => {
         </MemoryRouter>
       </HermesI18nProvider>,
     )
+    const confirmation = screen.getByRole('dialog')
+    expect(confirmation).toHaveTextContent('A formal run executes exactly once and cannot be undone after submission.')
+    expect(within(confirmation).getByRole('button', { name: 'Confirm run' })).toHaveAccessibleDescription(/No per-run price quote is provided.*paid models/)
+    expect(confirmation).not.toHaveTextContent(/your own key|independent interpretation|trust scores stay unchanged/)
     confirmDeepLinkRun()
 
     expect(screen.getByRole('heading', { name: /Analysis workspace/ })).toBeInTheDocument()

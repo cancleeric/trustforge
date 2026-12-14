@@ -20,7 +20,7 @@ const MODULES = {
 }
 
 export default function HermesModuleDeck({
-  module, onClose, onTelemetry, onBusyChange, resubmitSignal,
+  module, onClose, onTelemetry, onBusyChange, resubmitSignal, formalRunOpener,
 }: {
   module: HermesWorkspaceModule
   onClose: () => void
@@ -34,6 +34,7 @@ export default function HermesModuleDeck({
    * resubmit even when the question text (and therefore the URL) didn't
    * change (see AnalyzePage's N13 fix). */
   resubmitSignal?: number
+  formalRunOpener?: HTMLElement | null
 }) {
   const { t } = useHermesI18n()
   const [data, setData] = useState<BridgeHologramData | null>(null)
@@ -67,7 +68,7 @@ export default function HermesModuleDeck({
           <span className="module-holo-caption">{data?.primaryLabel || module.toUpperCase()} · {data?.total ?? 0} SIGNALS</span>
         </div>
         <div className="hermes-module-deck-scroll">
-          {module === 'analyze' ? <AnalyzePage embedded onBusyChange={onBusyChange} resubmitSignal={resubmitSignal} /> : <Module />}
+          {module === 'analyze' ? <AnalyzePage embedded onBusyChange={onBusyChange} resubmitSignal={resubmitSignal} formalRunOpener={formalRunOpener} /> : <Module />}
         </div>
       </section>
     </BridgeHologramProvider>

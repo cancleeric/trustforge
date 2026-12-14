@@ -3,7 +3,7 @@
 // #1433 AC3：跨 rail 不得重複/衝突渲染同一信任分數——#1432 的修法
 // （scoreInRail）在此釘死：右軌可見時星系圖不得再渲染分數 readout，
 // 右軌收合（窄視埠）時星系圖必須保留分數，行動版不成為零分數頁面。
-import { render } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import CurrencyGalaxy from './CurrencyGalaxy'
 import { buildGalaxyModel } from '../lib/hermesData'
@@ -48,4 +48,17 @@ describe('CurrencyGalaxy score dedup across rails (#1433 AC3)', () => {
     const { container } = renderGalaxy(false)
     expect(scoreTokenCount(container)).toBeGreaterThan(0)
   })
+})
+
+it('WP05 auxiliary galaxy keeps exactly one stable button per coin with no rotating target', () => {
+  const onSelect = vi.fn()
+  const { container } = render(<HermesI18nProvider><CurrencyGalaxy auxiliary model={buildGalaxyModel(null)} selectedId="btc" hoveredId={null} focusPulse={false} onSelect={onSelect} onHover={vi.fn()} /></HermesI18nProvider>)
+  const buttons = screen.getAllByRole('button')
+  expect(buttons).toHaveLength(5)
+  expect(buttons[0]).toHaveAttribute('aria-pressed', 'true')
+  fireEvent.click(buttons[1])
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith('eth')
+  expect(container.querySelector('.hermes-core-star')).toBeNull()
+  expect(container.querySelector('[inert], [aria-hidden="true"]')).toBeNull()
+  expect(scoreTokenCount(container)).toBe(0)
 })

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import HermesTopBar from '../hermes/HermesTopBar'
 import HermesHeroTagline from '../hermes/HermesHeroTagline'
@@ -15,21 +15,24 @@ import HermesModuleDeck, { type HermesWorkspaceModule } from '../hermes/HermesMo
 import type { BridgeHologramData } from '../components/BridgeHologramContext'
 import HermesUpgradeShip from '../hermes/HermesUpgradeShip'
 import HermesOnboarding from '../hermes/HermesOnboarding'
-import HermesBeginnerNarrative from '../components/HermesBeginnerNarrative'
 import HermesMobileDivergenceEntry from '../hermes/HermesMobileDivergenceEntry'
-import TrainingStatusCard from '../components/TrainingStatusCard'
 import AgentCoreStatusBadge from '../components/AgentCoreStatusBadge'
 import { getWhaleSummary } from '../lib/endpoints'
 import type { WhaleSummary } from '../components/WhaleActivityPanel'
 import { defaultQuestionTypeForFocus, isAnalysisFocusId, isQuestionTypeId, type AnalysisFocusId, type QuestionTypeId } from '../lib/analysisTaxonomy'
-import { recommendAnalysisMode, rememberHermesOnboarding, shouldShowHermesOnboarding, type AnalysisModeId } from '../lib/beginnerExperience'
-import HermesFirstRun from '../hermes/HermesFirstRun'
+import { recommendAnalysisMode, type AnalysisModeId } from '../lib/beginnerExperience'
 import { useReducedMotion } from '../lib/useReducedMotion'
 import { useAdaptiveQuality } from '../hermes/useAdaptiveQuality'
 import FpsMeter from '../hermes/FpsMeter'
 import WorkspaceStageDrilldown from '../hermes/WorkspaceStageDrilldown'
 import { buildWorkspaceStageDetails } from '../hermes/workspaceStageDetails'
 import DiandianOnboarding from '../components/DiandianOnboarding'
+import { ByokDialog } from '../components/ByokPanel'
+import { buildByokEvidence } from '../lib/byok'
+import { apiFetch, DEFAULT_TIMEOUT_MS } from '../lib/apiClient'
+import { isStatusData } from '../lib/validators'
+import { summarizeSourceFreshness, type SourceFreshnessReading } from '../lib/sourceFreshness'
+import SourceFreshnessSummary from '../hermes/SourceFreshnessSummary'
 
 export type ServiceMonitorState = 'checking' | 'ok' | 'empty' | 'stale' | 'error'
 
@@ -72,8 +75,10 @@ export default function HermesDashboard() {
     requestedCoin && ['btc', 'eth', 'sol', 'bnb', 'xrp'].includes(requestedCoin) ? requestedCoin : 'btc',
   )
   const [hoveredId, setHoveredId] = useState<string | null>(null)
+  const [idlePipelineExpanded, setIdlePipelineExpanded] = useState(false)
   const [selectedStage, setSelectedStage] = useState<string | null>(null)
   const [phase, setPhase] = useState<'ready' | 'loading'>('ready')
+  const formalRunOpenerRef = useRef<HTMLElement | null>(null)
   // N13 fix: bumped on every explicit left-rail submit click, independent of
   // whether the coin/type/q/mode URL params actually changed. Forwarded to
   // AnalyzePage (via HermesModuleDeck) so it can tell "user explicitly
@@ -83,15 +88,19 @@ export default function HermesDashboard() {
   const [lastOrder, setLastOrder] = useState(false)
   const [startupStep, setStartupStep] = useState(0)
   const [moduleTelemetry, setModuleTelemetry] = useState<BridgeHologramData | null>(null)
+  // Keep the last viewed real report when its workspace unmounts. This is not a latest-report fetch.
+  const [viewedReport, setViewedReport] = useState<BridgeHologramData | null>(null)
+  const handleTelemetry = useCallback((data: BridgeHologramData | null) => {
+    setModuleTelemetry(data)
+    if (data?.analysis?.report.coin.toLowerCase() === selectedId) setViewedReport(data)
+  }, [selectedId])
   const [analysisFlow, setAnalysisFlow] = useState<AnalysisFlowData | null>(null)
   const [analysisJourney, setAnalysisJourney] = useState<AnalysisJourneyData | null>(null)
   const [questionContext, setQuestionContext] = useState<AnalysisQuestionContext | null>(null)
+  const [byokOpen, setByokOpen] = useState(false)
   const [shipOpen, setShipOpen] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
-  const [diandianOnboardingOpen, setDiandianOnboardingOpen] = useState(() => {
-    try { return !document.cookie.split('; ').some(c => c.startsWith('diandian_onboarding_done=1')) } catch { return true }
-  })
-  const [firstRunOpen, setFirstRunOpen] = useState(() => !qaMode && shouldShowHermesOnboarding() && searchParams.get('tour') !== '1')
+  const [diandianOnboardingOpen, setDiandianOnboardingOpen] = useState(false)
   const [beginnerMode, setBeginnerMode] = useState(() => !document.cookie.split('; ').some((item) => item === 'trustforge_hermes_experience=full'))
   // #847：把新手模式掛到 <html> 上。名詞解釋的小卡是 portal 到 <body> 的
   // （見 GlossaryTerm 的 N51 註解），儀表板容器上的 class 傳不進去，只有根節點
@@ -121,7 +130,6 @@ export default function HermesDashboard() {
   const focus: AnalysisFocusId = isAnalysisFocusId(urlFocus) ? urlFocus : recommendAnalysisMode(query)
   const questionType = urlQuestionType ?? defaultQuestionTypeForFocus(focus)
   const [typedLen, setTypedLen] = useState(0)
-  const [focusPulse, setFocusPulse] = useState(false)
   const [displayScore, setDisplayScore] = useState(0)
   const displayScoreRef = useRef(0)
   // 版號要等 getHealth() 回來（實測約 4 秒）才有值。初值原本是 'snapshot'，
@@ -136,6 +144,10 @@ export default function HermesDashboard() {
   const [serviceMonitor, setServiceMonitor] = useState<Record<string, ServiceMonitorState>>({
     overview: 'checking', health: 'checking', sources: 'checking', history: 'checking', costs: 'checking',
   })
+  const [sourceReading, setSourceReading] = useState<SourceFreshnessReading>({ data: null, receivedAt: null, checking: true, failed: false })
+  const sourceSummary = useMemo(() => summarizeSourceFreshness(sourceReading.data, selectedId), [sourceReading.data, selectedId])
+  const sourceSummaryRef = useRef<HTMLDivElement>(null)
+  const [sourceSummaryHeight, setSourceSummaryHeight] = useState(0)
   const [boot, setBoot] = useState({ topbar: false, left: false, galaxy: false, right: false, bottom: false })
   const [loadError, setLoadError] = useState<string | null>(null)
   const requestedModule = searchParams.get('workspace')
@@ -147,6 +159,20 @@ export default function HermesDashboard() {
     ? buildWorkspaceStageDetails(activeModule, locale, moduleTelemetry)
     : []
   const selectedWorkspaceStage = workspaceStageDetails.find((stage) => stage.id === selectedStage)
+
+  useLayoutEffect(() => {
+    const element = sourceSummaryRef.current
+    if (!element) return
+    const measure = () => {
+      const height = element.getBoundingClientRect().height
+      if (Number.isFinite(height) && height >= 0) setSourceSummaryHeight(current => current === height ? current : height)
+    }
+    measure()
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null
+    observer?.observe(element)
+    window.addEventListener('resize', measure)
+    return () => { observer?.disconnect(); window.removeEventListener('resize', measure) }
+  }, [startupComplete, locale, sourceReading, selectedId])
 
   // N70（CEO：「新手模式不要動選單，動作是切回首頁、中間顯示新手板」）：
   // 新手模式原本的作用是把左軌導覽砍到只剩「分析」——把功能藏起來，新手反而
@@ -176,24 +202,6 @@ export default function HermesDashboard() {
     // Onboarding is intentionally evaluated once per page entry.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-
-  const leaveFirstRun = useCallback(() => {
-    rememberHermesOnboarding()
-    setFirstRunOpen(false)
-  }, [])
-
-  const startFirstRun = useCallback((coin: string, mode: AnalysisModeId, question: string) => {
-    rememberHermesOnboarding()
-    setFirstRunOpen(false)
-    setPhase('loading')
-    setLastOrder(true)
-    setSelectedId(coin.toLowerCase())
-    // N70：原本這行漏了 catalyst（catalyst 在後端是 HYPOTHESIS，
-    // analysis_flow.py:61），跟 `defaultQuestionTypeForFocus` 各說各話。改成直接
-    // 用同一個函式，兩邊不可能再分岔。
-    const type = defaultQuestionTypeForFocus(mode)
-    setSearchParams({ coin, type, q: question, mode, workspace: 'analyze' })
-  }, [setSearchParams])
 
   const toggleShip = useCallback(() => {
     if (shipOpen) { setShipOpen(false); return }
@@ -227,8 +235,10 @@ export default function HermesDashboard() {
     setSelectedId(id)
     const next = new URLSearchParams(searchParams)
     next.set('coin', id.toUpperCase())
+    const defaultQuery = `分析${selectedId.toUpperCase()}近期市場狀況，整合多源資料`
+    if (searchParams.has('q') || query !== defaultQuery) next.set('q', query)
     setSearchParams(next, { replace: true })
-  }, [searchParams, setSearchParams])
+  }, [query, searchParams, selectedId, setSearchParams])
 
   // Boot sequence is presentation, never an availability gate. Slow or failed
   // channels continue reporting through the bridge monitor after entry.
@@ -297,26 +307,25 @@ export default function HermesDashboard() {
   }, [activeModule])
 
   const buildHermesMessage = useCallback((sel: GalaxyCoin, ph: 'ready' | 'loading'): string => {
-    const scanned = Math.round(60 + sel.econ * 0.9)
-    const tierText = sel.tier === 'healthy' ? t('highTrust') : sel.tier === 'moderate' ? t('moderateTrust') : t('lowTrust')
     if (locale === 'zh-TW') return ph === 'loading'
-      ? `正在分析 ${sel.full}，交叉核對 ${scanned} 個來源…`
-      : `正在追蹤 ${sel.full}。綜合信任分數 ${sel.score}/100，${tierText}。${sel.tier === 'healthy' ? '訊號乾淨，目前不需處置。' : sel.tier === 'moderate' ? '建議在增加曝險前持續監控來源分歧。' : '完整性訊號下降，建議謹慎。'}`
+      ? `正在分析 ${sel.full}，來源掃描數尚未取得…`
+      : `目前選中 ${sel.name}。請填寫任務並送出；分數概覽不代表這個問題的分析結果。`
     return ph === 'loading'
-      ? `Analyzing ${sel.full}… cross-referencing ${scanned} sources.`
-      : `Tracking ${sel.full}. Composite trust score ${sel.score}/100 — ${tierText}. ` +
-      (sel.tier === 'healthy' ? 'Signal is clean; no action required.'
-        : sel.tier === 'moderate' ? 'Recommend monitoring divergence before increasing exposure.'
-          : 'Advise caution — integrity signals are degraded.')
-  }, [locale, t])
+      ? `Analyzing ${sel.full}… source scan count is unavailable.`
+      : `${sel.name} selected. Write a task and submit; the overview score is not an analysis of this question.`
+  }, [locale])
 
   const typeTimer = useRef<ReturnType<typeof setInterval> | null>(null)
   const scoreTimer = useRef<ReturnType<typeof setInterval> | null>(null)
-  const pulseTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const bootTimers = useRef<ReturnType<typeof setTimeout>[]>([])
 
   const animateScoreTo = useCallback((target: number) => {
     if (scoreTimer.current) clearInterval(scoreTimer.current)
+    if (reducedMotion) {
+      displayScoreRef.current = target
+      setDisplayScore(target)
+      return
+    }
     const start = displayScoreRef.current
     const t0 = Date.now()
     const dur = 500
@@ -327,13 +336,7 @@ export default function HermesDashboard() {
       setDisplayScore(next)
       if (t >= 1 && scoreTimer.current) clearInterval(scoreTimer.current)
     }, 25)
-  }, [])
-
-  const triggerFocusPulse = useCallback(() => {
-    setFocusPulse(true)
-    if (pulseTimer.current) clearTimeout(pulseTimer.current)
-    pulseTimer.current = setTimeout(() => setFocusPulse(false), 500)
-  }, [])
+  }, [reducedMotion])
 
   // 常駐系統永遠先顯示 last-known-good/fallback，再於背景持續刷新。
   useEffect(() => {
@@ -426,16 +429,43 @@ export default function HermesDashboard() {
 
   // 啟動時完整自檢；進入艦橋後持續監控所有唯讀系統通道。
   useEffect(() => {
+    let active = true
+    let generation = 0
+    let latestSourceOutcome = 0
     const controllers = new Set<AbortController>()
     const inspect = () => {
+      const requestGeneration = ++generation
       const controller = new AbortController()
       controllers.add(controller)
-      const checks: Record<string, string> = {
-        sources: '/api/status',
+      const isLive = () => active && !controller.signal.aborted
+      const isCurrent = () => isLive() && generation === requestGeneration
+      const publishSourceFailure = () => {
+        // A previous timeout may settle just after the next poll starts. Keep
+        // that failure visible unless a newer request has already completed.
+        if (!isLive() || requestGeneration < latestSourceOutcome) return
+        latestSourceOutcome = requestGeneration
+        setSourceReading(current => ({ ...current, checking: generation !== requestGeneration, failed: true }))
+        setServiceMonitor(current => ({ ...current, sources: 'error' }))
       }
+      setSourceReading(current => ({ ...current, checking: true }))
+      const checks: Record<string, string> = { sources: '/api/status' }
       if (activeModule !== 'history') checks.history = '/api/history?coin=BTC&days=30'
       void Promise.all(Object.entries(checks).map(async ([name, url]) => {
         try {
+          if (name === 'sources') {
+            const result = await apiFetch(url, undefined, isStatusData, { signal: controller.signal, cache: 'no-store', timeoutMs: DEFAULT_TIMEOUT_MS })
+            if (!result.ok) {
+              publishSourceFailure()
+              return [name, 'error'] as const
+            }
+            if (!isCurrent()) return [name, 'checking'] as const
+            latestSourceOutcome = requestGeneration
+            setSourceReading({ data: result.data, receivedAt: Date.now(), checking: false, failed: false })
+            const { fresh, stale, missing } = result.data.freshness
+            const state: ServiceMonitorState = fresh === 0 && stale === 0 && missing > 0 ? 'empty' : stale > 0 || missing > 0 ? 'stale' : 'ok'
+            setServiceMonitor(current => ({ ...current, sources: state }))
+            return [name, state] as const
+          }
           const response = await fetch(url, { signal: controller.signal, cache: 'no-store', headers: { Accept: 'application/json' } })
           const envelope: unknown = await response.json()
           if (!response.ok || typeof envelope !== 'object' || envelope === null || !('ok' in envelope) || envelope.ok !== true || !('data' in envelope)) {
@@ -443,30 +473,26 @@ export default function HermesDashboard() {
           }
           const data = envelope.data
           if (typeof data !== 'object' || data === null) return [name, 'error'] as const
-          if (name === 'sources' && 'freshness' in data && typeof data.freshness === 'object' && data.freshness !== null) {
-            const freshness = data.freshness as Record<string, unknown>
-            const fresh = typeof freshness.fresh === 'number' ? freshness.fresh : 0
-            const stale = typeof freshness.stale === 'number' ? freshness.stale : 0
-            const missing = typeof freshness.missing === 'number' ? freshness.missing : 0
-            if (fresh === 0 && stale === 0 && missing > 0) return [name, 'empty'] as const
-            if (stale > 0 || missing > 0) return [name, 'stale'] as const
-          }
           if (name === 'history' && 'history' in data && Array.isArray(data.history) && data.history.length === 0) {
             return [name, 'empty'] as const
           }
           return [name, 'ok'] as const
         } catch {
+          if (name === 'sources') publishSourceFailure()
           return [name, 'error'] as const
         }
       })).then((entries) => {
         controllers.delete(controller)
-        if (controller.signal.aborted) return
-        setServiceMonitor((current) => ({ ...current, ...Object.fromEntries(entries) }))
+        if (!active || controller.signal.aborted) return
+        // Sources publish through their generation guard above; history keeps
+        // its existing completion policy and cannot re-publish an older source result.
+        setServiceMonitor((current) => ({ ...current, ...Object.fromEntries(entries.filter(([name]) => name !== 'sources')) }))
       })
     }
     inspect()
     const timer = window.setInterval(inspect, activeModule ? 30_000 : 10_000)
     return () => {
+      active = false
       window.clearInterval(timer)
       controllers.forEach((controller) => controller.abort())
     }
@@ -487,8 +513,7 @@ export default function HermesDashboard() {
     const sel = model.byId[selectedId]
     if (!sel) return
     animateScoreTo(sel.score)
-    triggerFocusPulse()
-  }, [selectedId, model, animateScoreTo, triggerFocusPulse])
+  }, [selectedId, model, animateScoreTo])
 
   // ── 打字機動畫：以 buildHermesMessage 的結果為唯一真相來源。
   // buildHermesMessage 依 locale 重新產生，任何導致訊息內容改變的因素
@@ -523,7 +548,6 @@ export default function HermesDashboard() {
     return () => {
       if (typeTimer.current) clearInterval(typeTimer.current)
       if (scoreTimer.current) clearInterval(scoreTimer.current)
-      if (pulseTimer.current) clearTimeout(pulseTimer.current)
     }
   }, [])
 
@@ -536,8 +560,9 @@ export default function HermesDashboard() {
     return () => window.removeEventListener('keydown', closeOnEscape)
   }, [selectedStage])
 
-  const onSubmit = useCallback(() => {
+  const onSubmit = useCallback((opener: HTMLElement) => {
     if (!query.trim()) return
+    formalRunOpenerRef.current = opener
     setPhase('loading')
     setLastOrder(true)
     const search = new URLSearchParams({
@@ -586,37 +611,42 @@ export default function HermesDashboard() {
     setSelectedStage(null)
   }, [activeModule])
 
+  const homeReport = viewedReport?.analysis?.report.coin.toLowerCase() === selectedId ? viewedReport : null
+  const matchingTelemetry = moduleTelemetry?.analysis && moduleTelemetry.analysis.report.coin.toLowerCase() !== selectedId ? null : moduleTelemetry
+  const visibleTelemetry = !activeModule ? matchingTelemetry?.analysis ? matchingTelemetry : homeReport : activeModule === 'analyze' ? matchingTelemetry ?? homeReport : matchingTelemetry
+  const pipelineActive = Boolean(visibleTelemetry?.analysis || visibleTelemetry?.runId || visibleTelemetry?.pipelineStages?.length || phase === 'loading' || analysisFlow?.stages.some(stage => stage.current || stage.queued > 0))
+  const pipelineExpanded = pipelineActive || idlePipelineExpanded
   const selCoin = model.byId[selectedId]
   const derivation = deriveSelected(selCoin)
-  const telemetryScore = moduleTelemetry?.trustScore == null
+  const telemetryScore = visibleTelemetry?.trustScore == null
     ? null
-    : Math.round((moduleTelemetry.trustScore <= 1 ? moduleTelemetry.trustScore * 100 : moduleTelemetry.trustScore))
+    : Math.round((visibleTelemetry.trustScore <= 1 ? visibleTelemetry.trustScore * 100 : visibleTelemetry.trustScore))
   const hudCoin: GalaxyCoin = telemetryScore == null ? selCoin : {
     ...selCoin,
-    name: moduleTelemetry?.primaryLabel || selCoin.name,
-    full: moduleTelemetry?.primaryLabel || selCoin.full,
+    name: visibleTelemetry?.primaryLabel || selCoin.name,
+    full: visibleTelemetry?.primaryLabel || selCoin.full,
     score: telemetryScore,
     tier: tierOf(telemetryScore),
   }
   const hudDerivation = deriveSelected(hudCoin)
   const componentColor = (score: number) => score >= 75 ? HERMES_CYAN : score >= 50 ? HERMES_AMBER : HERMES_RED
-  const rawComponents = moduleTelemetry?.componentScores
+  const rawComponents = visibleTelemetry?.componentScores
   const hudComponents: TrustComponent[] = rawComponents ? [
     ['Reputation', rawComponents.reputation, COMPONENT_WEIGHTS[0]],
     ['Corroboration', rawComponents.corroboration, COMPONENT_WEIGHTS[1]],
     ['Recency', rawComponents.recency, COMPONENT_WEIGHTS[2]],
     ['Manipulation resistance', rawComponents.resistance, COMPONENT_WEIGHTS[3]],
-  ].map(([label, value, weight]) => {
+  ].filter(([, value]) => value != null).map(([label, value, weight]) => {
     const score = value == null ? 0 : Math.round(Number(value) * 100)
     return { label: String(label), score, weight: Number(weight), barColor: componentColor(score) }
-  }) : derivation.components
+  }) : visibleTelemetry?.analysis ? [] : derivation.components
 
   const hermesFull = buildHermesMessage(selCoin, phase)
   const telemetryMessage = telemetryScore == null
     ? null
     : locale === 'zh-TW'
-      ? `${hudCoin.full} 本次執行完成。綜合信任分數 ${telemetryScore}/100，${hudCoin.tier === 'healthy' ? t('highTrust') : hudCoin.tier === 'moderate' ? t('moderateTrust') : t('lowTrust')}。右側拆解與下方能量管線已鎖定本次 run。`
-      : `${hudCoin.full} run complete. Composite trust score ${telemetryScore}/100. The right breakdown and engine pipeline are locked to this run.`
+      ? `${hudCoin.full} ${t('homeReportTitle')} · ${telemetryScore}/100。`
+      : `${hudCoin.full} · ${t('homeReportTitle')} · ${telemetryScore}/100.`
   const hermesMessage = telemetryMessage ?? hermesFull.slice(0, typedLen)
   const failedServices = Object.entries(serviceMonitor).filter(([, state]) => state === 'error').map(([name]) => name)
   const globalError = failedServices.length ? `${failedServices.join(', ')} uplink unavailable` : loadError
@@ -636,11 +666,9 @@ export default function HermesDashboard() {
     )
   }
 
-  if (firstRunOpen) return <HermesFirstRun onStart={startFirstRun} onSkip={leaveFirstRun} />
-
   return (
-    <div className={`hermes-root hermes-dashboard${activeModule ? ' is-module-open' : ''}${qaMode ? ' is-qa-mode' : ''}`} style={{ width: '100vw', height: '100dvh', overflow: 'hidden', background: '#02040a' }}>
-      <div className="hermes-frame" style={{ width: '100%', height: '100%', position: 'relative', overflow: 'hidden', background: 'radial-gradient(ellipse at 50% 30%,var(--color-hermes-bg-hero) 0%,#02040a 72%)', color: 'var(--color-hermes-tx)', border: '1px solid rgba(140,190,210,.08)', boxShadow: '0 60px 160px rgba(0,0,0,.7)' }}>
+    <div className={`hermes-root hermes-dashboard${activeModule ? ' is-module-open' : ' is-home-task'}${pipelineExpanded ? ' is-pipeline-expanded' : ' is-pipeline-collapsed'}${qaMode ? ' is-qa-mode' : ''}`} style={{ width: '100vw', height: '100dvh', overflow: 'hidden', background: '#02040a' }}>
+      <div className="hermes-frame" style={{ '--hermes-source-health-height': `${sourceSummaryHeight}px`, width: '100%', height: '100%', position: 'relative', overflow: 'hidden', background: 'radial-gradient(ellipse at 50% 30%,var(--color-hermes-bg-hero) 0%,#02040a 72%)', color: 'var(--color-hermes-tx)', border: '1px solid rgba(140,190,210,.08)', boxShadow: '0 60px 160px rgba(0,0,0,.7)' } as CSSProperties}>
         {/* scanline + vignette */}
         <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2, background: 'repeating-linear-gradient(rgba(255,255,255,.015) 0px,rgba(255,255,255,.015) 1px,transparent 1px,transparent 3px)' }} />
         <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2, boxShadow: 'inset 0 0 160px rgba(0,0,0,.65)' }} />
@@ -654,13 +682,18 @@ export default function HermesDashboard() {
           <HermesTopBar costLedger={costLedger} version={runtimeVersion} degradedMessage={globalError} beginnerMode={beginnerMode} trackedCount={model.coins.length} tierCounts={model.tierCounts} serviceMonitor={serviceMonitor} runtimeStatus={<AgentCoreStatusBadge locale={locale} />} />
         </div>
 
-        <HermesHeroTagline />
+        {byokOpen && <ByokDialog onClose={() => setByokOpen(false)} evidence={buildByokEvidence(moduleTelemetry?.analysis)} />}
+      <HermesHeroTagline />
+        <div ref={sourceSummaryRef} className="hermes-source-health-strip">
+          <SourceFreshnessSummary summary={sourceSummary} reading={sourceReading} locale={locale} />
+        </div>
 
-        {beginnerMode && !activeModule && <HermesBeginnerNarrative />}
 
 
         <div className="hermes-boot-layer" style={{ opacity: boot.left ? 1 : 0, transition: 'opacity .5s ease-out' }}>
           <HermesLeftRail
+            byokOpen={byokOpen}
+            onByok={() => setByokOpen(true)}
             hermesMessage={hermesMessage}
             hasOrder={lastOrder}
             focus={focus}
@@ -674,6 +707,8 @@ export default function HermesDashboard() {
             questionContext={questionContext}
             onRecallQuestion={setQuery}
             beginnerMode={beginnerMode}
+            report={homeReport?.analysis ?? null}
+            onCoinSelect={selectCoin}
             onChooseIntent={chooseIntent}
             /* N70：頂欄只留顯示，所有可按的都在左軌。 */
             activeModule={activeModule}
@@ -690,20 +725,19 @@ export default function HermesDashboard() {
         </div>
 
         <div
-          className={`hermes-boot-layer${activeModule ? ' hermes-galaxy-background' : ''}`}
+          className="hermes-boot-layer hermes-galaxy-auxiliary"
           data-region="galaxy"
-          aria-hidden={activeModule ? true : undefined}
-          inert={activeModule ? true : undefined}
           style={{
-            opacity: boot.galaxy ? (activeModule ? 0.28 : 1) : 0,
+            opacity: boot.galaxy ? 1 : 0,
             transition: 'opacity .6s ease-out',
           }}
         >
           <CurrencyGalaxy
+            auxiliary
             model={model}
             selectedId={selectedId}
             hoveredId={hoveredId}
-            focusPulse={focusPulse}
+            focusPulse={false}
             onSelect={selectCoin}
             onHover={setHoveredId}
             scoreInRail={!isRightRailCollapsed}
@@ -713,15 +747,23 @@ export default function HermesDashboard() {
         {!isRightRailCollapsed && (
           <div className="hermes-boot-layer" style={{ opacity: boot.right ? 1 : 0, transition: 'opacity .5s ease-out' }}>
             <HermesRightRail
+              showScoreContext={activeModule !== 'analyze' && activeModule !== 'compare'}
+              reportRequired={!activeModule || activeModule === 'analyze'}
+              beginnerMode={beginnerMode}
+              report={visibleTelemetry?.analysis?.report}
+              runId={visibleTelemetry?.analysis?.execution?.run_id}
               selCoin={hudCoin}
               components={hudComponents}
+              unavailableComponents={visibleTelemetry?.analysis ? [
+                ['Reputation', rawComponents?.reputation], ['Corroboration', rawComponents?.corroboration],
+                ['Recency', rawComponents?.recency], ['Manipulation resistance', rawComponents?.resistance],
+              ].filter(([, score]) => score == null).map(([label]) => String(label)) : []}
               displayScore={telemetryScore ?? displayScore}
-              derived={!rawComponents}
+              derived={!rawComponents && !visibleTelemetry?.analysis}
               flow={analysisFlow}
               journey={analysisJourney}
-              crossSignal={moduleTelemetry?.analysis?.report.cross_source_signal}
+              crossSignal={visibleTelemetry?.analysis?.report.cross_source_signal}
               derivation={hudDerivation}
-              trainingStatus={<TrainingStatusCard />}
               whaleSummary={whaleSummary}
               onOpenComposite={() => setSelectedStage('composite')}
               onOpenDivergence={() => setSelectedStage('divergence')}
@@ -733,16 +775,16 @@ export default function HermesDashboard() {
             但仍留在 DOM 裡可聚焦、可被輔具讀到（實測 900x760 六個模組全中，
             「跨來源分歧?」與「點擊查看 →」兩顆鈕的點擊點都被面板攔走）。
             前景是工作區時就不該有這個看不見的陷阱，直接不 render。 */}
-        {!activeModule && (
+        {!activeModule && homeReport?.analysis?.report.cross_source_signal && (
           <HermesMobileDivergenceEntry
             derivation={hudDerivation}
-            crossSignal={moduleTelemetry?.analysis?.report.cross_source_signal}
+            crossSignal={visibleTelemetry?.analysis?.report.cross_source_signal}
             onOpen={() => setSelectedStage('divergence')}
           />
         )}
 
         <div className="hermes-boot-layer" style={{ opacity: boot.bottom ? 1 : 0, transition: 'opacity .5s ease-out' }}>
-          <StageBar flow={analysisFlow} mode={activeModule} telemetry={moduleTelemetry} activity={{ status: phase, coin: selectedId.toUpperCase(), mode: focus, question: query.trim() }} selCoin={hudCoin} derivation={hudDerivation} selectedStage={selectedStage} onSelectStage={(id) => setSelectedStage((s) => (s === id ? null : id))} />
+          <StageBar expanded={pipelineExpanded} onToggle={pipelineActive ? undefined : () => setIdlePipelineExpanded(value => !value)} flow={analysisFlow} mode={activeModule} telemetry={visibleTelemetry} activity={{ status: phase, coin: selectedId.toUpperCase(), mode: focus, question: query.trim() }} selCoin={hudCoin} derivation={hudDerivation} selectedStage={selectedStage} onSelectStage={(id) => setSelectedStage((s) => (s === id ? null : id))} />
         </div>
 
         {selectedStage && (
@@ -750,11 +792,11 @@ export default function HermesDashboard() {
             <button className="hermes-drilldown-scrim" type="button" aria-label={t('close')} onClick={() => setSelectedStage(null)} />
             {selectedWorkspaceStage
               ? <WorkspaceStageDrilldown detail={selectedWorkspaceStage} onClose={() => setSelectedStage(null)} />
-              : <StageDrilldown telemetry={moduleTelemetry} journey={analysisJourney} flow={analysisFlow} selCoin={hudCoin} derivation={hudDerivation} selectedStage={selectedStage} onClose={() => setSelectedStage(null)} />}
+              : <StageDrilldown telemetry={visibleTelemetry} journey={analysisJourney} flow={analysisFlow} selCoin={hudCoin} derivation={hudDerivation} selectedStage={selectedStage} onClose={() => setSelectedStage(null)} />}
           </>
         )}
 
-        {activeModule && <HermesModuleDeck module={activeModule} onClose={closeModule} onTelemetry={setModuleTelemetry} onBusyChange={handleModuleBusyChange} resubmitSignal={resubmitSignal} />}
+        {activeModule && <HermesModuleDeck module={activeModule} onClose={closeModule} onTelemetry={handleTelemetry} onBusyChange={handleModuleBusyChange} resubmitSignal={resubmitSignal} formalRunOpener={formalRunOpenerRef.current} />}
 
         {/* N72（CEO：「這把畫面擋住了，而且沒有疊層的感覺，使用者會誤會」）：
             升級控制台原本只有面板、沒有背幕，滿版蓋上去像換頁。補上跟

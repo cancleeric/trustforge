@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { getHistory } from '../lib/endpoints'
-import { computeTrendDelta, trendComparisonLabel } from '../lib/trustTrend'
+import { computeTrendDelta, historyDateRange, trendComparisonLabel } from '../lib/trustTrend'
+import { useHermesI18n } from '../hermes/hermesI18n'
 import type { HistoryData } from '../lib/types'
 import { ErrorState, LoadingState } from './StatusStates'
 
@@ -8,7 +9,7 @@ import { ErrorState, LoadingState } from './StatusStates'
 // 慣例 code-split 成獨立 chunk。
 const TrustHistoryChart = lazy(() => import('./TrustHistoryChart'))
 
-const TREND_DAYS = 14
+const TREND_DAYS = 7
 
 /** #89：AnalysisReportView 嵌入的「信任趨勢」區塊——複用 `HistoryPage.tsx`
  * 已上線的資料來源（`/api/history`）、優雅降級文案與顏色邏輯，只是換個
@@ -21,6 +22,7 @@ const TREND_DAYS = 14
  * 也不讀 `/api/overview`，維持「單畫面單 key」不變量。
  */
 export default function TrustTrendSection({ coin }: { coin: string }) {
+  const { t, locale } = useHermesI18n()
   const [data, setData] = useState<HistoryData | null>(null)
   const [error, setError] = useState<{ code: string; message: string } | null>(null)
   const [loading, setLoading] = useState(true)
@@ -46,19 +48,24 @@ export default function TrustTrendSection({ coin }: { coin: string }) {
   }, [coin])
 
   const trend = data ? computeTrendDelta(data.history) : null
+  const range = data ? historyDateRange(data.history) : null
 
   return (
     <div className="hermes-clip rounded-lg border border-tf-border bg-tf-card p-4">
-      <h3 className="mb-2 text-sm font-semibold text-tf-text">信任趨勢</h3>
+      <h3 className="mb-2 text-sm font-semibold text-tf-text">{t('trendTitle')}</h3>
+      <p className="text-xs text-tf-muted">{t('scoreHistoryIndependent')}</p>
+      <p className="text-xs text-tf-muted">{t('trendWindow')}</p>
+      <p className="text-xs text-tf-muted">{t('trendUnits')}</p>
 
-      {loading && <LoadingState label="信任趨勢載入中…" />}
+      {loading && <LoadingState label={t('trendLoading')} />}
       {!loading && error && <ErrorState code={error.code} message={error.message} />}
 
       {!loading && !error && data && (
         <div className="flex flex-col gap-3">
+          <p className="text-xs text-tf-muted">{range ? t('trendRange', { ...range, count: data.history.length }) : t('trendRangeUnknown', { count: data.history.length })}</p>
           {trend?.kind === 'delta' && (
             <p className="tf-num text-sm text-tf-text">
-              {coin} 信任分：{trend.latest.trust_score.toFixed(2)}{' '}
+              {coin} {t('trustScore')}: {trend.latest.trust_score.toFixed(2)}{' '}
               <span
                 className={
                   trend.delta > 0 ? 'text-tf-good' : trend.delta < 0 ? 'text-tf-bad' : 'text-tf-muted'
@@ -68,14 +75,14 @@ export default function TrustTrendSection({ coin }: { coin: string }) {
                 {trend.delta > 0 ? '+' : ''}
                 {trend.delta.toFixed(2)}
               </span>{' '}
-              <span className="text-tf-muted">（{trendComparisonLabel(trend.previous, trend.latest)}）</span>
+              <span className="text-tf-muted">（{trendComparisonLabel(trend.previous, trend.latest, locale)}）</span>
             </p>
           )}
-          {trend?.kind === 'no-baseline' && <p className="text-sm text-tf-muted">尚無對比基準</p>}
+          {trend?.kind === 'no-baseline' && <p className="text-sm text-tf-muted">{t('trendNoBaseline')}</p>}
 
           {data.history.length === 0 && (
             <div className="rounded-lg border border-tf-border bg-tf-bg p-4 text-center text-sm text-tf-muted">
-              {coin} 歷史累積中——排程尚未寫入任何按日快照，稍後再回來看看。
+              {t('trendEmpty', { coin })}
             </div>
           )}
           {data.history.length > 0 && data.history.length < 3 && (
@@ -83,11 +90,11 @@ export default function TrustTrendSection({ coin }: { coin: string }) {
               className="rounded-lg border border-tf-warn bg-[color-mix(in_srgb,var(--color-tf-warn)_8%,transparent)] p-3 text-xs text-tf-warn"
               role="status"
             >
-              目前僅累積 {data.history.length} 筆資料點，趨勢線尚不具代表性，持續累積中。
+              {t('trendSparse', { count: data.history.length })}
             </div>
           )}
           {data.history.length > 0 && (
-            <Suspense fallback={<LoadingState label="趨勢圖載入中…" />}>
+            <Suspense fallback={<LoadingState label={t('trendChartLoading')} />}>
               <TrustHistoryChart history={data.history} />
             </Suspense>
           )}

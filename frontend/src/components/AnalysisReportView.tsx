@@ -1,6 +1,7 @@
 import { lazy, Suspense, useId, useRef, useState, type KeyboardEvent } from 'react'
 import type { AnalyzeData } from '../lib/types'
 import ConfidenceGauge from './ConfidenceGauge'
+import ScoreContext from './ScoreContext'
 import TrustBreakdown from './TrustBreakdown'
 import FactsInferenceLadder from './FactsInferenceLadder'
 import KeyBasisList from './KeyBasisList'
@@ -21,6 +22,8 @@ import AnnotatedText from './AnnotatedText'
 import { useHermesI18n } from '../hermes/hermesI18n'
 import AssetIntrinsicShadowPanel from './AssetIntrinsicShadowPanel'
 import ProConPanel from './ProConPanel'
+import ExecutionCapabilitiesSummary from './ExecutionCapabilitiesSummary'
+import type { CapabilityScope } from '../lib/executionCapabilities'
 
 // recharts（含 d3 相依）體積大，code-split 成獨立 chunk，不拖慢首屏/其餘頁面
 // 的初始 JS 下載（credit-safe build 不受影響，純前端載入效能考量）。
@@ -54,7 +57,7 @@ function evidenceKindCounts(data: AnalyzeData): Array<[string, number]> {
  * （「幣種 A」/「幣種 B」），單幣頁不需要。`mode` 亦可選——來自請求參數
  * （`AnalyzeParams['type']`），非 `AnalyzeData` 回應本身的欄位，單純用來
  * 在標題列顯示本次分析用的模式（呼應設計稿 R2 mode: multi_source 標籤）。 */
-export default function AnalysisReportView({ data, heading, mode, compact }: { data: AnalyzeData; heading?: string; mode?: string; compact?: boolean }) {
+export default function AnalysisReportView({ data, heading, mode, compact, capabilityScope = 'single' }: { data: AnalyzeData; heading?: string; mode?: string; compact?: boolean; capabilityScope?: CapabilityScope }) {
   const { t } = useHermesI18n()
   const [evidenceOpen, setEvidenceOpen] = useState(false)
   const [deepDiveTab, setDeepDiveTab] = useState<DeepDiveTab>('trust')
@@ -146,14 +149,19 @@ export default function AnalysisReportView({ data, heading, mode, compact }: { d
         </div>
         <h3 id="executive-summary-title" className="sr-only">Executive Summary</h3>
         <div className={`grid grid-cols-1 gap-4 ${compact ? '' : 'xl:grid-cols-[220px_minmax(0,1fr)]'}`}>
-          <ConfidenceGauge
-            calibratedConfidence={data.report.calibrated_confidence}
-            rawConfidence={data.report.confidence}
-            decisionState={data.report.decision_state}
-          />
+          <div className="flex min-w-0 flex-col gap-2">
+            <ConfidenceGauge
+              calibratedConfidence={data.report.calibrated_confidence}
+              rawConfidence={data.report.confidence}
+              decisionState={data.report.decision_state}
+            />
+            <ScoreContext showScore score={typeof data.report.confidence === 'number' ? Math.round(data.report.confidence * 100) : null} generatedAt={data.report.generated_at} coin={data.report.coin} />
+          </div>
           <PlainLanguageResultSummary data={data} />
         </div>
       </section>
+
+      <ExecutionCapabilitiesSummary value={data.execution_capabilities} execution={data.execution} scope={capabilityScope} />
 
       <ProConPanel
         evidence={data.evidence}

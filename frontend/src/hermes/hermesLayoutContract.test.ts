@@ -8,11 +8,14 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 describe('Hermes responsive bridge layout contract', () => {
-  it('keeps training status and divergence in the right rail flow without overlapping layers', () => {
+  it('moves training out of the right rail into the existing status destination', () => {
     const dashboard = readFileSync(path.join(__dirname, '..', 'pages', 'HermesDashboard.tsx'), 'utf8')
     const rightRail = readFileSync(path.join(__dirname, 'HermesRightRail.tsx'), 'utf8')
 
-    expect(dashboard).toContain('trainingStatus={<TrainingStatusCard />}')
+    expect(dashboard).not.toContain('TrainingStatusCard')
+    const status = readFileSync(path.join(__dirname, '..', 'pages', 'StatusPage.tsx'), 'utf8')
+    expect(status).toContain('系統學習資訊')
+    expect(status).toContain('{learningOpen && <TrainingStatusCard />}')
     expect(dashboard).not.toContain('hermes-training-status-layer')
     expect(rightRail).toContain('zIndex: 5')
     expect(rightRail).toContain('className="hermes-training-status-slot"')
@@ -70,8 +73,8 @@ describe('Hermes responsive bridge layout contract', () => {
     expect(dashboard).toContain('<HermesUpgradeShip')
     expect(dashboard).toContain('getHermesUpgrades')
     expect(dashboard).toContain('data-region="galaxy"')
-    expect(dashboard).toContain("activeModule ? ' hermes-galaxy-background' : ''")
-    expect(dashboard).toContain('inert={activeModule ? true : undefined}')
+    expect(dashboard).toContain('className="hermes-boot-layer hermes-galaxy-auxiliary"')
+    expect(dashboard).not.toContain('inert={activeModule ? true : undefined}')
     expect(dashboard).toContain('activeModule ? 10_000 : 1500')
     expect(dashboard).toContain("activeModule !== 'history'")
     expect(dashboard).toContain("const requestedModule = searchParams.get('workspace')")
@@ -362,7 +365,11 @@ describe('N74 頂欄下拉面板不得被工作區蓋住', () => {
   const css = readFileSync(path.join(__dirname, 'hermes.css'), 'utf8')
 
   it('頂欄本身要疊在 module deck 之上（它是 stacking context，面板加數字沒用）', () => {
-    const m = topbar.match(/height: 'var\(--hermes-top\)', zIndex: (\d+)/)
+    // N74 protects the parent stacking context, independently of its height.
+    // Bound the style object by the actual root class, never a child popover.
+    const root = topbar.match(/<div\b[^>]*?\bclassName="hermes-topbar"[^>]*?\bstyle=\{\{([\s\S]*?)\}\}/)
+    expect(root).not.toBeNull()
+    const m = root![1].match(/\bzIndex:\s*(\d+)/)
     expect(m).not.toBeNull()
     const topbarZ = Number(m![1])
     const deck = css.slice(css.indexOf('.hermes-module-deck'))
@@ -376,7 +383,7 @@ describe('N74 頂欄下拉面板不得被工作區蓋住', () => {
 describe('N75 被工作區蓋住的區塊不得留在 DOM 當隱形陷阱', () => {
   it('分歧卡只在沒有開工作區時 render', () => {
     const dash = readFileSync(path.join(__dirname, '..', 'pages', 'HermesDashboard.tsx'), 'utf8')
-    expect(dash).toMatch(/\{!activeModule && \(\s*<HermesMobileDivergenceEntry/)
+    expect(dash).toMatch(/\{!activeModule && homeReport\?\.analysis\?\.report.cross_source_signal && \(\s*<HermesMobileDivergenceEntry/)
   })
 })
 
@@ -408,15 +415,12 @@ describe('N78 左軌收合的 details 不得佔位', () => {
   })
 })
 
-describe('N76 對話區：pane 不捲，訊息串才捲', () => {
+describe('WP04 task first, secondary content stays reachable', () => {
   const rail = readFileSync(path.join(__dirname, 'HermesLeftRail.tsx'), 'utf8')
-
-  it('pane overflowY 是 hidden、訊息串 minHeight 是 0', () => {
-    // 兩處要一起成立才會綠：pane 若是 auto，整塊（含 composer）一起捲走；
-    // 訊息串若留 minHeight:140，pane 改 hidden 反而把 composer 裁掉。
-    // 實測 6 個尺寸（960x800 / 1024x900 / 1100x950 / 1279x900 /
-    // 1024x600 / 900x560）在只改其中一處時全 RED，兩處都改後 15/15 綠。
-    expect(rail).toContain("minHeight: 300, overflowY: 'hidden'")
+  it('places the single composer before scrollable examples and conversation', () => {
+    expect(rail).toContain("minHeight: 300, overflowY: 'auto'")
+    expect(rail.indexOf('<textarea')).toBeLessThan(rail.indexOf('className="hermes-task-helpers"'))
+    expect(rail.indexOf('className="hermes-task-helpers"')).toBeLessThan(rail.indexOf('className="hermes-task-conversation"'))
     expect(rail).toContain("flex: 1, minHeight: 0, overflowY: 'auto'")
   })
 })

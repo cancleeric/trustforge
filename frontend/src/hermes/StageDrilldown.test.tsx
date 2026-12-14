@@ -178,8 +178,8 @@ function telemetryNoEvidence(): BridgeHologramData {
  *  都必須有白話說明」，避免之後改版把它刪掉或只補其中幾關。 */
 describe('StageDrilldown 每一關都要說明自己在做什麼（N72）', () => {
   const cases: Array<[string, RegExp]> = [
-    ['scan', /全部撈回來/],
-    ['filter', /丟掉不可信/],
+    ['scan', /蒐集與這個幣相關的公開資訊/],
+    ['filter', /評估來源品質與可用性/],
     ['crossverify', /互相對照/],
     ['manipulation', /人為推動/],
     ['composite', /加權合成/],
@@ -216,8 +216,8 @@ describe('StageDrilldown composite drawer', () => {
       </HermesI18nProvider>,
     )
 
-    // Evidence branch should show the scanned count label (zh-TW: '已掃描')
-    const scannedLabels = screen.getAllByText(/已掃描/)
+    // Retained evidence count must not be labeled an original source-scan count.
+    const scannedLabels = screen.getAllByText(/報告證據/)
     expect(scannedLabels.length).toBeGreaterThanOrEqual(1)
   })
 
@@ -259,7 +259,7 @@ describe('StageDrilldown composite drawer', () => {
     expect(screen.queryByText('ohlcv-csv')).not.toBeInTheDocument()
 
     // Should show scanned count 0
-    expect(screen.getByText(/已掃描/)).toBeInTheDocument()
+    expect(screen.getByText('報告證據 0')).toBeInTheDocument()
   })
 
   it('download button produces JSON with evidence, trust_radar, and execution_log', () => {
@@ -305,5 +305,46 @@ describe('StageDrilldown composite drawer', () => {
     )
 
     expect(screen.queryByText('⬇ JSON')).not.toBeInTheDocument()
+  })
+})
+
+describe('source provenance is required before displaying scan/filter details', () => {
+  it.each(['scan', 'filter', 'composite'])('%s: no same-run analysis shows unknown, not template source records', (selectedStage) => {
+    render(
+      <HermesI18nProvider>
+        <StageDrilldown
+          selCoin={selCoin}
+          derivation={{ ...fallbackDerivation, scanItems: [{ name: 'template-source', time: '14:02', credibility: 90, note: 'not observed' }] }}
+          selectedStage={selectedStage}
+          onClose={vi.fn()}
+        />
+      </HermesI18nProvider>,
+    )
+    expect(screen.getByRole('status')).toHaveTextContent('來源掃描與過濾數未取得')
+    expect(screen.queryByText('template-source')).not.toBeInTheDocument()
+    expect(screen.queryByText('src-a')).not.toBeInTheDocument()
+    expect(screen.queryByText('src-d')).not.toBeInTheDocument()
+  })
+
+  it('preserves explicit zero counts from an empty same-run report', () => {
+    render(
+      <HermesI18nProvider>
+        <StageDrilldown selCoin={selCoin} derivation={fallbackDerivation} selectedStage="filter" onClose={vi.fn()} telemetry={telemetryNoEvidence()} />
+      </HermesI18nProvider>,
+    )
+    expect(screen.getByText('無操縱旗標 · 0')).toBeInTheDocument()
+    expect(screen.getByText('有操縱旗標 · 0')).toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
+  it('keeps report evidence counts scoped to retained evidence rather than collection totals', () => {
+    render(
+      <HermesI18nProvider>
+        <StageDrilldown selCoin={selCoin} derivation={fallbackDerivation} selectedStage="scan" onClose={vi.fn()} telemetry={telemetryWithEvidence()} />
+      </HermesI18nProvider>,
+    )
+    expect(screen.getByText('本次報告保留的 2 筆可追溯證據；不代表來源蒐集階段的原始文件總數。')).toBeInTheDocument()
+    expect(screen.getByText('ohlcv-csv')).toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 })
