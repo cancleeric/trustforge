@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { useRef, useState } from 'react'
+import { StrictMode, useRef, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FormalRunConfirmDialog } from './FormalRunConfirm'
 import { HermesI18nProvider } from '../hermes/hermesI18n'
@@ -10,6 +10,75 @@ beforeEach(() => { document.cookie = 'trustforge_hermes_locale=zh-TW; path=/' })
 afterEach(() => vi.restoreAllMocks())
 
 describe('FormalRunConfirm original opener lifecycle', () => {
+  it.each([false, true])('StrictMode keeps focus in the open dialog when stale cleanup used RAF=%s', async (disableInitially) => {
+    const cancel = vi.fn()
+    const confirm = vi.fn()
+    function Host({ disableDuringDialog }: { disableDuringDialog: boolean }) {
+      const [open, setOpen] = useState(false)
+      const openerRef = useRef<HTMLButtonElement>(null)
+      return <><button ref={openerRef} disabled={open && disableDuringDialog} onClick={() => setOpen(true)}>strict opener</button>
+        {open && <FormalRunConfirmDialog coin="BTC" mode="risk" question="Synthetic StrictMode fixture"
+          returnFocusTarget={openerRef.current} onConfirm={confirm}
+          onCancel={() => { cancel(); setOpen(false) }} />}</>
+    }
+    const tree = (disabled: boolean) => <StrictMode><HermesI18nProvider><Host disableDuringDialog={disabled} /></HermesI18nProvider></StrictMode>
+    const view = render(tree(disableInitially))
+    const opener = screen.getByRole('button', { name: 'strict opener' })
+    opener.focus()
+    const focus = vi.spyOn(opener, 'focus')
+    fireEvent.click(opener)
+    await act(async () => { await Promise.resolve() })
+    // Let a queued first-cleanup RAF run only after the same opener is enabled.
+    // This exercises both stale-microtask and stale-RAF return-focus paths.
+    if (disableInitially) view.rerender(tree(false))
+    await act(async () => { await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())) })
+    expect(screen.getByRole('button', { name: '確認執行' })).toHaveFocus()
+    expect(focus).not.toHaveBeenCalled()
+    expect(cancel).not.toHaveBeenCalled()
+    expect(confirm).not.toHaveBeenCalled()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(opener).toHaveFocus())
+    expect(opener.isConnected).toBe(true)
+    expect(opener).toBeEnabled()
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(confirm).not.toHaveBeenCalled()
+  })
+
+  it('does not steal focus from another control after the dialog is removed', async () => {
+    const opener = document.createElement('button')
+    const other = document.createElement('button')
+    document.body.append(opener, other)
+    try {
+      opener.focus()
+      const view = render(<HermesI18nProvider><FormalRunConfirmDialog coin="BTC" mode="risk"
+        question="Synthetic other-focus fixture" onConfirm={vi.fn()} onCancel={vi.fn()} /></HermesI18nProvider>)
+      const focus = vi.spyOn(opener, 'focus')
+      other.focus()
+      view.unmount()
+      await act(async () => { await Promise.resolve() })
+      expect(other).toHaveFocus()
+      expect(focus).not.toHaveBeenCalled()
+    } finally { opener.remove(); other.remove() }
+  })
+
+  it('does not refocus an opener in an inert subtree after unmount', async () => {
+    const section = document.createElement('section')
+    const opener = document.createElement('button')
+    section.append(opener)
+    document.body.append(section)
+    try {
+      opener.focus()
+      const view = render(<HermesI18nProvider><FormalRunConfirmDialog coin="BTC" mode="risk"
+        question="Synthetic inert fixture" onConfirm={vi.fn()} onCancel={vi.fn()} /></HermesI18nProvider>)
+      const focus = vi.spyOn(opener, 'focus')
+      section.setAttribute('inert', '')
+      view.unmount()
+      await act(async () => { await Promise.resolve() })
+      expect(focus).not.toHaveBeenCalled()
+    } finally { section.remove() }
+  })
+
   it('retains the original node through disabled/re-enabled and callback rerenders, using the latest cancel', async () => {
     const cancel = vi.fn()
     const confirm = vi.fn()

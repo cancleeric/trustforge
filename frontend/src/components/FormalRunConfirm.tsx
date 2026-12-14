@@ -8,10 +8,13 @@ export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCanc
   const confirming = useRef(false)
   const costHintId = useId()
   const openerRef = useRef(returnFocusTarget)
+  const focusGenerationRef = useRef(0)
   const cancelRef = useRef(onCancel)
   cancelRef.current = onCancel
 
   useEffect(() => {
+    // StrictMode replay invalidates deferred restores from the prior setup.
+    const generation = ++focusGenerationRef.current
     // The host remembers its actual opener before its loading/disabled commit.
     // Capture once: callback rerenders must not replace that node with Confirm.
     const previouslyFocused = openerRef.current ?? document.activeElement as HTMLElement | null
@@ -32,15 +35,15 @@ export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCanc
         first.focus()
       }
     }
+    const restoreFocus = () => {
+      if (focusGenerationRef.current !== generation || !previouslyFocused?.isConnected || previouslyFocused.matches(':disabled') || previouslyFocused.closest('[inert]')) return
+      const active = document.activeElement
+      if (active !== document.body && active !== document.documentElement && active !== previouslyFocused && !dialog?.contains(active)) return
+      previouslyFocused.focus({ preventScroll: true })
+    }
     document.addEventListener('keydown', handleKeyDown)
     return () => {
       document.removeEventListener('keydown', handleKeyDown)
-      const restoreFocus = () => {
-        if (!previouslyFocused?.isConnected || previouslyFocused.matches(':disabled') || previouslyFocused.closest('[inert]')) return
-        const active = document.activeElement
-        if (active !== document.body && active !== document.documentElement && active !== previouslyFocused && !dialog?.contains(active)) return
-        previouslyFocused.focus({ preventScroll: true })
-      }
       // Let the host's cancel/URL commit settle; never enable a control or
       // change busy/run state merely to focus it. One frame covers a pending
       // disabled→enabled commit, without waiting for a later running job.
