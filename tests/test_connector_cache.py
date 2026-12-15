@@ -54,6 +54,7 @@ from trustforge.ingestion.cache import (
     JsonCacheBackend,
     SQLiteCacheBackend,
     cache_get,
+    cache_get_many,
     cache_key,
     cache_set,
     cache_set_if_newer,
@@ -61,6 +62,7 @@ from trustforge.ingestion.cache import (
     doc_to_dict,
     get_cache_backend,
     get_freshness_snapshot,
+    get_trust_history,
     stale_after_for,
 )
 from trustforge.ledger import DynamoDBLedger, JsonlLedger
@@ -600,6 +602,171 @@ def test_cache_get_degradation_out_or_aggregation_across_multiple_calls(monkeypa
     assert out == {"used_fallback": True}
     cache_get(backend, cache_key("coindesk", "ETH"), degradation_out=out)  # 第二次：primary 正常
     assert out == {"used_fallback": True}, "後面 primary 成功不該把 degraded 訊號覆蓋回 False"
+
+
+def test_cache_get_many_uses_batch_primary_once(tmp_path):
+    class _BatchBackend:
+        def __init__(self):
+            self.calls = 0
+            self.keys: list[str] = []
+
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("batch-capable backend 不該逐 key 呼叫 get()")
+
+        def get_many(self, keys):
+            self.calls += 1
+            self.keys = list(keys)
+            return {key: {"docs": [], "fetched_at": 10.0} for key in keys}
+
+        def set(self, key, docs, fetched_at, ttl_seconds=None):
+            raise AssertionError("不該被呼叫")
+
+    backend = _BatchBackend()
+    out: dict[str, bool] = {}
+    result = cache_get_many(
+        backend, ["coindesk:BTC", "coindesk:ETH", "coindesk:BTC"],
+        degradation_out=out,
+    )
+    assert result == {
+        "coindesk:BTC": {"docs": [], "fetched_at": 10.0},
+        "coindesk:ETH": {"docs": [], "fetched_at": 10.0},
+    }
+    assert backend.calls == 1
+    assert backend.keys == ["coindesk:BTC", "coindesk:ETH"]
+    assert out == {"used_fallback": False}
+
+
+def test_cache_get_many_falls_back_once_to_json_on_primary_batch_failure(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRUSTFORGE_CACHE_JSON_PATH", str(tmp_path / "fallback_cache.json"))
+    JsonCacheBackend().set("coindesk:BTC", [{"x": 1}], 42.0)
+
+    class _BrokenBatchBackend:
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("primary batch failure 後不該逐 key 打 primary")
+
+        def get_many(self, keys):
+            raise RuntimeError("primary batch unavailable")
+
+        def set(self, key, docs, fetched_at, ttl_seconds=None):
+            raise AssertionError("不該被呼叫")
+
+    out: dict[str, bool] = {}
+    result = cache_get_many(
+        _BrokenBatchBackend(), ["coindesk:BTC", "coindesk:ETH"],
+        degradation_out=out,
+    )
+    assert result["coindesk:BTC"] == {"docs": [{"x": 1}], "fetched_at": 42.0}
+    assert result["coindesk:ETH"] is None
+    assert out == {"used_fallback": True}
+
+
+def test_cache_get_many_strict_raises_when_primary_batch_and_fallback_both_fail(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("TRUSTFORGE_CACHE_JSON_PATH", str(tmp_path / "fallback_cache.json"))
+    monkeypatch.setattr(
+        JsonCacheBackend, "get",
+        lambda self, key: (_ for _ in ()).throw(OSError("fallback disk also broken")),
+    )
+
+    class _BrokenBatchBackend:
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("primary batch failure 後不該逐 key 打 primary")
+
+        def get_many(self, keys):
+            raise RuntimeError("primary batch unavailable")
+
+    with pytest.raises(CacheReadFailure):
+        cache_get_many(_BrokenBatchBackend(), ["coindesk:BTC"], strict=True)
+
+
+def test_cache_get_many_does_not_mark_degraded_when_fallback_also_fails(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("TRUSTFORGE_CACHE_JSON_PATH", str(tmp_path / "fallback_cache.json"))
+    monkeypatch.setattr(
+        JsonCacheBackend, "get",
+        lambda self, key: (_ for _ in ()).throw(OSError("fallback disk broken")),
+    )
+
+    class _BrokenBatchBackend:
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("primary batch failure 後不該逐 key 打 primary")
+
+        def get_many(self, keys):
+            raise RuntimeError("primary batch unavailable")
+
+    out: dict[str, bool] = {}
+    result = cache_get_many(
+        _BrokenBatchBackend(), ["coindesk:BTC", "coindesk:ETH"], degradation_out=out
+    )
+    assert result == {"coindesk:BTC": None, "coindesk:ETH": None}
+    assert out == {}
+
+
+def test_freshness_snapshot_batches_targets_when_backend_supports_get_many():
+    now = time.time()
+
+    class _BatchFreshnessBackend:
+        def __init__(self):
+            self.calls = 0
+            self.keys: list[str] = []
+
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("batch-capable backend 不該逐 key 呼叫 get()")
+
+        def get_many(self, keys):
+            self.calls += 1
+            self.keys = list(keys)
+            return {keys[0]: {"docs": [], "fetched_at": now}}
+
+        def set(self, key, docs, fetched_at, ttl_seconds=None):
+            raise AssertionError("不該被呼叫")
+
+    backend = _BatchFreshnessBackend()
+    snapshot = get_freshness_snapshot(
+        backend=backend,
+        source_names=["coindesk", "cointelegraph"],
+        coins=["BTC", "ETH"],
+        strict=True,
+    )
+    assert backend.calls == 1
+    assert len(backend.keys) == 4
+    assert len(snapshot) == 4
+    assert snapshot[0]["status"] == "fresh"
+    assert [row["status"] for row in snapshot[1:]] == ["missing", "missing", "missing"]
+
+
+def test_trust_history_batches_days_when_backend_supports_get_many():
+    class _BatchHistoryBackend:
+        def __init__(self):
+            self.calls = 0
+            self.keys: list[str] = []
+
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("batch-capable backend 不該逐 key 呼叫 get()")
+
+        def get_many(self, keys):
+            self.calls += 1
+            self.keys = list(keys)
+            return {
+                key: {"docs": [{"coin": "BTC", "trust_score": 0.5}], "fetched_at": 1.0}
+                for key in keys
+            }
+
+        def set(self, key, docs, fetched_at, ttl_seconds=None):
+            raise AssertionError("不該被呼叫")
+
+    backend = _BatchHistoryBackend()
+    history = get_trust_history(
+        "BTC", 3, backend=backend, end_date="2026-12-15", strict=True
+    )
+    assert backend.calls == 1
+    assert len(backend.keys) == 3
+    assert [entry["date"] for entry in history] == [
+        "2026-12-13", "2026-12-14", "2026-12-15",
+    ]
+    assert all(entry["trust_score"] == 0.5 for entry in history)
 
 
 def test_freshness_snapshot_degradation_out_reflects_partial_fallback_usage(monkeypatch, tmp_path):

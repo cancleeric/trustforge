@@ -5,7 +5,7 @@ import time
 from collections import Counter
 from typing import Any, Iterable
 
-from .ingestion.cache import CacheBackend, cache_get, cache_key
+from .ingestion.cache import CacheBackend, cache_get, cache_get_many, cache_key
 
 
 def dashboard(
@@ -18,14 +18,24 @@ def dashboard(
     degraded_stale_after: float | None = None,
 ) -> dict[str, Any]:
     observed_at = time.time() if now is None else now
+    specs = [
+        (coin, source, cache_key(source, coin))
+        for coin in sorted(set(coins))
+        for source in sorted(set(sources))
+    ]
+    batched = hasattr(backend, "get_many")
+    batch_entries = (
+        cache_get_many(backend, [key for _, _, key in specs])
+        if batched
+        else {}
+    )
     rows = []
-    for coin in sorted(set(coins)):
-        for source in sorted(set(sources)):
-            entry = cache_get(backend, cache_key(source, coin))
-            fetched = float((entry or {}).get("fetched_at", 0.0) or 0.0)
-            ttl = float((entry or {}).get("ttl", 0.0) or 0.0)
-            state = "missing" if entry is None else ("stale" if ttl and ttl <= observed_at else "fresh")
-            rows.append({"coin": coin, "source": source, "state": state, "fetched_at": fetched or None, "age_sec": round(observed_at - fetched, 1) if fetched else None, "document_count": len((entry or {}).get("docs") or [])})
+    for coin, source, key in specs:
+        entry = batch_entries.get(key) if batched else cache_get(backend, key)
+        fetched = float((entry or {}).get("fetched_at", 0.0) or 0.0)
+        ttl = float((entry or {}).get("ttl", 0.0) or 0.0)
+        state = "missing" if entry is None else ("stale" if ttl and ttl <= observed_at else "fresh")
+        rows.append({"coin": coin, "source": source, "state": state, "fetched_at": fetched or None, "age_sec": round(observed_at - fetched, 1) if fetched else None, "document_count": len((entry or {}).get("docs") or [])})
     recent_runs = list(runs)
     failures = Counter(str(item) for run in recent_runs for item in (run.get("failures") or []))
 

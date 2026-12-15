@@ -7545,13 +7545,21 @@ def _handle_api_overview(client_ip: str = "") -> tuple[int, str]:
     except TooManyRequests as exc:
         return 429, _json_envelope_err("rate_limited", str(exc))
 
-    from .ingestion.cache import TRUST_SNAPSHOT_SOURCE, cache_get, cache_key
+    from .ingestion.cache import TRUST_SNAPSHOT_SOURCE, cache_get, cache_get_many, cache_key
 
     try:
         backend = _home_overview_backend()
+        keys = [cache_key(TRUST_SNAPSHOT_SOURCE, coin) for coin in COIN_POOL]
+        entries = (
+            cache_get_many(backend, keys, strict=True)
+            if hasattr(backend, "get_many")
+            else None
+        )
         coins_data = []
-        for coin in COIN_POOL:
-            entry = cache_get(backend, cache_key(TRUST_SNAPSHOT_SOURCE, coin), strict=True)
+        for coin, key in zip(COIN_POOL, keys):
+            entry = entries.get(key) if entries is not None else cache_get(
+                backend, key, strict=True
+            )
             if entry is None:
                 continue
             docs = entry.get("docs") or []
@@ -7593,7 +7601,8 @@ def _handle_api_status(client_ip: str = "") -> tuple[int, str]:
     ⚠️ 這只改本 API 端點的契約；**既有 SSR `/status` HTML 頁面**
     （`_handle_status`）的 dashboard 行為（顯示紅/綠元件狀態卡片）完全
     沒有被觸碰，維持逐字不變（LIVE 頁面）——它呼叫 `get_freshness_snapshot()`
-    時不傳 `strict`，用預設 `False`，行為不受下面這個改動影響。
+    時不傳 `strict`/`circuit_breaker`，用預設 `False`；若 backend 有
+    `get_many` 會共用新的批次讀，但回傳格式與狀態語意不變。
 
     codex 複審 HIGH（根因修復）：`get_freshness_snapshot()` 內部逐
     (source, coin) 呼叫 `cache_get()`，預設會把「讀取真的失敗（outage）」

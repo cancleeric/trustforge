@@ -38,6 +38,31 @@ def test_not_degraded_when_some_fresh(monkeypatch, tmp_path):
     assert result["summary"].get("stale", 0) == 1
 
 
+def test_dashboard_batches_when_backend_supports_get_many():
+    class _BatchBackend:
+        def __init__(self):
+            self.calls = 0
+            self.keys: list[str] = []
+
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("batch-capable backend 不該逐 key 呼叫 get()")
+
+        def get_many(self, keys):
+            self.calls += 1
+            self.keys = list(keys)
+            return {
+                key: {"docs": [{"id": "test"}], "fetched_at": 900.0}
+                for key in keys
+            }
+
+    backend = _BatchBackend()
+    result = dashboard(backend, ["BTC", "ETH"], ["news", "social"], now=1000.0)
+    assert backend.calls == 1
+    assert len(backend.keys) == 4
+    assert result["total_entries"] == 4
+    assert result["summary"].get("fresh", 0) == 4
+
+
 def test_degraded_when_all_stale(monkeypatch, tmp_path):
     """全部 stale → degraded。"""
     backend = JsonCacheBackend(tmp_path / "cache.json")
