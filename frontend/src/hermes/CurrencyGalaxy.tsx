@@ -244,7 +244,7 @@ export default function CurrencyGalaxy({
           <div style={{ fontSize: 8.5, letterSpacing: '1.2px', color: tierColor(readoutC.tier), marginBottom: 7 }}>{t('liveTelemetry')} · {readoutC.name}</div>
           {!scoreInRail && <div className="hermes-telemetry-row"><span>{t('trustScore')}</span><b>{readoutC.score === null ? '—' : `${readoutC.score}/100`}</b></div>}
           <div className="hermes-telemetry-row"><span>{t('sourceCount')}</span><b title={locale === 'zh-TW' ? '總覽未提供來源數；未取得不代表零來源。' : 'The overview does not provide a source count; unavailable does not mean zero.'}>{locale === 'zh-TW' ? '未取得' : 'Unavailable'}</b></div>
-          <div className="hermes-telemetry-row"><span>{t('economicWeight')}</span><b>{readoutC.econ}</b></div>
+          <div className="hermes-telemetry-row"><span title={t('visualScaleHint')}>{t('visualScale')}</span><b title={t('visualScaleHint')}>{readoutC.econ}</b></div>
           <div className="hermes-telemetry-row"><span>{t('signalState')}</span><b style={{ color: tierColor(readoutC.tier) }}>{readoutC.tier === null ? t('noLiveDataLabel') : readoutC.tier === 'healthy' ? t('stable') : readoutC.tier === 'moderate' ? t('watch') : t('degradedState')}</b></div>
         </div>
       )}
@@ -305,7 +305,7 @@ export default function CurrencyGalaxy({
                     <span style={{ fontSize: 10.5, color: 'rgba(255,255,255,.45)' }}>/ 100 · {readoutC.tier === 'healthy' ? t('highTrust') : readoutC.tier === 'moderate' ? t('moderateTrust') : t('lowTrust')}</span>
                   </>)}
             </div>
-            <div style={{ fontSize: 11, color: 'rgba(255,255,255,.55)' }}>{t('economicWeight')} {readoutC.econ} · {t('refocus')}</div>
+            <div title={t('visualScaleHint')} style={{ fontSize: 11, color: 'rgba(255,255,255,.55)' }}>{t('visualScale')} {readoutC.econ} · {t('refocus')}</div>
           </div>
         ) : (
           <span style={{ fontSize: 10, letterSpacing: '.6px', color: 'rgba(255,255,255,.3)' }}>{t('focusHint')}</span>
