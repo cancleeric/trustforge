@@ -4,6 +4,7 @@ import { MemoryRouter, useNavigate } from 'react-router-dom'
 import { waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { BridgeHologramProvider } from '../components/BridgeHologramContext'
+import type { BridgeHologramData } from '../components/BridgeHologramContext'
 import { HermesI18nProvider } from '../hermes/hermesI18n'
 import { getComparisonSnapshot, registerAnalysisComparison } from '../lib/endpoints'
 import ComparePage from './ComparePage'
@@ -19,11 +20,11 @@ vi.mock('../components/AnalysisReportView', () => ({
   ),
 }))
 
-function renderPage(initialUrl = '/compare') {
+function renderPage(initialUrl = '/compare', setData = vi.fn()) {
   return render(
     <HermesI18nProvider>
       <MemoryRouter initialEntries={[initialUrl]}>
-        <BridgeHologramProvider value={{ data: null, setData: vi.fn() }}>
+        <BridgeHologramProvider value={{ data: null, setData }}>
           <ComparePage />
         </BridgeHologramProvider>
       </MemoryRouter>
@@ -37,8 +38,8 @@ function baseReportPayload() {
     ok: true as const,
     data: {
       version: 'test',
-      report_a: { coin: 'BTC', calibrated_confidence: 0.5 },
-      report_b: { coin: 'BNB', calibrated_confidence: 0.5 },
+      report_a: { coin: 'BTC', confidence: 0.64, calibrated_confidence: 0.5 },
+      report_b: { coin: 'BNB', confidence: 0.62, calibrated_confidence: 0.5 },
       evidence_a: [], evidence_b: [],
       trust_components_aggregate_a: { reputation: null, corroboration: null, recency: null, manipulation: null },
       trust_components_aggregate_b: { reputation: null, corroboration: null, recency: null, manipulation: null },
@@ -63,6 +64,27 @@ function baseReportPayload() {
 }
 
 describe('ComparePage · 同層 Peer 比較入口（模組③ Wave 3）', () => {
+  it('keeps calibrated confidence separate from the HUD trust score', async () => {
+    const setData = vi.fn()
+    const payload = baseReportPayload()
+    payload.data.report_a = { coin: 'BTC', confidence: 0.67, calibrated_confidence: 0.41 }
+    vi.mocked(getComparisonSnapshot).mockResolvedValue(payload as never)
+
+    renderPage('/compare?coin=BTC&coin2=BNB&q=test', setData)
+    await waitFor(() => {
+      expect(setData.mock.calls.some(([value]) => value?.trustScore === 0.67)).toBe(true)
+    })
+
+    const telemetry = setData.mock.calls
+      .map(([value]) => value as BridgeHologramData | null)
+      .filter((value): value is BridgeHologramData => Boolean(value))
+      .at(-1)
+    expect(telemetry?.trustScore).toBe(0.67)
+    expect(telemetry?.trustScoreSource).toBe('compare-report')
+    expect(telemetry?.primaryValue).toBe(0.41)
+    expect(telemetry?.primaryValueKind).toBe('calibrated-confidence')
+  })
+
   it('提供連到獨立 /peer-metrics 頁的連結，不把 Peer 比較掛在 COIN_POOL 雙幣表單上', () => {
     renderPage()
     const link = screen.getByRole('link', { name: /同層資產比較/ })

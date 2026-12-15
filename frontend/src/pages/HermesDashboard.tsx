@@ -12,7 +12,7 @@ import { getOverview, getCosts, getHealth, getAnalysisFlow, getAnalysisJourney, 
 import '../hermes/hermes.css'
 import { useHermesI18n } from '../hermes/hermesI18n'
 import HermesModuleDeck, { type HermesWorkspaceModule } from '../hermes/HermesModuleDeck'
-import type { BridgeHologramData } from '../components/BridgeHologramContext'
+import type { BridgeHologramData, HologramTrustScoreSource } from '../components/BridgeHologramContext'
 import HermesUpgradeShip from '../hermes/HermesUpgradeShip'
 import HermesOnboarding from '../hermes/HermesOnboarding'
 import HermesMobileDivergenceEntry from '../hermes/HermesMobileDivergenceEntry'
@@ -624,6 +624,8 @@ export default function HermesDashboard() {
   const pipelineExpanded = pipelineActive || idlePipelineExpanded
   const selCoin = model.byId[selectedId]
   const derivation = deriveSelected(selCoin)
+  const telemetryTrustSource: HologramTrustScoreSource = visibleTelemetry?.trustScoreSource
+    ?? (visibleTelemetry?.analysis ? 'report-trust' : 'overview')
   const telemetryScore = visibleTelemetry?.trustScore == null
     ? null
     : Math.round((visibleTelemetry.trustScore <= 1 ? visibleTelemetry.trustScore * 100 : visibleTelemetry.trustScore))
@@ -638,6 +640,8 @@ export default function HermesDashboard() {
   const hudDerivation = deriveSelected(hudCoin)
   const componentColor = (score: number) => score >= 75 ? HERMES_CYAN : score >= 50 ? HERMES_AMBER : HERMES_RED
   const rawComponents = visibleTelemetry?.componentScores
+  const useOverviewProxy = !rawComponents && !visibleTelemetry?.analysis
+    && (!visibleTelemetry || telemetryTrustSource === 'overview')
   const hudComponents: TrustComponent[] = rawComponents ? [
     ['Reputation', rawComponents.reputation, COMPONENT_WEIGHTS[0]],
     ['Corroboration', rawComponents.corroboration, COMPONENT_WEIGHTS[1]],
@@ -646,7 +650,17 @@ export default function HermesDashboard() {
   ].filter(([, value]) => value != null).map(([label, value, weight]) => {
     const score = value == null ? 0 : Math.round(Number(value) * 100)
     return { label: String(label), score, weight: Number(weight), barColor: componentColor(score) }
-  }) : visibleTelemetry?.analysis ? [] : derivation.components
+  }) : useOverviewProxy ? derivation.components : []
+  const unavailableComponents = rawComponents
+    ? ([
+        ['Reputation', rawComponents.reputation], ['Corroboration', rawComponents.corroboration],
+        ['Recency', rawComponents.recency], ['Manipulation resistance', rawComponents.resistance],
+      ] as Array<[string, number | null | undefined]>)
+        .filter(([, score]) => score == null)
+        .map(([label]) => label)
+    : visibleTelemetry && telemetryTrustSource !== 'overview'
+      ? ['Reputation', 'Corroboration', 'Recency', 'Manipulation resistance']
+      : []
 
   const hermesFull = buildHermesMessage(selCoin, phase)
   const telemetryMessage = telemetryScore == null
@@ -761,12 +775,10 @@ export default function HermesDashboard() {
               runId={visibleTelemetry?.analysis?.execution?.run_id}
               selCoin={hudCoin}
               components={hudComponents}
-              unavailableComponents={visibleTelemetry?.analysis ? [
-                ['Reputation', rawComponents?.reputation], ['Corroboration', rawComponents?.corroboration],
-                ['Recency', rawComponents?.recency], ['Manipulation resistance', rawComponents?.resistance],
-              ].filter(([, score]) => score == null).map(([label]) => String(label)) : []}
+              unavailableComponents={unavailableComponents}
               displayScore={telemetryScore ?? displayScore}
-              derived={!rawComponents && !visibleTelemetry?.analysis}
+              derived={useOverviewProxy}
+              scoreSource={telemetryTrustSource}
               flow={analysisFlow}
               journey={analysisJourney}
               crossSignal={visibleTelemetry?.analysis?.report.cross_source_signal}

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import ScoreContext from '../components/ScoreContext'
+import type { HologramTrustScoreSource } from '../components/BridgeHologramContext'
 import { HERMES_CYAN, HERMES_RED, NO_DATA_COLOR, tierColor, tierOf, type GalaxyCoin, type SelectedDerivation, type TrustComponent } from '../lib/hermesData'
 import { jobStateLabel, modeLabel, useHermesI18n } from './hermesI18n'
 import type { AnalysisFlowData, AnalysisJourneyData } from '../lib/endpoints'
@@ -19,6 +20,7 @@ interface HermesRightRailProps {
   derivation: SelectedDerivation
   displayScore?: number
   derived?: boolean
+  scoreSource?: HologramTrustScoreSource
   flow?: AnalysisFlowData | null
   journey?: AnalysisJourneyData | null
   crossSignal?: CrossSourceSignal | null
@@ -29,7 +31,7 @@ interface HermesRightRailProps {
 }
 
 export default function HermesRightRail({
-  showScoreContext = true, reportRequired = false, beginnerMode = false, report, runId, selCoin, components, unavailableComponents = [], displayScore, derived, flow, journey, crossSignal, trainingStatus, whaleSummary, onOpenComposite, onOpenDivergence,
+  showScoreContext = true, reportRequired = false, beginnerMode = false, report, runId, selCoin, components, unavailableComponents = [], displayScore, derived, scoreSource, flow, journey, crossSignal, trainingStatus, whaleSummary, onOpenComposite, onOpenDivergence,
 }: HermesRightRailProps) {
   const { t } = useHermesI18n()
   const noReport = reportRequired && !report
@@ -52,6 +54,12 @@ export default function HermesRightRail({
   const activeStages = flow?.stages.filter((stage) => stage.current) ?? []
   const queued = flow?.stages.reduce((sum, stage) => sum + stage.queued, 0) ?? 0
   const latestJob = journey?.jobs.find((job) => job.coin === selCoin.name || job.coin === selCoin.id?.toUpperCase())
+  const scoreProvenance = report
+    ? <>{t('homeReportTitle')} · {report.generated_at || t('homeReportTimeUnknown')} · run {runId || t('homeReportTimeUnknown')}</>
+    : noData ? t('homeOverviewUnavailable')
+      : scoreSource === 'history-snapshot' ? t('homeScoreHistory')
+        : scoreSource === 'compare-report' ? t('homeScoreCompare')
+          : noReport ? t('homeReportUnavailable') : t('homeScoreOverview')
 
   const C = 2 * Math.PI * 80
   const arcSpan = 0.75 * C
@@ -88,10 +96,7 @@ export default function HermesRightRail({
       <div style={{ flexShrink: 0, padding: '14px 16px 10px', borderBottom: '1px solid var(--color-hermes-bd)' }}>
       <div style={{ fontSize: 10, letterSpacing: '1.2px', color: 'var(--color-hermes-tx2)' }}>{t('focused')}: <b style={{ color: 'var(--color-hermes-cyan)' }}>{full}</b></div>
 
-      <p className="hermes-score-provenance">{report
-        ? <>{t('homeReportTitle')} · {report.generated_at || t('homeReportTimeUnknown')} · run {runId || t('homeReportTimeUnknown')}</>
-        : noData ? t('homeOverviewUnavailable')
-          : noReport ? t('homeReportUnavailable') : t('homeScoreOverview')}</p>
+      <p className="hermes-score-provenance">{scoreProvenance}</p>
       {/* gauge */}
       <div data-testid="right-rail-trust-panel" style={{ background: 'transparent', padding: 14, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
         <div style={{ alignSelf: 'flex-start', fontSize: 10, letterSpacing: '1.2px', color: 'var(--color-hermes-tx3)', marginBottom: 6 }}><GlossaryTerm term="trustScore" label={t('trustScore')} compact /></div>

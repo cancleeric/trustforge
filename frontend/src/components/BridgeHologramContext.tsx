@@ -2,6 +2,18 @@
 import { createContext, useContext, type ReactNode } from 'react'
 import type { AnalyzeData } from '../lib/types'
 
+/** Explicit provenance for the numeric HUD trust score.  Calibrated confidence
+ * is not a trust score and must never be assigned this field. */
+export type HologramTrustScoreSource =
+  | 'report-trust'
+  | 'compare-report'
+  | 'history-snapshot'
+  | 'overview'
+
+/** Some modules use `primaryValue` for calibrated confidence, history trust or
+ * another measured value; keep that meaning explicit for display labels. */
+export type HologramPrimaryValueKind = 'calibrated-confidence' | 'trust-score'
+
 export type BridgeHologramData = {
   analysis?: AnalyzeData
   question?: string
@@ -16,6 +28,8 @@ export type BridgeHologramData = {
   points?: number[]
   status?: string
   trustScore?: number
+  trustScoreSource?: HologramTrustScoreSource
+  primaryValueKind?: HologramPrimaryValueKind
   componentScores?: {
     reputation: number | null
     corroboration: number | null

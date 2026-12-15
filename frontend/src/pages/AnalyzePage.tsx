@@ -219,9 +219,11 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
       runId: data.execution?.run_id,
       primaryLabel: data.report.coin,
       primaryValue: data.report.calibrated_confidence,
+      primaryValueKind: 'calibrated-confidence',
       total: data.evidence.length,
       status: data.report.decision_state,
       trustScore: data.report.confidence,
+      trustScoreSource: 'report-trust',
       componentScores: {
         reputation: data.trust_components_aggregate.reputation,
         corroboration: data.trust_components_aggregate.corroboration,

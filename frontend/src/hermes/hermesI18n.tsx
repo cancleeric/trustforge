@@ -48,6 +48,8 @@ const messages = {
     homeReportEmpty: "尚未有這個幣的已查看分析結果。先填寫任務，再按送出；執行前會請你確認。概覽分數不能代替這個問題的結論。",
     homeScoreIndependent: "各子分數各自為 0–100，不是權重，不可直接相加。",
     homeScoreOverview: "總覽分數，並非這個問題的分析結果。",
+    homeScoreHistory: "歷史快照信任分，並非目前總覽分數。",
+    homeScoreCompare: "比較報告 A 的信任分，並非校準後資訊完整度。",
 
     analyze: '分析', compare: COMPARISON_NAMES.compare['zh-TW'], history: '歷史趨勢', sources: '來源狀態', costs: '成本', galaxy: '市場星系',
     versionDevHint: '這台後端沒有走發版流程建置，回報的不是版號。',
@@ -602,6 +604,8 @@ const messages = {
     homeReportEmpty: "No viewed analysis result for this coin yet. Write a task and submit; you will confirm before execution. An overview score cannot replace a conclusion for this question.",
     homeScoreIndependent: "Each subscore is independently 0–100, not a weight; do not add them together.",
     homeScoreOverview: "Overview score, not an analysis of this question.",
+    homeScoreHistory: "History snapshot trust score, not the current overview score.",
+    homeScoreCompare: "Trust score of comparison report A, not calibrated confidence.",
 
     analyze: 'ANALYZE', compare: COMPARISON_NAMES.compare.en, history: 'HISTORY', sources: 'SOURCES', costs: 'COSTS', galaxy: 'GALAXY',
     versionDevHint: 'This backend was not built through the release path; that is not a version number.',

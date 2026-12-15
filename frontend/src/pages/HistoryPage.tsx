@@ -46,7 +46,9 @@ export default function HistoryPage() {
       total: data.history.length,
       points: data.history.map((entry) => entry.trust_score),
       primaryValue: data.history.at(-1)?.trust_score,
+      primaryValueKind: 'trust-score',
       trustScore: data.history.at(-1)?.trust_score,
+      trustScoreSource: 'history-snapshot',
     } : null)
     return () => setHologramData(null)
   }, [data, setHologramData])
@@ -61,7 +63,9 @@ export default function HistoryPage() {
       total: previous.history.length,
       points: previous.history.map((entry) => entry.trust_score),
       primaryValue: previous.history.at(-1)?.trust_score,
+      primaryValueKind: 'trust-score',
       trustScore: previous.history.at(-1)?.trust_score,
+      trustScoreSource: 'history-snapshot',
       status: `切換至 ${coin} 中 · 顯示上一快照`,
     })
     setLoading(true)
