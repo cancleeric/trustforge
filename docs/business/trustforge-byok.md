@@ -16,9 +16,22 @@
 
 ## 金鑰生命週期
 
-金鑰僅存在目前元件記憶體及單次請求；不寫入檔案、DB、queue、環境變數、URL、localStorage、sessionStorage、IndexedDB、報告、快取或遙測。刷新、導頁、關閉面板、切換供應商或清除會解除引用並取消舊請求；晚到的舊回應不能更新新設定。編輯 key／模型／問題／摘錄會撤銷當次同意。
+瀏覽器輸入的金鑰僅存在目前元件記憶體及單次請求；不寫入檔案、DB、queue、環境變數、URL、localStorage、sessionStorage、IndexedDB、報告、快取或遙測。刷新、導頁、關閉面板、切換供應商或清除會解除引用並取消舊請求；晚到的舊回應不能更新新設定。編輯 key／模型／問題／摘錄會撤銷當次同意。單機安裝者金鑰是下面明列的 development-only 例外，不是瀏覽器輸入流程。
 
 Python／JavaScript 字串無法保證物理記憶體覆寫。此承諾是縮短引用生命週期、不持久化及不回顯。請勿把 key 貼入問題或證據摘錄。
+
+## 單機安裝者金鑰（development only）
+
+單機 local deployment 可由安裝者準備一個供應商金鑰，儲存在**加密 SQLite**：AES-256-GCM，DB 與 32-byte KEK 檔都是 0600，KEK 不在 DB 內。API 只回報 `installer_key.available/provider`，不回傳金鑰；back end 僅在 `TRUSTFORGE_ENV=development` 使用它。它不是多租戶儲存，也不能作為正式分析 key。
+
+需要 `TRUSTFORGE_BYOK_INSTALLER_DB` 與 `TRUSTFORGE_BYOK_INSTALLER_KEK_FILE` 指向 local 私有路徑，且 `TRUSTFORGE_ENV=development`。設定、更換或清除（金鑰由隱藏輸入讀取，不出現在 argv 或輸出）：
+
+```bash
+python scripts/set_byok_installer_key.py deepseek
+python scripts/set_byok_installer_key.py --clear
+```
+
+`local-deploy` 會重建本機 web 的 launchd env；DB/KEK、formal-env 與 BYOK 設定必須在部署後重套，否則金鑰雖存在但 API 會回 `installer_key.available=false`。不要把金鑰值放進 shell history、檔案、Wiki、memory、Skill 或 Git；測試只用 synthetic key。
 
 ## 操作者政策與 HTTP 邊界
 
