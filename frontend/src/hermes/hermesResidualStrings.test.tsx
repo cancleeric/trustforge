@@ -100,7 +100,7 @@ describe('N26: zh-TW mode has no residual English strings', () => {
     expect(screen.getByText('風險評估')).toBeInTheDocument()
     // engine badge
     expect(screen.queryByText('ENGINE · CONTINUOUS')).not.toBeInTheDocument()
-    expect(screen.getByText('引擎 · 持續運作')).toBeInTheDocument()
+    expect(screen.getByText('引擎 · 待命')).toBeInTheDocument()
     // Engine availability is separate from evidence that a task has completed.
     const pipeline = screen.getByRole('region', { name: 'Hermes 能量管線' })
     expect(pipeline).toHaveAttribute('data-pipeline-state', 'idle')
@@ -194,12 +194,20 @@ describe('N26: zh-TW mode has no residual English strings', () => {
       dead_letters: [],
       updated_at: 'now',
     }
+    const flow: AnalysisFlowData = {
+      agent: 'hermes', state: 'active', updated_at: 'now',
+      stages: [{
+        id: 'scan', queued: 0,
+        current: { coin: coin.name, mode: 'risk', question: 'q', snapshot_id: 's1', started_at: 0, retry_count: 0, error: null },
+      }],
+    }
     render(
       <HermesI18nProvider>
         <HermesRightRail
           selCoin={coin}
           components={derivation.components}
           derivation={derivation}
+          flow={flow}
           journey={journey}
           onOpenComposite={vi.fn()}
           onOpenDivergence={vi.fn()}
@@ -207,7 +215,7 @@ describe('N26: zh-TW mode has no residual English strings', () => {
       </HermesI18nProvider>,
     )
     expect(screen.queryByText('CONTINUOUS ENGINE')).not.toBeInTheDocument()
-    expect(screen.getByText('持續運作引擎')).toBeInTheDocument()
+    expect(screen.getByText('引擎')).toBeInTheDocument()
     expect(screen.queryByText(/RUNNING/)).not.toBeInTheDocument()
     expect(screen.getByText(/運作中/)).toBeInTheDocument()
     expect(screen.getByTestId('right-rail-trust-panel').style.background).toBe('transparent')
@@ -253,7 +261,7 @@ describe('N26: zh-TW mode has no residual English strings', () => {
     expect(chip).toHaveAttribute('aria-expanded', 'true')
     const panel = screen.getByRole('group', { name: '市場遙測' })
     expect(within(panel).getByText('部署版本')).toBeInTheDocument()
-    expect(within(panel).getByText('v0.wp05 · dev')).toBeInTheDocument()
+    expect(within(panel).getByText('v0.wp05 · unversioned')).toBeInTheDocument()
     expect(within(panel).getByText('追蹤資產')).toBeInTheDocument()
     expect(within(panel).getByText('5')).toBeInTheDocument()
     expect(within(panel).getByRole('status')).toHaveTextContent('overview uplink unavailable')

@@ -87,7 +87,7 @@ function LocationProbe() {
 function RightRailTruthHarness({ tier = 'moderate', crossSignal, onOpenDivergence = () => {} }: { tier?: HermesTier; crossSignal?: CrossSourceSignal; onOpenDivergence?: () => void }) {
   const fallback = buildGalaxyModel(null).coins[0]
   const score = tier === 'healthy' ? 90 : tier === 'moderate' ? 70 : 40
-  const coin = { ...fallback, score, tier, comps: [score, score, score, score] }
+  const coin = { ...fallback, score, tier, hasData: true, comps: [score, score, score, score] }
   const derivation = deriveSelected(coin)
   return (
     <HermesRightRail
@@ -254,7 +254,7 @@ describe('HermesDashboard workspace navigation', () => {
 
   it('does not offer a synthetic divergence or component result on home without a report', () => {
     render(<MemoryRouter initialEntries={['/?qa=1']}><HermesI18nProvider><HermesDashboard /></HermesI18nProvider></MemoryRouter>)
-    const drilldown = screen.getByRole('button', { name: /跨來源分歧：尚無已查看的真實報告/ })
+    const drilldown = screen.getByRole('button', { name: /跨來源分歧：尚無即時快照，不顯示信任分/ })
     expect(drilldown).toBeDisabled()
     fireEvent.click(drilldown)
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
@@ -300,22 +300,21 @@ describe('HermesDashboard workspace navigation', () => {
     expect(drilldown).toHaveTextContent(summary)
   })
 
-  it.each([
-    ['healthy', '來源一致性正常 · Δ 8%'],
-    ['moderate', '持續監控分歧 · Δ 24%'],
-    ['danger', '偵測到來源衝突 · Δ 54%'],
-  ] as const)('uses the %s tier fallback as visible and accessible truth', (tier, summary) => {
+  it('does not infer divergence from an overview tier without a report or cross-source signal', () => {
     render(
       <HermesI18nProvider>
-        <RightRailTruthHarness tier={tier} />
+        <RightRailTruthHarness tier="danger" />
       </HermesI18nProvider>,
     )
 
-    const drilldown = screen.getByRole('button', { name: `跨來源分歧：${summary}；點擊查看` })
-    expect(drilldown).toHaveTextContent(summary)
+    const drilldown = screen.getByRole('button', { name: /跨來源分歧：尚未取得跨來源訊號/ })
+    expect(drilldown).toBeDisabled()
+    expect(screen.queryByText(/Δ (8|24|54)%/)).not.toBeInTheDocument()
+    const dock = document.querySelector('.hermes-divergence-dock') as HTMLElement
+    expect(dock.style.animation).toBe('')
   })
 
-  it('keeps the tier fallback and accessible name localized from the same summary', () => {
+  it('keeps the unavailable divergence summary localized in both languages', () => {
     render(
       <HermesI18nProvider>
         <LocaleSwitcher />
@@ -323,13 +322,11 @@ describe('HermesDashboard workspace navigation', () => {
       </HermesI18nProvider>,
     )
 
-    const zhDrilldown = screen.getByRole('button', { name: '跨來源分歧：來源一致性正常 · Δ 8%；點擊查看' })
-    expect(zhDrilldown).toHaveTextContent('來源一致性正常 · Δ 8%')
+    expect(screen.getByRole('button', { name: '跨來源分歧：尚未取得跨來源訊號；點擊查看' })).toBeDisabled()
 
     fireEvent.click(screen.getByRole('button', { name: 'use English' }))
 
-    const enDrilldown = screen.getByRole('button', { name: 'CROSS-SOURCE DIVERGENCE：Alignment nominal · Δ 8%；tap to review' })
-    expect(enDrilldown).toHaveTextContent('Alignment nominal · Δ 8%')
+    expect(screen.getByRole('button', { name: 'CROSS-SOURCE DIVERGENCE：Cross-source signal unavailable；tap to review' })).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: '使用中文' }))
   })
 

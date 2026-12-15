@@ -1,5 +1,4 @@
-import { TIER_COLOR, type GalaxyCoin, type GalaxyModel, type OrbitId } from '../lib/hermesData'
-import { HERMES_CYAN } from '../lib/hermesData'
+import { NO_DATA_COLOR, tierColor, type GalaxyCoin, type GalaxyModel, type OrbitId } from '../lib/hermesData'
 import { useHermesI18n } from './hermesI18n'
 
 interface CurrencyGalaxyProps {
@@ -26,12 +25,14 @@ function sizeOf(econ: number): number {
 }
 
 function gradientOf(tier: GalaxyCoin['tier'], c: string): string {
+  if (tier === null) return `radial-gradient(circle at 35% 30%, rgba(150,170,190,.26) 0%, ${NO_DATA_COLOR} 34%, #1a222c 78%, #05090e 100%)`
   if (tier === 'healthy') return `radial-gradient(circle at 35% 30%, #eafffb 0%, ${c} 32%, #0c3f52 75%, #041018 100%)`
   if (tier === 'moderate') return `radial-gradient(circle at 35% 30%, #fff3d9 0%, ${c} 32%, #6b4a12 75%, #1a1206 100%)`
   return `radial-gradient(circle at 35% 30%, #4a1010 0%, ${c} 28%, #2a0505 65%, #0a0202 100%)`
 }
 
 function shadowOf(tier: GalaxyCoin['tier'], c: string, active: boolean): string {
+  if (tier === null) return '0 0 0 transparent'
   const base = active ? 20 : 8
   const spread = active ? 7 : 2
   if (tier === 'danger')
@@ -44,6 +45,13 @@ export default function CurrencyGalaxy({
 }: CurrencyGalaxyProps) {
   const { locale, t } = useHermesI18n()
   const c = (id: string) => model.byId[id]
+  const core = c('btc')
+  const coreColor = tierColor(core.tier)
+  const coreGlow = core.tier === 'healthy'
+    ? '0 0 46px 8px rgba(95,227,221,.55), 0 0 100px 24px rgba(232,179,77,.16)'
+    : core.tier === 'moderate' ? '0 0 46px 8px rgba(232,179,77,.45), 0 0 100px 24px rgba(232,179,77,.16)'
+      : core.tier === 'danger' ? '0 0 46px 8px rgba(255,95,95,.45), 0 0 100px 24px rgba(255,95,95,.18)'
+        : 'none'
 
   const planetSurface = (id: string) => (
     <>
@@ -61,7 +69,7 @@ export default function CurrencyGalaxy({
     const dimmed = !!selectedId && !isSel && !isHover
     const size = sizeOf(coin.econ)
     const tier = coin.tier
-    const color = TIER_COLOR[tier]
+    const color = tierColor(tier)
     return {
       position: 'absolute',
       border: 'none',
@@ -153,7 +161,7 @@ export default function CurrencyGalaxy({
   const quickSelector = (
       <div className="hermes-currency-selector" aria-label={locale === 'zh-TW' ? '快速選幣' : 'Quick currency selector'} style={{ position: 'absolute', left: 26, top: 68, display: 'flex', gap: 6, zIndex: 4 }}>
         {model.coins.map((coin) => {
-          const color = TIER_COLOR[coin.tier]
+          const color = tierColor(coin.tier)
           const isSel = coin.id === selectedId
           return (
             <button
@@ -232,12 +240,12 @@ export default function CurrencyGalaxy({
           chip 底部落在 top:~93 這個座標系裡），兩者 Y 範圍永遠不重疊，不論
           容器多窄都不會再互蓋。 */}
       {readoutC && (
-        <div className="hermes-live-telemetry hermes-clip-sm" style={{ position: 'absolute', right: 22, top: 101, zIndex: 5, width: 174, padding: '10px 12px', background: 'rgba(5,12,20,.76)', border: `1px solid ${TIER_COLOR[readoutC.tier]}`, backdropFilter: 'blur(8px)', willChange: 'backdrop-filter', boxShadow: `inset 0 0 18px ${TIER_COLOR[readoutC.tier]}18` }}>
-          <div style={{ fontSize: 8.5, letterSpacing: '1.2px', color: TIER_COLOR[readoutC.tier], marginBottom: 7 }}>{t('liveTelemetry')} · {readoutC.name}</div>
-          {!scoreInRail && <div className="hermes-telemetry-row"><span>{t('trustScore')}</span><b>{readoutC.score}/100</b></div>}
+        <div className="hermes-live-telemetry hermes-clip-sm" style={{ position: 'absolute', right: 22, top: 101, zIndex: 5, width: 174, padding: '10px 12px', background: 'rgba(5,12,20,.76)', border: `1px solid ${tierColor(readoutC.tier)}`, backdropFilter: 'blur(8px)', willChange: 'backdrop-filter', boxShadow: `inset 0 0 18px ${tierColor(readoutC.tier)}18` }}>
+          <div style={{ fontSize: 8.5, letterSpacing: '1.2px', color: tierColor(readoutC.tier), marginBottom: 7 }}>{t('liveTelemetry')} · {readoutC.name}</div>
+          {!scoreInRail && <div className="hermes-telemetry-row"><span>{t('trustScore')}</span><b>{readoutC.score === null ? '—' : `${readoutC.score}/100`}</b></div>}
           <div className="hermes-telemetry-row"><span>{t('sourceCount')}</span><b title={locale === 'zh-TW' ? '總覽未提供來源數；未取得不代表零來源。' : 'The overview does not provide a source count; unavailable does not mean zero.'}>{locale === 'zh-TW' ? '未取得' : 'Unavailable'}</b></div>
           <div className="hermes-telemetry-row"><span>{t('economicWeight')}</span><b>{readoutC.econ}</b></div>
-          <div className="hermes-telemetry-row"><span>{t('signalState')}</span><b style={{ color: TIER_COLOR[readoutC.tier] }}>{readoutC.tier === 'healthy' ? t('stable') : readoutC.tier === 'moderate' ? t('watch') : t('degradedState')}</b></div>
+          <div className="hermes-telemetry-row"><span>{t('signalState')}</span><b style={{ color: tierColor(readoutC.tier) }}>{readoutC.tier === null ? t('noLiveDataLabel') : readoutC.tier === 'healthy' ? t('stable') : readoutC.tier === 'moderate' ? t('watch') : t('degradedState')}</b></div>
         </div>
       )}
 
@@ -266,11 +274,11 @@ export default function CurrencyGalaxy({
             onMouseLeave={() => onHover(null)}
             style={{
               position: 'absolute', left: 0, top: 0, width: coreSize, height: coreSize, margin: -coreSize / 2, padding: 0, border: 0,
-              borderRadius: '50%', background: gradientOf('healthy', HERMES_CYAN),
-              boxShadow: '0 0 46px 8px rgba(95,227,221,.55), 0 0 100px 24px rgba(232,179,77,.16)',
+              borderRadius: '50%', background: gradientOf(core.tier, coreColor),
+              boxShadow: coreGlow,
               transform: `scale(${coreIsHover ? 1.12 : coreIsSel ? 1.06 : 1})`,
               cursor: 'pointer', transition: 'transform .18s, box-shadow .18s',
-              animation: 'hermes-core-glow 4.5s ease-in-out infinite', overflow: 'visible',
+              animation: core.tier === null ? 'none' : 'hermes-core-glow 4.5s ease-in-out infinite', overflow: 'visible',
             }}
           >
             <span className="hermes-core-highlight" />
@@ -279,7 +287,7 @@ export default function CurrencyGalaxy({
             <span className="hermes-core-energy-ring ring-a" />
             <span className="hermes-core-energy-ring ring-b" />
           </button>
-          <div style={{ position: 'absolute', left: 0, top: 0, width: 170, height: 170, margin: -85, borderRadius: '50%', background: 'radial-gradient(circle,rgba(95,227,221,.16) 0%,rgba(95,227,221,0) 70%)', pointerEvents: 'none' }} />
+          <div style={{ position: 'absolute', left: 0, top: 0, width: 170, height: 170, margin: -85, borderRadius: '50%', background: `radial-gradient(circle,${coreColor}29 0%,${coreColor}00 70%)`, pointerEvents: 'none' }} />
         </div>
       </div>
 
@@ -288,9 +296,13 @@ export default function CurrencyGalaxy({
         {readoutC ? (
           <div style={{ display: 'inline-flex', flexDirection: 'column', gap: 2, background: 'rgba(6,12,20,.85)', border: '1px solid rgba(255,255,255,.12)', borderRadius: 7, padding: '9px 18px', backdropFilter: 'blur(4px)', willChange: 'backdrop-filter' }}>
             <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'center', gap: 7 }}>
-              <span style={{ fontSize: 10.5, letterSpacing: '.8px', color: TIER_COLOR[readoutC.tier], textTransform: 'uppercase' }}>{readoutC.full}</span>
-              {!scoreInRail && <span style={{ fontSize: 16, fontWeight: 600, color: '#fff' }}>{readoutC.score}</span>}
-              {!scoreInRail && <span style={{ fontSize: 10.5, color: 'rgba(255,255,255,.45)' }}>/ 100 · {readoutC.tier === 'healthy' ? t('highTrust') : readoutC.tier === 'moderate' ? t('moderateTrust') : t('lowTrust')}</span>}
+              <span style={{ fontSize: 10.5, letterSpacing: '.8px', color: tierColor(readoutC.tier), textTransform: 'uppercase' }}>{readoutC.full}</span>
+              {!scoreInRail && (readoutC.score === null
+                ? <span style={{ fontSize: 10.5, color: 'rgba(255,255,255,.55)' }}>{t('noLiveDataLabel')}</span>
+                : <>
+                    <span style={{ fontSize: 16, fontWeight: 600, color: '#fff' }}>{readoutC.score}</span>
+                    <span style={{ fontSize: 10.5, color: 'rgba(255,255,255,.45)' }}>/ 100 · {readoutC.tier === 'healthy' ? t('highTrust') : readoutC.tier === 'moderate' ? t('moderateTrust') : t('lowTrust')}</span>
+                  </>)}
             </div>
             <div style={{ fontSize: 11, color: 'rgba(255,255,255,.55)' }}>{t('economicWeight')} {readoutC.econ} · {t('refocus')}</div>
           </div>

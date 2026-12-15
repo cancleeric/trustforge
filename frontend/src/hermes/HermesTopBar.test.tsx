@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import HermesTopBar from './HermesTopBar'
 import { HermesI18nProvider } from './hermesI18n'
 
@@ -26,7 +26,7 @@ function renderTopBar() {
 describe('HermesTopBar', () => {
   it('shows identity and cost as display-only text', () => {
     renderTopBar()
-    expect(screen.getByText('v0.test · dev')).toBeInTheDocument()
+    expect(screen.getByText('v0.test · unversioned')).toBeInTheDocument()
     expect(screen.getByText('$1.2500')).toBeInTheDocument()
   })
 
@@ -55,10 +55,40 @@ describe('HermesTopBar', () => {
     const panel = screen.getByRole('group', { name: '市場遙測' })
     expect(panel).toBeInTheDocument()
     expect(panel).toHaveTextContent('2.4s')
-    expect(panel).toHaveTextContent('v0.test · dev')
+    expect(panel).toHaveTextContent('v0.test · unversioned')
     expect(screen.queryByText(/HERMES：運作中/)).toBeNull()
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(screen.queryByRole('group', { name: '市場遙測' })).toBeNull()
     expect(chip).toHaveFocus()
+  })
+
+  it('shows unavailable latency instead of a fabricated measured value', () => {
+    render(
+      <MemoryRouter>
+        <HermesI18nProvider>
+          <HermesTopBar version="v0.test" />
+        </HermesI18nProvider>
+      </MemoryRouter>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '市場遙測' }))
+    const panel = screen.getByRole('group', { name: '市場遙測' })
+    expect(panel).not.toHaveTextContent('2.4s')
+    expect(within(panel).getByText('連線延遲').parentElement).toHaveTextContent('—')
+  })
+
+  it('uses the injected bundle SHA and never fabricates a dev build label', async () => {
+    vi.stubEnv('VITE_BUNDLE_GIT_SHA', 'abc1234def5678')
+    vi.resetModules()
+    const { default: FreshTopBar } = await import('./HermesTopBar')
+    const { HermesI18nProvider: FreshI18n } = await import('./hermesI18n')
+    render(
+      <MemoryRouter>
+        <FreshI18n>
+          <FreshTopBar version="v0.test" />
+        </FreshI18n>
+      </MemoryRouter>,
+    )
+    expect(screen.getByText('v0.test · abc1234')).toBeInTheDocument()
+    vi.unstubAllEnvs()
   })
 })

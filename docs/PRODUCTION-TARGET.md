@@ -63,6 +63,11 @@ repo 同時有兩套可部署實作，**只有 B 是產品**：
 1. 部署前先確認目標是 **B（完整產品）**，不是 A（manual demo）。
 2. 任何新的 GCP deploy profile／文件，標題與 scope 必須明寫「完整產品」或「manual demo」，不得混用「生產部署」泛指。
 3. 驗收以 README 封面那個 Hermes Dashboard 畫面為準，不是人工評分頁。
+4. Web image build 必須注入 release metadata：
+   `--build-arg VITE_GIT_SHA=<commit sha>`（或 `VITE_BUNDLE_GIT_SHA=<commit sha>`）
+   與 `--build-arg VITE_FRONTEND_VERSION=<package version>`。
+   `frontend/Dockerfile.gcp.full` 會在建置時 fail-fast；缺少 metadata 不得產出
+   可用 image，也不得以 `dev` 冒充版本或環境。
 
 ## 關聯
 

@@ -6,6 +6,12 @@ WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend/ ./
+ARG VITE_GIT_SHA=""
+ARG VITE_BUNDLE_GIT_SHA=""
+ARG VITE_FRONTEND_VERSION=""
+ENV VITE_GIT_SHA=${VITE_GIT_SHA} \
+    VITE_BUNDLE_GIT_SHA=${VITE_BUNDLE_GIT_SHA} \
+    VITE_FRONTEND_VERSION=${VITE_FRONTEND_VERSION}
 ENV VITE_TRUSTFORGE_MODE=manual
 RUN npm run build
 
