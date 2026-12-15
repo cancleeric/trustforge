@@ -85,6 +85,25 @@ loop.
    measured 869s. These are internal measurements; production resource sizing
    must be verified.
 
+### Fetch/snapshot job known gaps (issue #72)
+
+- `fetch_scheduler.py --probe` supports DynamoDB, JSON, and SQLite backends.
+  `CACHE_BACKEND=postgres` and `COST_LEDGER_BACKEND=postgres` now fail closed
+  with an explicit unsupported error instead of silently selecting DynamoDB or
+  JSONL. Do not use `--probe` as the GCP release gate. Use the API
+  health/status paths plus a controlled Job smoke execution until a
+  PostgreSQL canary probe is separately implemented and reviewed.
+- The data-refresh job runs fetch before snapshot. `scripts/run_gcp_data_refresh.sh`
+  exits nonzero if either step fails; missing connector credentials remain
+  partial fetch failures and must stay visible in `scheduler_run`/freshness.
+  Do not add an unbounded retry loop around the Job.
+- `scheduler_log` defaults to an ephemeral JSONL run log, and
+  `SourceEventArchive` defaults to SQLite under `/app/out`. Neither is durable
+  across Cloud Run executions. The last scheduler run in `/status` and the
+  Bronze archive must not be claimed as durable production evidence until
+  they are ported to Cloud SQL/object storage or the gap is explicitly
+  accepted by Eric. The connector cache itself remains in PostgreSQL.
+
 ## IAM (least privilege)
 
 - Create the new dedicated runtime SAs before changing job bindings:

@@ -2112,6 +2112,24 @@ def test_probe_ledger_backend_jsonl_branch_default(monkeypatch):
     assert isinstance(ledger, JsonlLedger)
 
 
+def test_probe_rejects_postgres_cache_backend(monkeypatch, capsys):
+    monkeypatch.setenv("CACHE_BACKEND", "postgres")
+    with pytest.raises(fetch_scheduler._ProbeUnsupported):
+        fetch_scheduler._probe_cache_backend()
+    assert fetch_scheduler.run_probe() == 1
+    assert "CACHE_BACKEND=postgres" in capsys.readouterr().err
+
+
+def test_probe_rejects_postgres_ledger_backend(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("CACHE_BACKEND", "json")
+    monkeypatch.setenv("TRUSTFORGE_CACHE_JSON_PATH", str(tmp_path / "cache.json"))
+    monkeypatch.setenv("COST_LEDGER_BACKEND", "postgres")
+    with pytest.raises(fetch_scheduler._ProbeUnsupported):
+        fetch_scheduler._probe_ledger_backend()
+    assert fetch_scheduler.run_probe() == 1
+    assert "COST_LEDGER_BACKEND=postgres" in capsys.readouterr().err
+
+
 def test_probe_bounded_timeout_actually_reaches_boto3_config_on_degraded_dynamodb(monkeypatch):
     """codex HIGH（degraded/blackholed DynamoDB mock）：即使 DynamoDB 端已經
     降級（連線/讀取會被 explicit timeout 中止而不是無限等待——這裡直接模擬
