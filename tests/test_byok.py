@@ -110,6 +110,39 @@ def test_policy_default_off(monkeypatch, flag):
     assert not byok.metadata()["enabled"]
 
 
+def installer_key_file(tmp_path, key=KEY, mode=0o600):
+    path = tmp_path / "installer-key.json"
+    path.write_text(json.dumps({"name": "local", "key": key}), encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def test_installer_key_is_metadata_only_in_development(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRUSTFORGE_ENV", "development")
+    monkeypatch.setenv(byok.INSTALLER_PROVIDER_ENV, "deepseek")
+    monkeypatch.setenv(byok.INSTALLER_KEY_FILE_ENV, str(installer_key_file(tmp_path)))
+    metadata = byok.metadata()
+    assert metadata["installer_key"] == {"available": True, "provider": "deepseek"}
+    assert KEY not in json.dumps(metadata)
+    assert byok.installer_key_for("deepseek") == KEY
+    assert byok.installer_key_for("openai") is None
+
+
+def test_installer_key_rejects_production_unsafe_file_and_other_providers(monkeypatch, tmp_path):
+    path = installer_key_file(tmp_path)
+    monkeypatch.setenv(byok.INSTALLER_PROVIDER_ENV, "deepseek")
+    monkeypatch.setenv(byok.INSTALLER_KEY_FILE_ENV, str(path))
+    monkeypatch.setenv("TRUSTFORGE_ENV", "production")
+    assert byok.metadata()["installer_key"]["available"] is False
+    assert byok.installer_key_for("deepseek") is None
+    monkeypatch.setenv("TRUSTFORGE_ENV", "development")
+    path.chmod(0o644)
+    assert byok.metadata()["installer_key"]["available"] is False
+    path.chmod(0o600)
+    monkeypatch.setenv(byok.INSTALLER_PROVIDER_ENV, "openai")
+    assert byok.installer_key_for("deepseek") is None
+
+
 def test_openrouter_auth_denied_prevents_public_models():
     calls = []
     def send(*args):

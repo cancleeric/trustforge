@@ -8,6 +8,7 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
   const m = byokMessages(useHermesLocaleOptional())
   const [available, setAvailable] = useState<boolean | null>(null)
   const [provider, setProvider] = useState<ByokProvider>('deepseek')
+  const [installerProvider, setInstallerProvider] = useState<ByokProvider | null>(null)
   const [key, setKey] = useState('')
   const [models, setModels] = useState<ByokModels['models']>([])
   const [model, setModel] = useState('')
@@ -20,6 +21,8 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
   const active = useRef<AbortController | null>(null)
   const generation = useRef(0)
   const keyValid = /^[!-~]{1,4096}$/.test(key)
+  const installerUsable = Boolean(available && installerProvider && provider === installerProvider && !key)
+  const keyAvailable = keyValid || installerUsable
   const cancel = useCallback(() => { generation.current++; active.current?.abort(); active.current = null; setBusy(false) }, [])
   const clear = useCallback(() => { cancel(); setKey(''); setModel(''); setModels([]); setConsent(false); setResult(null); setStatus(''); setQuestion(''); setIncludeEvidence(false) }, [cancel])
   useEffect(() => {
@@ -29,9 +32,14 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
       if (!controller.signal.aborted) {
         const matches = data.providers.length === 3 && BYOK_PROVIDERS.every(p => data.providers.some(v => v.id === p.id && v.origin === p.origin))
         setAvailable(data.enabled === true && matches)
+        const installer = data.installer_key?.available && data.installer_key.provider &&
+          BYOK_PROVIDERS.some(p => p.id === data.installer_key?.provider)
+          ? data.installer_key.provider as ByokProvider : null
+        setInstallerProvider(installer)
+        if (installer) setProvider(installer)
       }
     }).catch(() => { if (!controller.signal.aborted) setStatus('unavailable') }).finally(() => window.clearTimeout(timer))
-    const hide = () => { controller.abort(); clear(); setAvailable(false) }
+    const hide = () => { controller.abort(); clear(); setAvailable(false); setInstallerProvider(null) }
     window.addEventListener('pagehide', hide)
     return () => { controller.abort(); window.clearTimeout(timer); cancel(); window.removeEventListener('pagehide', hide) }
     // Each mount owns credentials; no shared store or persistent state.
@@ -40,7 +48,7 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
   useEffect(() => { cancel(); setResult(null); setConsent(false); setIncludeEvidence(false) }, [evidenceSignature, cancel])
 
   async function run(action: 'models' | 'test' | 'narrative') {
-    if (active.current || !available || !keyValid) return
+    if (active.current || !available || !keyAvailable) return
     const controller = new AbortController()
     active.current = controller
     const id = ++generation.current
@@ -77,23 +85,23 @@ export default function ByokPanel({ evidence }: { evidence?: ByokEvidence }) {
   return <section className="byok-panel" aria-label={m.title}>
     <h2>{m.title}</h2><p>{m.subtitle}</p>
     {available !== true ? <p role="status">{message || (available === false ? m.disabled : m.loading)}</p> : <>
-      <label>{m.provider}<select aria-label={m.provider} value={provider} onChange={e => { clear(); setProvider(e.target.value as ByokProvider) }}>
+      <label>{m.provider}<select aria-label={m.provider} value={provider} disabled={Boolean(installerProvider)} onChange={e => { clear(); setProvider(e.target.value as ByokProvider) }}>
         {BYOK_PROVIDERS.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
       </select></label>
       <p>{BYOK_PROVIDERS.find(p => p.id === provider)?.origin}</p>
-      <label>{m.key}<input type="password" value={key} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={4096}
-        onChange={e => { cancel(); setKey(e.target.value); setModels([]); setModel(''); setConsent(false); setResult(null); setStatus(e.target.value && !/^[!-~]{1,4096}$/.test(e.target.value) ? 'invalid_request' : '') }} /></label>
-      <button type="button" className="tf-action tf-action-secondary" disabled={busy || !keyValid} onClick={() => void run('models')}>{m.discover}</button>
+      {installerProvider ? <p>{m.installerKey}</p> : <label>{m.key}<input type="password" value={key} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={4096}
+        onChange={e => { cancel(); setKey(e.target.value); setModels([]); setModel(''); setConsent(false); setResult(null); setStatus(e.target.value && !/^[!-~]{1,4096}$/.test(e.target.value) ? 'invalid_request' : '') }} /></label>}
+      <button type="button" className="tf-action tf-action-secondary" disabled={busy || !keyAvailable} onClick={() => void run('models')}>{m.discover}</button>
       <label>{m.model}<select aria-label={m.model} value={model} disabled={!models.length} onChange={e => { cancel(); setModel(e.target.value); setConsent(false); setResult(null); setStatus('') }}>
         <option value="">{m.choose}</option>{models.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
       </select></label>
-      <button type="button" className="tf-action tf-action-secondary" disabled={busy || !keyValid || !model} onClick={() => void run('test')}>{m.test}</button>
+      <button type="button" className="tf-action tf-action-secondary" disabled={busy || !keyAvailable || !model} onClick={() => void run('test')}>{m.test}</button>
       <label>{m.question}<textarea value={question} maxLength={2000} onChange={e => { cancel(); setResult(null); setQuestion(e.target.value); setConsent(false) }} /></label>
       {evidence ? <label className="byok-check"><input type="checkbox" checked={includeEvidence} disabled={busy} onChange={e => { setIncludeEvidence(e.target.checked); setConsent(false) }} />{m.evidence}</label> : <p>{m.noEvidence}</p>}
       <label className="byok-check"><input type="checkbox" checked={consent} disabled={busy} onChange={e => setConsent(e.target.checked)} />{m.consent}</label>
-      <button type="button" className="tf-action tf-action-primary" disabled={busy || !keyValid || !model || !question.trim() || !consent} onClick={() => void run('narrative')}>{m.send}</button>
+      <button type="button" className="tf-action tf-action-primary" disabled={busy || !keyAvailable || !model || !question.trim() || !consent} onClick={() => void run('narrative')}>{m.send}</button>
       {busy && <button type="button" className="tf-action tf-action-secondary" onClick={() => { cancel(); setConsent(false); setStatus('provider_timeout_unknown') }}>{m.cancel}</button>}
-      <button type="button" className="tf-action tf-action-danger" onClick={clear}>{m.clear}</button>
+      <button type="button" className="tf-action tf-action-danger" onClick={clear}>{installerProvider ? m.clearStored : m.clear}</button>
       <p role="status" aria-live="polite">{busy ? m.loading : message}</p>
       <p>{m.warning}</p>
       {result && <article className="byok-result"><h3>{m.result}</h3>

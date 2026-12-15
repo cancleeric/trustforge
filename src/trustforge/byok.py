@@ -1,4 +1,10 @@
-"""Ephemeral, synchronous user-paid interpretation. No formal-run authority."""
+"""Ephemeral, synchronous user-paid interpretation. No formal-run authority.
+
+BYOK normally keeps the provider key in page memory.  A single-installation
+local deployment may explicitly provide one protected installer key file; it
+is only used in development, never returned by the API, and is not used by
+formal analysis.  Multi-tenant credential storage is a separate design.
+"""
 from __future__ import annotations
 
 import base64
@@ -9,6 +15,7 @@ import os
 import queue
 import re
 import socket
+import stat
 import ssl
 import threading
 import time
@@ -17,6 +24,8 @@ from urllib.parse import quote, urlsplit
 BYOK_PROTOCOL_VERSION = 1
 MAX_BODY = 65536
 TOTAL_SECONDS = 30
+INSTALLER_KEY_FILE_ENV = "TRUSTFORGE_BYOK_STORED_KEY_FILE"
+INSTALLER_PROVIDER_ENV = "TRUSTFORGE_BYOK_STORED_PROVIDER"
 PROVIDERS = {
     "deepseek": ("DeepSeek", "api.deepseek.com", "/models", "/chat/completions"),
     "openai": ("OpenAI", "api.openai.com", "/v1/models", "/v1/chat/completions"),
@@ -64,10 +73,61 @@ def policy():
 
 def metadata():
     enabled, _ = policy()
+    installer = _installer_key() if enabled else None
     return {"enabled": enabled, "reason": "enabled" if enabled else "byok_disabled",
             "providers": [{"id": k, "label": v[0], "origin": "https://" + v[1]}
                           for k, v in PROVIDERS.items()],
-            "limits": {"output_tokens": 1024, "deadline_seconds": TOTAL_SECONDS}}
+            "limits": {"output_tokens": 1024, "deadline_seconds": TOTAL_SECONDS},
+            "installer_key": {"available": bool(installer),
+                              "provider": installer[0] if installer else None}}
+
+
+def _installer_key():
+    """Load the one explicitly configured local/installer key, fail closed.
+
+    This is deliberately local development only.  It is not a multi-tenant
+    store and is never returned to a browser or logged.
+    """
+    if os.getenv("TRUSTFORGE_ENV", "").strip().lower() != "development":
+        return None
+    provider = os.getenv(INSTALLER_PROVIDER_ENV, "").strip().lower()
+    if provider not in PROVIDERS:
+        return None
+    path = os.getenv(INSTALLER_KEY_FILE_ENV, "").strip()
+    if not path:
+        return None
+    try:
+        info = os.lstat(path)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or not 1 <= info.st_size <= 8192
+        ):
+            return None
+        with open(path, encoding="utf-8") as handle:
+            value = json.load(handle)
+        if type(value) is not dict:
+            return None
+        key = value.get("key")
+        if (
+            not isinstance(key, str)
+            or not 1 <= len(key) <= 4096
+            or any(not 33 <= ord(c) <= 126 for c in key)
+        ):
+            return None
+        return provider, key
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def installer_key_for(provider):
+    """Return the installer key only for its configured provider."""
+    value = _installer_key()
+    if value is not None and value[0] == provider:
+        return value[1]
+    return None
 
 
 def strict_json(raw):
