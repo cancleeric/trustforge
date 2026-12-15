@@ -90,6 +90,21 @@ def _installer_key():
     """
     if os.getenv("TRUSTFORGE_ENV", "").strip().lower() != "development":
         return None
+    try:
+        from .byok_store import load_installer_key
+
+        stored = load_installer_key()
+    except Exception:
+        stored = None
+    if stored is not None and stored[0] in PROVIDERS:
+        return stored
+    return _file_installer_key()
+
+
+def _file_installer_key():
+    """Backward-compatible protected-file installer key used by local setups."""
+    if os.getenv("TRUSTFORGE_ENV", "").strip().lower() != "development":
+        return None
     provider = os.getenv(INSTALLER_PROVIDER_ENV, "").strip().lower()
     if provider not in PROVIDERS:
         return None
@@ -124,6 +139,8 @@ def _installer_key():
 
 def installer_key_for(provider):
     """Return the installer key only for its configured provider."""
+    if provider not in PROVIDERS:
+        return None
     value = _installer_key()
     if value is not None and value[0] == provider:
         return value[1]
