@@ -38,7 +38,9 @@ function HologramDisplay({ pathname, search, data }: { pathname: string; search:
           <span className="bridge-holo-link" />
           <span className="bridge-holo-entity bridge-holo-entity-a"><i /> <b>{primary}<em>{data?.primaryValue != null ? `${Math.round(data.primaryValue * 100)}%` : ''}</em></b></span>
           <span className="bridge-holo-entity bridge-holo-entity-b"><i /> <b>{secondary}<em>{data?.secondaryValue != null ? `${Math.round(data.secondaryValue * 100)}%` : ''}</em></b></span>
-          <span className="bridge-holo-readout">PARALLEL TRUST VECTOR</span>
+          <span className="bridge-holo-readout">{data?.primaryValueKind === 'calibrated-confidence'
+            ? 'CALIBRATED CONFIDENCE A / B'
+            : 'PARALLEL TRUST VECTOR'}</span>
         </>
       ) : pathname === '/history' ? (
         <>

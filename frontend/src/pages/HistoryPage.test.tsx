@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { BridgeHologramProvider } from '../components/BridgeHologramContext'
+import type { BridgeHologramData } from '../components/BridgeHologramContext'
 import type { HistoryData } from '../lib/types'
 import { getHistory } from '../lib/endpoints'
 import { HermesI18nProvider } from '../hermes/hermesI18n'
@@ -35,11 +36,11 @@ function historyData(coin: string): HistoryData {
   }
 }
 
-function renderHistoryPage(initialUrl = '/?coin=BTC&days=30') {
+function renderHistoryPage(initialUrl = '/?coin=BTC&days=30', setData = vi.fn()) {
   return render(
     <HermesI18nProvider>
       <MemoryRouter initialEntries={[initialUrl]}>
-        <BridgeHologramProvider value={{ data: null, setData: vi.fn() }}>
+        <BridgeHologramProvider value={{ data: null, setData }}>
           <HistoryPage />
         </BridgeHologramProvider>
       </MemoryRouter>
@@ -48,6 +49,26 @@ function renderHistoryPage(initialUrl = '/?coin=BTC&days=30') {
 }
 
 describe('HistoryPage', () => {
+  it('marks history telemetry as a history snapshot and supplies no report components', async () => {
+    const setData = vi.fn()
+    vi.mocked(getHistory).mockResolvedValue({ ok: true, data: historyData('BTC') })
+
+    renderHistoryPage('/?coin=BTC&days=30', setData)
+    await screen.findByTestId('history-chart')
+    await waitFor(() => {
+      expect(setData.mock.calls.some(([value]) => value?.trustScoreSource === 'history-snapshot')).toBe(true)
+    })
+
+    const telemetry = setData.mock.calls
+      .map(([value]) => value as BridgeHologramData | null)
+      .filter((value): value is BridgeHologramData => Boolean(value))
+      .at(-1)
+    expect(telemetry?.trustScore).toBe(0.59)
+    expect(telemetry?.trustScoreSource).toBe('history-snapshot')
+    expect(telemetry?.primaryValueKind).toBe('trust-score')
+    expect(telemetry?.componentScores).toBeUndefined()
+  })
+
   it('keeps the last complete snapshot visible when refresh is rate limited', async () => {
     vi.mocked(getHistory)
       .mockResolvedValueOnce({ ok: true, data: historyData('BTC') })

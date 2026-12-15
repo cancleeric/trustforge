@@ -143,9 +143,11 @@ export default function ComparePage() {
       primaryLabel: data.report_a.coin,
       secondaryLabel: data.report_b.coin,
       primaryValue: data.report_a.calibrated_confidence,
+      primaryValueKind: 'calibrated-confidence',
       secondaryValue: data.report_b.calibrated_confidence,
       total: data.evidence_a.length + data.evidence_b.length,
-      trustScore: data.report_a.calibrated_confidence,
+      trustScore: data.report_a.confidence,
+      trustScoreSource: 'compare-report',
       componentScores: {
         reputation: data.trust_components_aggregate_a.reputation,
         corroboration: data.trust_components_aggregate_a.corroboration,

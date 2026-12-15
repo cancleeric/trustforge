@@ -65,7 +65,9 @@ export default function HermesModuleDeck({
               : data?.primaryValue != null
                 ? `${Math.round(data.primaryValue * 100)}%`
                 : module.slice(0, 3).toUpperCase()}</span>
-          <span className="module-holo-caption">{data?.primaryLabel || module.toUpperCase()} · {data?.total ?? 0} SIGNALS</span>
+          <span className="module-holo-caption">{module === 'compare' && data?.primaryValueKind === 'calibrated-confidence'
+            ? `${data?.primaryLabel || module.toUpperCase()} · CALIBRATED CONFIDENCE · ${data?.total ?? 0} SIGNALS`
+            : `${data?.primaryLabel || module.toUpperCase()} · ${data?.total ?? 0} SIGNALS`}</span>
         </div>
         <div className="hermes-module-deck-scroll">
           {module === 'analyze' ? <AnalyzePage embedded onBusyChange={onBusyChange} resubmitSignal={resubmitSignal} formalRunOpener={formalRunOpener} /> : <Module />}

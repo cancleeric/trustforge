@@ -9,6 +9,8 @@ import type { BridgeHologramData } from '../components/BridgeHologramContext'
 import { HermesI18nProvider } from '../hermes/hermesI18n'
 import HermesDashboard from './HermesDashboard'
 
+const fixture = vi.hoisted(() => ({ telemetry: null as BridgeHologramData | null }))
+
 vi.mock('../lib/endpoints', () => ({
   getOverview: vi.fn().mockResolvedValue({ ok: false, error: { message: 'offline' } }),
   getCosts: vi.fn().mockResolvedValue({ ok: true, data: { total_cost_usd: 0 } }),
@@ -23,7 +25,7 @@ vi.mock('../hermes/HermesTopBar', () => ({ default: () => null }))
 vi.mock('../hermes/HermesHeroTagline', () => ({ default: () => null }))
 vi.mock('../hermes/CurrencyGalaxy', () => ({ default: ({ focusPulse }: { focusPulse: boolean }) => <output data-testid="focus-pulse">{String(focusPulse)}</output> }))
 vi.mock('../hermes/HermesModuleDeck', () => ({ default: function MockModuleDeck({ onTelemetry }: { onTelemetry: (value: BridgeHologramData | null) => void }) {
-  useEffect(() => { onTelemetry(realTelemetry); return () => onTelemetry(null) }, [onTelemetry])
+  useEffect(() => { onTelemetry(fixture.telemetry); return () => onTelemetry(null) }, [onTelemetry])
   return <div data-testid="workspace" />
 } }))
 vi.mock('../hermes/StageBar', () => ({ default: () => null }))
@@ -51,6 +53,7 @@ function mount(path = '/?qa=1&coin=BTC&type=hypothesis&q=Free%20question&mode=ca
 }
 beforeEach(() => {
   vi.useFakeTimers()
+  fixture.telemetry = realTelemetry
   document.cookie = 'diandian_onboarding_done=1; path=/'
   document.cookie = 'trustforge_hermes_locale=zh-TW; path=/'
   document.cookie = 'trustforge_hermes_experience=beginner; path=/'
@@ -168,5 +171,32 @@ describe('WP04 home primary task wiring', () => {
     expect(css).toContain('.hermes-dashboard.is-home-task .hermes-galaxy-canvas.is-auxiliary { display: block; }')
     expect(css).toContain('@media (min-width:561px)')
     expect(css).toContain('.hermes-frame .hidden-when-left-rail-visible')
+  })
+})
+
+describe('HUD score provenance', () => {
+  it('labels a history snapshot and does not reuse overview components', async () => {
+    fixture.telemetry = { primaryLabel: 'BTC', trustScore: 0.59, trustScoreSource: 'history-snapshot' }
+    mount('/?qa=1&coin=BTC&workspace=history')
+    await act(async () => { await Promise.resolve() })
+
+    expect(screen.getByTestId('right-rail-score')).toHaveTextContent('59')
+    expect(document.querySelector('.hermes-score-provenance')).toHaveTextContent('歷史快照信任分')
+    expect(screen.queryByTestId('right-rail-component-reputation')).toBeNull()
+    expect(document.querySelector('.hermes-score-breakdown')).not.toHaveTextContent('總覽代理值')
+    expect(document.querySelector('.hermes-score-breakdown')).toHaveTextContent('未提供')
+  })
+
+  it('labels comparison report trust score separately from calibrated confidence', async () => {
+    fixture.telemetry = {
+      primaryLabel: 'BTC', trustScore: 0.64, trustScoreSource: 'compare-report',
+      componentScores: { reputation: 0.5, corroboration: null, recency: 0.7, resistance: null },
+    }
+    mount('/?qa=1&coin=BTC&workspace=compare')
+    await act(async () => { await Promise.resolve() })
+
+    expect(screen.getByTestId('right-rail-score')).toHaveTextContent('64')
+    expect(document.querySelector('.hermes-score-provenance')).toHaveTextContent('比較報告 A 的信任分')
+    expect(screen.getByTestId('right-rail-component-reputation')).toHaveTextContent('50')
   })
 })
