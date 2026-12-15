@@ -75,6 +75,11 @@ function isDecisionStateOrLegacy(value: unknown): boolean {
   return value === undefined || typeof value === 'string'
 }
 
+/** Measured trust/confidence values are unit-interval numbers (0..1). */
+function isUnitNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+}
+
 // ── /api/overview ────────────────────────────────────────────────────────
 
 // 後端 `_snapshot_dict()`（scripts/fetch_scheduler.py）：`reputation_trace`
@@ -245,14 +250,14 @@ function isReport(value: unknown): value is Report {
     isStringArray(value.inferences) &&
     Array.isArray(value.key_basis) &&
     value.key_basis.every(isBasisItem) &&
-    typeof value.confidence === 'number' &&
+    isUnitNumber(value.confidence) &&
     isStringArray(value.limits) &&
     isStringArray(value.could_flip) &&
     isStringArray(value.contrarian) &&
     typeof value.generated_at === 'string' &&
     typeof value.direction === 'string' &&
     isCrossSourceSignal(value.cross_source_signal) &&
-    typeof value.calibrated_confidence === 'number' &&
+    isUnitNumber(value.calibrated_confidence) &&
     isDecisionStateOrLegacy(value.decision_state)
   )
 }

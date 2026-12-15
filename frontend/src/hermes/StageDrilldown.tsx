@@ -67,13 +67,17 @@ export default function StageDrilldown({ selCoin, selectedStage, onClose, flow, 
     { label: 'Manipulation resistance', value: aggregate?.manipulation == null ? null : 1 - aggregate.manipulation },
   ].map(item => ({ label: item.label, score: typeof item.value === 'number' && Number.isFinite(item.value) ? Math.round(item.value * 100) : null }))
   const sourceCountsUnavailable = !evidenceAvailable && ['scan', 'filter', 'composite'].includes(selectedStage)
+  const divergence = report?.cross_source_signal?.type === 'divergence'
+  const divColor = divergence ? HERMES_RED : HERMES_CYAN
+  const divDim = divergence ? 'rgba(255,95,95,.14)' : 'rgba(77,216,224,.13)'
+  const divBd = divergence ? 'rgba(255,95,95,.45)' : 'rgba(77,216,224,.4)'
   // All displayed facts come from the matching report; overview-derived templates are not evidence.
   const derivation = {
     passedCount: flagsKnown ? passedEvidence.length : null,
     flaggedCount: flagsKnown ? flaggedEvidence.length : null,
-    divColor: HERMES_CYAN,
-    divDim: 'rgba(77,216,224,.13)',
-    divBd: 'rgba(77,216,224,.4)',
+    divColor,
+    divDim,
+    divBd,
     scanItems: evidence.map((item) => ({
       name: item.source,
       time: new Date(item.fetched_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),

@@ -274,6 +274,22 @@
   pointer-events: none;
 }
 
+/* #69：full galaxy 目前未掛在 dashboard；若恢復，no-data core 必須維持中性，
+   不可被上面的 !important 深色/發光規則與 child cyan 動畫覆蓋。 */
+.hermes-core-star[data-score-state='no-data'] {
+  background: radial-gradient(circle at 35% 30%, rgba(150, 170, 190, .26) 0%, #526375 34%, #1a222c 78%, #05090e 100%) !important;
+  box-shadow: none !important;
+  border-color: rgba(127, 151, 171, .35) !important;
+  animation: none !important;
+}
+.hermes-core-star[data-score-state='no-data']::after {
+  border-color: rgba(127, 151, 171, .2) !important;
+}
+.hermes-core-star[data-score-state='no-data'] > span {
+  animation: none !important;
+  opacity: 0 !important;
+}
+
 /* 底部執行節點 → 按鈕化 */
 .hermes-energy-deck button,
 .hermes-stage-btn {
