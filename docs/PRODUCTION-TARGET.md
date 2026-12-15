@@ -53,9 +53,9 @@ repo 同時有兩套可部署實作，**只有 B 是產品**：
 
 - **LLM（#863）**：GCP 生產目前 `llm_mode=off`（規則式信任管線），未接 Bedrock 或 Brain/Anemone；路線待 Eric 決策。
 - **週期排程尚未建立**：`asia-east1` 的 Cloud Scheduler 目前**沒有任何 TrustForge job**；`trustforge-worker-production` 僅手動觸發過 one-shot 驗收。
-- **連接器快取刷新（`fetch_scheduler`）未部署**：worker image 已打包 `run_analysis_flow.py`／`run_delayed_outcomes*.py`／atomic-batch 閘門腳本，**但仍未含 `scripts/fetch_scheduler.py`**；線上 `CachedSource` 只讀 `connector_cache`，miss／過期即丟 `CacheMissError`。
+- **連接器快取刷新（`fetch_scheduler`）尚未在 production 部署**：source `Dockerfile.worker`（#64，2026-12-15）已加入 `scripts/fetch_scheduler.py`，可讓同一個 Cloud Run worker image 執行 fetch 與 `--snapshot`；但**線上 production image 尚未重建、Cloud Scheduler/Job 尚未建立**。線上 `CachedSource` 目前仍只讀 `connector_cache`，miss／過期即丟 `CacheMissError`。
 - **三軌學習（#1114）與延遲結案（#1115）**：程式已就緒（`PostgresLearningEventStore`／`PostgresDelayedOutcomeStore`），**預設關閉待授權**；上線前需 CDO 完成 `gcp-learning-events` migration 及 Eric／CEO／CPO 核准（見 `docs/runbooks/THREE-TRACK-GCP-ENABLEMENT.md`、`docs/runbooks/DELAYED-OUTCOMES-GCP-JOB.md`）。
-- **每日信任快照（`write_trust_snapshots()`）未由 one-shot Job 寫入**：該函式只在 `--daemon` 分支呼叫；one-shot 只寫 `analysis_snapshots`／`analysis_results`，不更新 `/api/overview` 與 `/api/history` 讀取的信任快照。
+- **每日信任快照（`write_trust_snapshots()`）未由 one-shot Job 寫入**：該函式只在 `--daemon` 分支呼叫；one-shot 只寫 `analysis_snapshots`／`analysis_results`，不更新 `/api/overview` 與 `/api/history` 讀取的信任快照。source `Dockerfile.worker` 已含可執行 `fetch_scheduler.py --snapshot` 的腳本，待 production image 更新及建立 Cloud Scheduler/Job 後才會產生 `/api/overview` 與 `/api/history` 所需快照。
 - **Whale Alert／CMC Admin 金鑰管理（#1565）**：程式已支援 PostgreSQL 密鑰後端（AES-256-GCM＋共享撤銷 epoch，見 `docs/db-steps/gcp-connector-credentials/`）與前端 proxy `X-Admin-Token`／fail-closed `X-Forwarded-Proto` 轉發（預設仍 `ssm`）；正式切換待 DBA 執行受控 migration、掛載 KEK、設定 API 後端 env（含 `TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS=1`）與 Eric 生產授權。Etherscan 模組已共用同一 PG 後端，但無 `/api/admin/etherscan` 端點或 Admin UI。
 
 ## 部署紀律

@@ -1,6 +1,9 @@
-# TrustForge 背景分析 worker（Hermes continuous analysis）— GCP Cloud Run 骨架。
-# 跑 scripts/run_analysis_flow.py --daemon：持續分析 5 幣、建每日信任快照、寫成本帳本。
-# 儲存：PostgreSQL（Cloud SQL，Eric 2026-12-09 定案）——需 CACHE_BACKEND=postgres（待實作）。
+# TrustForge 背景分析／資料刷新 worker（Hermes continuous analysis）— GCP Cloud Run 骨架。
+# 同一 image 可供 Cloud Run Job 執行：
+#   - scripts/fetch_scheduler.py（連接器抓取）
+#   - scripts/fetch_scheduler.py --snapshot（由 cache 產生 overview／history 信任快照）
+#   - scripts/run_analysis_flow.py（分析佇列 worker）
+# 儲存：PostgreSQL（Cloud SQL，Eric 2026-12-09 定案）——需 CACHE_BACKEND=postgres。
 #
 # ⚠️ Cloud Run service 模式需監聽 $PORT 才過 startup probe；本 daemon 本身不開 HTTP。
 #    部署時擇一：
@@ -20,6 +23,7 @@ COPY scripts/run_delayed_outcomes.py ./scripts/run_delayed_outcomes.py
 COPY scripts/run_delayed_outcomes_gcp.py ./scripts/run_delayed_outcomes_gcp.py
 COPY scripts/check_atomic_batch_pg_readiness.py ./scripts/check_atomic_batch_pg_readiness.py
 COPY scripts/verify_atomic_batch_pg_consistency.py ./scripts/verify_atomic_batch_pg_consistency.py
+COPY scripts/fetch_scheduler.py ./scripts/fetch_scheduler.py
 RUN pip install --no-cache-dir -e . "psycopg[binary]==3.2.13"
 RUN useradd --system --create-home --home-dir /home/trustforge --shell /usr/sbin/nologin trustforge \
     && chown -R trustforge:trustforge /app
