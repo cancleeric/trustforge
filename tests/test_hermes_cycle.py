@@ -18,7 +18,7 @@ def _plan():
 def test_partial_refresh_failure_does_not_stop_bounded_cycle(monkeypatch):
     monkeypatch.setattr(hermes_cycle, "runtime_control", lambda: SimpleNamespace(enabled=True, source="test"))
     monkeypatch.setattr(hermes_cycle, "autonomy_enabled", lambda: (True, "test"))
-    monkeypatch.setattr(hermes_cycle, "autonomous_cycle_plan", lambda coins: _plan())
+    monkeypatch.setattr(hermes_cycle, "autonomous_cycle_plan", lambda coins, **kwargs: _plan())
     monkeypatch.setattr(hermes_cycle, "manifest", lambda: {"skill": "test"})
     returns = iter([1, 0])
     monkeypatch.setattr(
@@ -33,7 +33,7 @@ def test_partial_refresh_failure_does_not_stop_bounded_cycle(monkeypatch):
 def test_non_refresh_failure_stops_cycle(monkeypatch):
     monkeypatch.setattr(hermes_cycle, "runtime_control", lambda: SimpleNamespace(enabled=True, source="test"))
     monkeypatch.setattr(hermes_cycle, "autonomy_enabled", lambda: (True, "test"))
-    monkeypatch.setattr(hermes_cycle, "autonomous_cycle_plan", lambda coins: _plan())
+    monkeypatch.setattr(hermes_cycle, "autonomous_cycle_plan", lambda coins, **kwargs: _plan())
     monkeypatch.setattr(hermes_cycle, "manifest", lambda: {"skill": "test"})
     monkeypatch.setattr(
         hermes_cycle.subprocess,
@@ -66,3 +66,21 @@ def test_runtime_stop_skips_before_autonomy_check(monkeypatch):
     )
 
     assert hermes_cycle.main(["--max-budget-sec", "10"]) == 0
+
+
+def test_skip_flags_are_forwarded_to_plan(monkeypatch):
+    captured = {}
+
+    def plan(coins, **kwargs):
+        captured["coins"] = coins
+        captured.update(kwargs)
+        return {"actions": []}
+
+    monkeypatch.setattr(hermes_cycle, "runtime_control", lambda: SimpleNamespace(enabled=True, source="test"))
+    monkeypatch.setattr(hermes_cycle, "autonomy_enabled", lambda: (True, "test"))
+    monkeypatch.setattr(hermes_cycle, "autonomous_cycle_plan", plan)
+    monkeypatch.setattr(hermes_cycle, "manifest", lambda: {"skill": "test"})
+
+    assert hermes_cycle.main(["--skip-refresh", "--skip-snapshot", "--max-budget-sec", "10"]) == 0
+    assert captured["refresh"] is False
+    assert captured["snapshot"] is False
