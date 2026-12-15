@@ -65,6 +65,13 @@ describe('CurrencyGalaxy score dedup across rails (#1433 AC3)', () => {
     expect(coreStar).toHaveAttribute('data-score-state', 'no-data')
     expect(coreStar.style.animation).toBe('none')
   })
+
+  it('labels econ as a visual scale, not a market weight', () => {
+    renderGalaxy(false)
+    expect(screen.getByText('視覺比例')).toBeInTheDocument()
+    expect(screen.queryByText('市場權重')).not.toBeInTheDocument()
+    expect(screen.getAllByTitle('僅控制星體的視覺大小，不是市場權重或市值').length).toBeGreaterThan(0)
+  })
 })
 
 it('WP05 auxiliary galaxy keeps exactly one stable button per coin with no rotating target', () => {

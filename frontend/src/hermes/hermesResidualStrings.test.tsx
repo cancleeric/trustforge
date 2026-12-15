@@ -87,7 +87,7 @@ describe('N26: zh-TW mode has no residual English strings', () => {
     expect(screen.getByText('全域幣種星系')).toBeInTheDocument()
   })
 
-  it('StageBar: no-report ready state stays idle while the separate engine badge remains localized', () => {
+  it('StageBar: no-report ready state stays idle and missing flow is reported as engine unavailable', () => {
     const { coin } = galaxyHarness()
     const derivation = deriveSelected(coin)
     render(
@@ -100,7 +100,7 @@ describe('N26: zh-TW mode has no residual English strings', () => {
     expect(screen.getByText('風險評估')).toBeInTheDocument()
     // engine badge
     expect(screen.queryByText('ENGINE · CONTINUOUS')).not.toBeInTheDocument()
-    expect(screen.getByText('引擎 · 待命')).toBeInTheDocument()
+    expect(screen.getByText('引擎狀態未取得')).toBeInTheDocument()
     // Engine availability is separate from evidence that a task has completed.
     const pipeline = screen.getByRole('region', { name: 'Hermes 能量管線' })
     expect(pipeline).toHaveAttribute('data-pipeline-state', 'idle')
