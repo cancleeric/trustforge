@@ -594,6 +594,10 @@ _PROBE_DYNAMODB_READ_TIMEOUT_SECONDS = 3.0
 _PROBE_DYNAMODB_MAX_ATTEMPTS = 2
 
 
+class _ProbeUnsupported(RuntimeError):
+    """The probe cannot safely exercise this backend; fail closed."""
+
+
 def _probe_cache_backend() -> CacheBackend:
     """比照 `get_cache_backend()` 的 env 選擇邏輯（`CACHE_BACKEND`），但
     DynamoDB 分支額外帶入明確短 timeout/重試上限，讓 probe 對 cache 表的
@@ -604,10 +608,15 @@ def _probe_cache_backend() -> CacheBackend:
         return JsonCacheBackend()
     if backend == "sqlite":
         return SQLiteCacheBackend()
-    return DynamoDBCache(
-        connect_timeout=_PROBE_DYNAMODB_CONNECT_TIMEOUT_SECONDS,
-        read_timeout=_PROBE_DYNAMODB_READ_TIMEOUT_SECONDS,
-        max_attempts=_PROBE_DYNAMODB_MAX_ATTEMPTS,
+    if backend == "dynamodb":
+        return DynamoDBCache(
+            connect_timeout=_PROBE_DYNAMODB_CONNECT_TIMEOUT_SECONDS,
+            read_timeout=_PROBE_DYNAMODB_READ_TIMEOUT_SECONDS,
+            max_attempts=_PROBE_DYNAMODB_MAX_ATTEMPTS,
+        )
+    raise _ProbeUnsupported(
+        f"CACHE_BACKEND={backend} is unsupported by --probe; "
+        "do not fall back to DynamoDB"
     )
 
 
@@ -623,7 +632,12 @@ def _probe_ledger_backend() -> DynamoDBLedger | JsonlLedger:
             read_timeout=_PROBE_DYNAMODB_READ_TIMEOUT_SECONDS,
             max_attempts=_PROBE_DYNAMODB_MAX_ATTEMPTS,
         )
-    return JsonlLedger()
+    if backend == "jsonl":
+        return JsonlLedger()
+    raise _ProbeUnsupported(
+        f"COST_LEDGER_BACKEND={backend} is unsupported by --probe; "
+        "do not fall back to JSONL"
+    )
 
 
 def run_probe() -> int:
@@ -678,7 +692,11 @@ def run_probe() -> int:
     """
     ok = True
 
-    cache_backend = _probe_cache_backend()
+    try:
+        cache_backend = _probe_cache_backend()
+    except _ProbeUnsupported as exc:
+        print(f"[fetch_scheduler] PROBE FAIL：{exc}", file=sys.stderr)
+        return 1
     canary_key = cache_key(_PROBE_SOURCE, _PROBE_COIN)
     sentinel = f"probe-{os.getpid()}-{time.time():.6f}"
     try:
@@ -709,7 +727,11 @@ def run_probe() -> int:
                 print(f"[fetch_scheduler] PROBE OK：cache PutItem + GetItem（ConsistentRead）"
                       f"讀寫一致（backend={type(cache_backend).__name__}）")
 
-    ledger_backend = _probe_ledger_backend()
+    try:
+        ledger_backend = _probe_ledger_backend()
+    except _ProbeUnsupported as exc:
+        print(f"[fetch_scheduler] PROBE FAIL：{exc}", file=sys.stderr)
+        return 1
     try:
         ledger_backend.append({
             "run_id": _PROBE_SOURCE,
