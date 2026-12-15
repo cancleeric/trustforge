@@ -18,6 +18,8 @@ from trustforge.ingestion.cache import (
     CacheBackend,
     CacheWriteResult,
     JsonCacheBackend,
+    TRUST_OVERVIEW_COIN,
+    TRUST_OVERVIEW_SOURCE,
     TRUST_SNAPSHOT_HISTORY_TTL_SECONDS,
     TRUST_SNAPSHOT_SOURCE,
     cache_get,
@@ -392,6 +394,11 @@ def test_run_snapshot_isolates_single_coin_snapshot_dict_failure(monkeypatch, js
 # ---------------------------------------------------------------------------
 
 def _patch_pipeline_run(monkeypatch, confidence=0.71):
+    monkeypatch.setattr(
+        fetch_scheduler, "_source_snapshot_has_external_coverage",
+        lambda *args, **kwargs: True,
+    )
+
     def fake_pipeline_run(coin, query, qtype, **kwargs):
         report = _fake_report(coin, confidence=confidence, calibrated=0.6,
                                direction="偏多", decision_state="normal")
@@ -400,6 +407,47 @@ def _patch_pipeline_run(monkeypatch, confidence=0.71):
 
     import trustforge.pipeline as pipeline_mod
     monkeypatch.setattr(pipeline_mod, "run", fake_pipeline_run)
+
+
+def test_run_snapshot_refuses_external_coverage_free_publication(monkeypatch, json_cache_backend):
+    """#71: empty connector cache must not publish an OHLCV-only trust snapshot."""
+    day = _utc_ts("2026-07-01T12:00:00")
+    monkeypatch.setattr(time, "time", lambda: day)
+    import trustforge.pipeline as pipeline_mod
+
+    def _must_not_run(*args, **kwargs):
+        raise AssertionError("coverage gate should stop before pipeline.run")
+
+    monkeypatch.setattr(pipeline_mod, "run", _must_not_run)
+
+    rc = fetch_scheduler.main(["--snapshot", "--coin", "BTC"])
+
+    assert rc == 1
+    assert cache_get(json_cache_backend, cache_key(TRUST_SNAPSHOT_SOURCE, "BTC")) is None
+    assert cache_get(json_cache_backend, trust_snapshot_history_key("BTC", "2026-07-01")) is None
+    assert cache_get(
+        json_cache_backend, cache_key(TRUST_OVERVIEW_SOURCE, TRUST_OVERVIEW_COIN)
+    ) is None
+    assert fetch_scheduler._source_snapshot_has_external_coverage(
+        json_cache_backend, "BTC", day
+    ) is False
+
+
+def test_source_snapshot_coverage_requires_external_documents(json_cache_backend):
+    day = _utc_ts("2026-07-01T12:00:00")
+    assert fetch_scheduler._source_snapshot_has_external_coverage(
+        json_cache_backend, "BTC", day
+    ) is False
+    json_cache_backend.set(
+        cache_key("coindesk", "BTC"), [{"ts": day, "title": "synthetic"}], fetched_at=day
+    )
+    result = fetch_scheduler.capture_source_snapshot(
+        json_cache_backend, "BTC", ["coindesk"], captured_at=day
+    )
+    assert result.ok
+    assert fetch_scheduler._source_snapshot_has_external_coverage(
+        json_cache_backend, "BTC", day
+    ) is True
 
 
 def test_snapshot_writes_daily_history_key_alongside_latest(monkeypatch, json_cache_backend):

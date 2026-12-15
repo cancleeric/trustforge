@@ -124,7 +124,7 @@ from trustforge.brand_logos import coin_logo_html  # noqa: E402
 from trustforge.ledger import DynamoDBLedger, JsonlLedger, get_ledger  # noqa: E402
 from trustforge.schema import COIN_POOL, QuestionType  # noqa: E402
 from trustforge.scheduler_log import append_scheduler_run  # noqa: E402
-from trustforge.replay import capture_source_snapshot  # noqa: E402
+from trustforge.replay import capture_source_snapshot, load_source_snapshot  # noqa: E402
 from trustforge.source_archive import SourceEventArchive  # noqa: E402
 from trustforge.data_quality import validate_documents  # noqa: E402
 
@@ -1153,6 +1153,36 @@ def _render_overview_html(snapshots: list[dict]) -> str:
     )
 
 
+def _source_snapshot_has_external_coverage(
+    backend: CacheBackend, coin: str, at_or_before: float,
+) -> bool:
+    """Whether the captured source snapshot has any external source document.
+
+    `capture_source_snapshot()` writes a source snapshot even when every
+    connector cache entry is missing.  The pipeline can then still load the
+    bundled OHLCV sample file, so the old snapshot writer published an
+    OHLCV-only result as if it were a complete trust snapshot (#71).  Require
+    at least one captured external source with at least one document before
+    writing latest/history/overview.  The source snapshot itself remains an
+    explicit record of what was and was not available.
+    """
+    snapshot = load_source_snapshot(
+        backend, coin, snapshot_history_date(at_or_before),
+        at_or_before=at_or_before,
+    )
+    if not isinstance(snapshot, dict):
+        return False
+    sources = snapshot.get("sources")
+    if not isinstance(sources, list):
+        return False
+    return any(
+        isinstance(source, dict)
+        and isinstance(source.get("documents"), list)
+        and bool(source["documents"])
+        for source in sources
+    )
+
+
 def run_snapshot(coins: list[str], backend: CacheBackend, dry_run: bool) -> int:
     """`--snapshot` 模式：對 `coins` 各跑一次 real-off `pipeline.run()`，把
     精華快照寫入各自 cache key，並把總覽 HTML 寫入單一 blob key。
@@ -1342,6 +1372,11 @@ def run_snapshot(coins: list[str], backend: CacheBackend, dry_run: bool) -> int:
                   f"（backend={source_capture.backend}）：{source_capture.error}，略過 trust snapshot",
                   file=sys.stderr)
             failures.append(f"{coin}:source-snapshot")
+            continue
+        if not _source_snapshot_has_external_coverage(backend, coin, run_now):
+            print(f"[fetch_scheduler] --snapshot {coin}: 沒有外部來源文件，"
+                  f"拒絕發布 latest/history/overview（#71）", file=sys.stderr)
+            failures.append(f"{coin}:source-coverage")
             continue
         if source_capture.skipped:
             print(f"[fetch_scheduler] --snapshot {coin}: 當日 source snapshot 已有較新資料，略過")

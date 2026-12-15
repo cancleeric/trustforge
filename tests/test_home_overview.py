@@ -120,6 +120,8 @@ def test_snapshot_writes_real_off_result_and_overview_blob(monkeypatch, json_cac
     寫入 `__trust_snapshot__:{coin}`，且總覽 blob 寫入 `__trust_overview_html__`，
     欄位皆取自 Report，非虛構值（#24）。"""
     calls: list[tuple] = []
+    monkeypatch.setattr(fetch_scheduler, "_source_snapshot_has_external_coverage",
+                        lambda *args, **kwargs: True)
 
     def fake_pipeline_run(coin, query, qtype, **kwargs):
         calls.append((coin, query, qtype, kwargs))
@@ -173,6 +175,9 @@ def test_snapshot_skips_coin_on_pipeline_failure_without_faking_values(
         report = _fake_report(coin, confidence=0.5)
         return report, [], object()
 
+    monkeypatch.setattr(fetch_scheduler, "_source_snapshot_has_external_coverage",
+                        lambda *args, **kwargs: True)
+
     import trustforge.pipeline as pipeline_mod
     monkeypatch.setattr(pipeline_mod, "run", fake_pipeline_run)
 
@@ -197,6 +202,8 @@ def test_snapshot_never_calls_bedrock_or_real_connector(monkeypatch, json_cache_
         return original_init(self, *a, offline=offline, **kw)
 
     monkeypatch.setattr(BedrockClient, "__init__", _spy_init)
+    monkeypatch.setattr(fetch_scheduler, "_source_snapshot_has_external_coverage",
+                        lambda *args, **kwargs: True)
 
     rc = fetch_scheduler.main(["--snapshot", "--coin", "BTC"])
     # real-off 模式下即使 collect() 缺資料，也只是該幣被跳過（見上一測試），
@@ -211,12 +218,15 @@ def test_snapshot_never_calls_bedrock_or_real_connector(monkeypatch, json_cache_
 # 裡，用測試直接呼叫它模擬「跑一輪背景刷新」，不必真的等 30s interval。
 # ---------------------------------------------------------------------------
 
-def test_home_overview_end_to_end_write_then_read(json_cache_backend):
+def test_home_overview_end_to_end_write_then_read(json_cache_backend, monkeypatch):
     """端到端：`--snapshot` 寫入者真的寫完後，手動觸發一輪背景刷新（等同
     背景 thread 的其中一輪迴圈），首頁讀路徑能讀到同一份 blob（驗證兩邊
     cache key 常數一致，見 `cache.py` Axis C 段落，且背景刷新邏輯本身正
     確）。"""
     import trustforge.pipeline as pipeline_mod
+
+    monkeypatch.setattr(fetch_scheduler, "_source_snapshot_has_external_coverage",
+                        lambda *args, **kwargs: True)
 
     def fake_pipeline_run(coin, query, qtype, **kwargs):
         return _fake_report(coin), [], object()
