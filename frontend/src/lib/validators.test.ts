@@ -5,7 +5,7 @@
 // 必為 number）會把這種合法情況當成畸形而 parse_error，誤殺整張總覽卡。
 
 import { describe, expect, it } from 'vitest'
-import { isOverviewData } from './validators'
+import { isAnalyzeData, isOverviewData } from './validators'
 
 function baseCoin(extra: Record<string, unknown> = {}) {
   return {
@@ -19,6 +19,38 @@ function baseCoin(extra: Record<string, unknown> = {}) {
     ...extra,
   }
 }
+
+function baseAnalyze(extraReport: Record<string, unknown> = {}) {
+  return {
+    version: '1.0.0',
+    report: {
+      coin: 'BTC', question_type: 'multi_source', question: 'q', market_judgment: 'm',
+      facts: [], inferences: [], key_basis: [], confidence: 0.6, limits: [], could_flip: [],
+      contrarian: [], generated_at: '2026-07-19T00:00:00Z', direction: '中性',
+      cross_source_signal: null, calibrated_confidence: 0.5, decision_state: 'normal',
+      ...extraReport,
+    },
+    evidence: [],
+    trust_radar: {},
+    trust_components_aggregate: { reputation: null, corroboration: null, recency: null, manipulation: null },
+    price_provenance: {},
+  }
+}
+
+describe('isAnalyzeData — report confidence range', () => {
+  it('accepts finite unit-interval confidence values', () => {
+    expect(isAnalyzeData(baseAnalyze())).toBe(true)
+    expect(isAnalyzeData(baseAnalyze({ confidence: 0, calibrated_confidence: 1 }))).toBe(true)
+  })
+
+  it.each([1.5, 150, -0.01, NaN, Infinity, -Infinity])(
+    'rejects malformed confidence %s so it cannot render as a measured trust score',
+    value => {
+      expect(isAnalyzeData(baseAnalyze({ confidence: value }))).toBe(false)
+      expect(isAnalyzeData(baseAnalyze({ calibrated_confidence: value }))).toBe(false)
+    },
+  )
+})
 
 describe('isOverviewData — manip_score 選填欄位（#86）', () => {
   it('key 不存在時仍視為合法（舊格式快照／本輪無 evidence）', () => {

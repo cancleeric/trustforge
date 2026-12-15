@@ -264,6 +264,7 @@ export default function CurrencyGalaxy({
                可用高度，需要一個不隨語系變動的選擇器（aria-label 會在
                zh-TW/en 之間變）。純標記，不帶樣式。 */
             className="hermes-core-star"
+            data-score-state={core.tier === null ? 'no-data' : 'live'}
             aria-label={`${t('focus')} Bitcoin`}
             aria-pressed={coreIsSel}
             onClick={() => onSelect('btc')}

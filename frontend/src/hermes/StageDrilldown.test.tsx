@@ -366,4 +366,15 @@ describe('source provenance is required before displaying scan/filter details', 
     expect(screen.getByText('ohlcv-csv')).toBeInTheDocument()
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
+
+  it('uses the divergence tone for a divergence cross-source signal', () => {
+    render(
+      <HermesI18nProvider>
+        <StageDrilldown selCoin={selCoin} derivation={fallbackDerivation} selectedStage="divergence" onClose={vi.fn()} telemetry={telemetryWithEvidence()} />
+      </HermesI18nProvider>,
+    )
+    const summary = screen.getByText(crossSourceSignal.summary)
+    expect(summary).toHaveStyle({ color: 'rgb(255, 95, 95)' })
+    expect(summary.getAttribute('style')).toContain('rgba(255, 95, 95')
+  })
 })

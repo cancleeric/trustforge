@@ -91,4 +91,17 @@ describe('HermesTopBar', () => {
     expect(screen.getByText('v0.test · abc1234')).toBeInTheDocument()
     vi.unstubAllEnvs()
   })
+
+  it('shows a no-data marker in the collapsed telemetry chip when the overview is empty', () => {
+    render(
+      <MemoryRouter>
+        <HermesI18nProvider>
+          <HermesTopBar version="v0.test" trackedCount={6} hasLiveData={false} />
+        </HermesI18nProvider>
+      </MemoryRouter>,
+    )
+    const chip = screen.getByRole('button', { name: /市場遙測/ })
+    expect(chip).toHaveAttribute('aria-expanded', 'false')
+    expect(within(chip).getByText('無即時資料')).toBeInTheDocument()
+  })
 })

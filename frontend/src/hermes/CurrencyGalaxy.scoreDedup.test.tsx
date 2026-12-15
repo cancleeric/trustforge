@@ -62,6 +62,7 @@ describe('CurrencyGalaxy score dedup across rails (#1433 AC3)', () => {
     expect(screen.getAllByText('無即時資料').length).toBeGreaterThan(0)
     expect(container).not.toHaveTextContent(/59|57|56/)
     const coreStar = container.querySelector('.hermes-core-star') as HTMLElement
+    expect(coreStar).toHaveAttribute('data-score-state', 'no-data')
     expect(coreStar.style.animation).toBe('none')
   })
 })

@@ -36,6 +36,7 @@ interface HermesTopBarProps {
   runtimeStatus?: ReactNode
   /** 市場遙測（N70 從左軌搬上來，收在可展開的摘要膠囊裡）。 */
   trackedCount?: number
+  hasLiveData?: boolean
   tierCounts?: { healthy: number; moderate: number; danger: number }
   missingCount?: number
   uplinkLatency?: string
@@ -50,6 +51,7 @@ export default function HermesTopBar({
   beginnerMode = false,
   runtimeStatus,
   trackedCount = 0,
+  hasLiveData = true,
   tierCounts = { healthy: 0, moderate: 0, danger: 0 },
   missingCount = 0,
   uplinkLatency = '—',
@@ -165,7 +167,8 @@ export default function HermesTopBar({
           aria-controls="hermes-telemetry-panel"
           /* N80：窄螢幕會把標題文字收掉（見下方 span），所以名字改由 aria-label 提供，
              否則螢幕閱讀器只會念到兩個數字。 */
-          aria-label={t('telemetry')}
+          aria-label={hasLiveData ? t('telemetry') : `${t('telemetry')} · ${t('noLiveDataLabel')}`}
+          title={hasLiveData ? undefined : t('noLiveDataLabel')}
           style={{
             display: 'flex', alignItems: 'center', gap: 7, minHeight: 24, cursor: 'pointer',
             fontFamily: 'inherit', fontSize: 10, color: 'var(--color-hermes-tx2)',
@@ -183,6 +186,7 @@ export default function HermesTopBar({
               aria-label。 */}
           <span className="hermes-telemetry-chip-label" style={{ letterSpacing: 1 }}>{t('telemetry')}</span>
           <span style={{ color: 'var(--color-hermes-tx)' }}>{trackedCount}</span>
+          {!hasLiveData && <span style={{ color: 'var(--color-hermes-amber)', fontSize: 9, fontWeight: 700, letterSpacing: '.4px', whiteSpace: 'nowrap' }}>{t('noLiveDataLabel')}</span>}
           {/* 注意/警示不為 0 時才上色——全綠的時候不需要吸引注意力。 */}
           {tierCounts.moderate > 0 && <span style={{ color: TIER_COLOR.moderate }}>▲{tierCounts.moderate}</span>}
           {tierCounts.danger > 0 && <span style={{ color: TIER_COLOR.danger }}>●{tierCounts.danger}</span>}

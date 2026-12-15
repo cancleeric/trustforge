@@ -15,8 +15,7 @@ ARG VITE_FRONTEND_VERSION=""
 ENV VITE_GIT_SHA=${VITE_GIT_SHA} \
     VITE_BUNDLE_GIT_SHA=${VITE_BUNDLE_GIT_SHA} \
     VITE_FRONTEND_VERSION=${VITE_FRONTEND_VERSION}
-RUN test -n "${VITE_GIT_SHA}${VITE_BUNDLE_GIT_SHA}" || { echo "release build requires VITE_GIT_SHA or VITE_BUNDLE_GIT_SHA"; exit 1; }
-RUN test -n "${VITE_FRONTEND_VERSION}" || { echo "release build requires VITE_FRONTEND_VERSION"; exit 1; }
+RUN sh scripts/validate-build-metadata.sh
 # 不設 VITE_TRUSTFORGE_MODE → main.tsx 走 App.tsx（完整 Hermes Dashboard）。
 RUN npm run build
 
