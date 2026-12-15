@@ -136,10 +136,14 @@ class FormalRunLookup:
         identities = (self.primary_identity, *self.candidate_identities)
         if any(item.namespace != self.primary_identity.namespace for item in identities):
             raise ValueError("lookup identities must share a namespace")
-        if any(item.scope_locator != self.primary_identity.scope_locator for item in identities):
-            raise ValueError("lookup identities must share a retention scope locator")
+        # Candidates may carry a previous retention-locator scope: that is the
+        # only way a receipt created before a retention-key rotation can still
+        # be found.  The scope locator is part of the identity, so duplicate
+        # detection must include it; the controller only builds candidates
+        # from the same trusted caller_scope and an explicit previous-key ring.
         identity_keys = {
             (
+                item.scope_locator,
                 item.caller_scope_hmac.key_id,
                 item.caller_scope_hmac.digest,
                 item.key_hmac.key_id,
@@ -225,6 +229,13 @@ class TerminalSafeResponse:
     def canonical_body(self) -> str:
         return json.dumps(_thaw_json(self.body), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
+    def public_body(self) -> dict[str, object]:
+        """Return a JSON-serializable copy safe to hand to an HTTP layer."""
+        body = _thaw_json(self.body)
+        if not isinstance(body, dict):
+            raise TypeError("terminal response body must be a JSON object")
+        return body
+
     def digest(self) -> str:
         artifact = json.dumps(
             {
@@ -297,6 +308,8 @@ class FormalRunIdempotencyStore(Protocol):
         provider_operation_id: str,
         cost_policy_version: str,
         cost_policy_digest: str,
+        content_candidates: tuple[HmacValue, ...] = (),
+        content_scopes: tuple[str, ...] = (),
     ) -> FormalRunReceipt | None: ...
 
     def claim_dispatch(

@@ -42,6 +42,8 @@ _HEX_64 = re.compile(r"^[0-9a-f]{64}$")
 class SqliteFormalRunIdempotencyStore:
     """Development-only durable store with transaction-level fencing."""
 
+    _integrity_errors: tuple[type[BaseException], ...] = (sqlite3.IntegrityError,)
+
     def __init__(self, path: str | Path, *, environment: str) -> None:
         if environment not in {"test", "development"}:
             raise IdempotencyUnavailable("SQLite idempotency authority is forbidden in production")
@@ -154,6 +156,15 @@ class SqliteFormalRunIdempotencyStore:
                 """
             )
 
+    def _begin_write(self, db: sqlite3.Connection) -> None:
+        db.execute("BEGIN IMMEDIATE")
+
+    def _lease_now(self, db: sqlite3.Connection, now: datetime) -> float:
+        return _timestamp(now)
+
+    def _lease_after(self, lease_now: float, lease_seconds: int) -> float:
+        return lease_now + lease_seconds
+
     @staticmethod
     def _identity_args(identity: FormalRunIdentity) -> tuple[str, str, str, str, str, str]:
         return (
@@ -254,7 +265,9 @@ class SqliteFormalRunIdempotencyStore:
         now_ts = _timestamp(now)
         args = self._identity_args(lookup.primary_identity)
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            self._begin_write(db)
+            lease_now = self._lease_now(db, now)
+            lease_until = self._lease_after(lease_now, lease_seconds)
             accepted_epochs = accepted_acquisition_epochs(now)
             row, matched_identity = self._lookup_row(db, lookup)
             if row is None:
@@ -300,7 +313,7 @@ class SqliteFormalRunIdempotencyStore:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'acquired', 1, ?, ?, ?)""",
                     (*args, lookup.parsed_key.epoch, lookup.primary_fingerprint.key_id,
                      lookup.primary_fingerprint.digest,
-                     "analysis-question/v1", now_ts + lease_seconds, now_ts, now_ts),
+                     "analysis-question/v1", lease_until, now_ts, now_ts),
                 )
                 db.commit()
                 return AcquireResult(
@@ -328,10 +341,12 @@ class SqliteFormalRunIdempotencyStore:
             if row["state"] == "terminal_failed":
                 if row["expires_at"] is not None and row["expires_at"] <= now_ts:
                     db.execute(
-                        """INSERT OR IGNORE INTO formal_run_idempotency_tombstone
+                        """INSERT INTO formal_run_idempotency_tombstone
                            (namespace, scope_locator, caller_key_id, caller_scope_hmac, key_key_id,
                             key_hmac, key_epoch, retain_until)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, NULL)""",
+                           VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                           ON CONFLICT (namespace, caller_key_id, caller_scope_hmac, key_key_id, key_hmac)
+                           DO NOTHING""",
                         (*self._identity_args(matched_identity), row["key_epoch"]),
                     )
                     db.execute(
@@ -347,7 +362,7 @@ class SqliteFormalRunIdempotencyStore:
                     "terminal_replay", terminal_response=self._terminal(row),
                     authority_identity=matched_identity,
                 )
-            if row["lease_expires_at"] is not None and row["lease_expires_at"] > now_ts:
+            if row["lease_expires_at"] is not None and row["lease_expires_at"] > lease_now:
                 db.commit()
                 return AcquireResult("in_progress", authority_identity=matched_identity)
             if row["state"] != "acquired" or not isinstance(row["owner_fencing_token"], int):
@@ -361,7 +376,7 @@ class SqliteFormalRunIdempotencyStore:
                      AND state='acquired'""",
                 (
                     token,
-                    now_ts + lease_seconds,
+                    lease_until,
                     now_ts,
                     *self._identity_args(matched_identity),
                     row["owner_fencing_token"],
@@ -459,7 +474,7 @@ class SqliteFormalRunIdempotencyStore:
         ):
             raise ValueError("provider-free disposition forbids reservation and dispatch")
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            self._begin_write(db)
             try:
                 self._fenced_update(
                     db, identity, fencing_token,
@@ -475,7 +490,7 @@ class SqliteFormalRunIdempotencyStore:
                      provider_operation_id, cost_policy_version, cost_policy_digest, reservation_id,
                      max_reserved_cost, settlement_state, reconciliation_state, now_ts),
                 )
-            except sqlite3.IntegrityError as exc:
+            except self._integrity_errors as exc:
                 raise ValueError("formal-run identity is already bound in this caller scope") from exc
             db.commit()
 
@@ -494,6 +509,8 @@ class SqliteFormalRunIdempotencyStore:
         provider_operation_id: str,
         cost_policy_version: str,
         cost_policy_digest: str,
+        content_candidates: tuple[HmacValue, ...] = (),
+        content_scopes: tuple[str, ...] = (),
     ) -> FormalRunReceipt | None:
         """Atomically choose scoped content reuse or a new chargeable run."""
         if not isinstance(fresh, bool):
@@ -502,6 +519,19 @@ class SqliteFormalRunIdempotencyStore:
             raise ValueError("content decision requires deterministic result id")
         if receipt.disposition != ("fresh-created" if fresh else "created"):
             raise ValueError("receipt disposition does not match fresh decision")
+        content_values = (content, *content_candidates)
+        if any(not isinstance(value, HmacValue) for value in content_values):
+            raise ValueError("content candidates must be HMAC values")
+        if len({value.key_id for value in content_values}) != len(content_values):
+            raise ValueError("content candidates must use distinct key ids")
+        if not isinstance(content_scopes, tuple) or any(
+            not isinstance(scope, str) or _HEX_64.fullmatch(scope) is None
+            for scope in content_scopes
+        ):
+            raise ValueError("content scopes must be scope locators")
+        guard_scopes = (identity.scope_locator, *content_scopes)
+        if len(set(guard_scopes)) != len(guard_scopes):
+            raise ValueError("content scopes must be distinct")
         now_ts = _timestamp(now)
         content_args = (
             identity.namespace,
@@ -510,16 +540,31 @@ class SqliteFormalRunIdempotencyStore:
             content.digest,
         )
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            self._begin_write(db)
             if not fresh:
-                guard = db.execute(
-                    """SELECT job_id, result_id, locale, expires_at
-                       FROM formal_run_content_guard
-                       WHERE namespace=? AND scope_locator=? AND content_key_id=?
-                         AND content_digest=?""",
-                    content_args,
-                ).fetchone()
-                if guard is not None and guard["expires_at"] > now_ts:
+                guards = []
+                for scope in guard_scopes:
+                    for candidate in content_values:
+                        guard = db.execute(
+                            """SELECT job_id, result_id, locale, expires_at
+                               FROM formal_run_content_guard
+                               WHERE namespace=? AND scope_locator=? AND content_key_id=?
+                                 AND content_digest=?""",
+                            (
+                                identity.namespace,
+                                scope,
+                                candidate.key_id,
+                                candidate.digest,
+                            ),
+                        ).fetchone()
+                        if guard is not None and guard["expires_at"] > now_ts:
+                            guards.append(guard)
+                if len(guards) > 1:
+                    raise IdempotencyUnavailable(
+                        "ambiguous retained content authority"
+                    )
+                if guards:
+                    guard = guards[0]
                     if guard["locale"] != receipt.locale:
                         db.commit()
                         return None
@@ -628,7 +673,7 @@ class SqliteFormalRunIdempotencyStore:
                             now_ts,
                         ),
                     )
-            except sqlite3.IntegrityError as exc:
+            except self._integrity_errors as exc:
                 raise ValueError(
                     "formal-run identity is already bound in this caller scope"
                 ) from exc
@@ -641,7 +686,7 @@ class SqliteFormalRunIdempotencyStore:
         now_ts = _timestamp(now)
         args = self._identity_args(identity)
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            self._begin_write(db)
             row = db.execute(
                 """SELECT provider_operation_id FROM formal_run_idempotency
                    WHERE namespace=? AND scope_locator=? AND caller_key_id=? AND caller_scope_hmac=?
@@ -747,7 +792,7 @@ class SqliteFormalRunIdempotencyStore:
     ) -> None:
         now_ts = _timestamp(now)
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            self._begin_write(db)
             row = db.execute(
                 """SELECT receipt_body FROM formal_run_idempotency
                    WHERE namespace=? AND scope_locator=? AND caller_key_id=? AND caller_scope_hmac=?
@@ -777,7 +822,7 @@ class SqliteFormalRunIdempotencyStore:
     ) -> None:
         now_ts = _timestamp(now)
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            self._begin_write(db)
             cursor = db.execute(
                 """UPDATE formal_run_idempotency
                    SET outbox_state='completed', dispatch_state='dispatched', updated_at=?
@@ -807,7 +852,7 @@ class SqliteFormalRunIdempotencyStore:
         if expires_ts - now_ts < 86_400:
             raise ValueError("terminal replay SLA must be at least 24 hours")
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            self._begin_write(db)
             cursor = db.execute(
                 """UPDATE formal_run_idempotency SET state='terminal_failed',
                    terminal_error_code=?, terminal_http_status=?,
@@ -858,7 +903,7 @@ class SqliteFormalRunIdempotencyStore:
         retain_ts = _timestamp(retain_until) if retain_until is not None else None
         args = self._identity_args(identity)
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            self._begin_write(db)
             row = db.execute(
                 """SELECT state, expires_at, key_epoch FROM formal_run_idempotency
                    WHERE namespace=? AND scope_locator=? AND caller_key_id=? AND caller_scope_hmac=?
@@ -873,10 +918,14 @@ class SqliteFormalRunIdempotencyStore:
             ):
                 raise ValueError("only an expired terminal record may be tombstoned")
             db.execute(
-                """INSERT OR REPLACE INTO formal_run_idempotency_tombstone
+                """INSERT INTO formal_run_idempotency_tombstone
                    (namespace, scope_locator, caller_key_id, caller_scope_hmac, key_key_id,
                     key_hmac, key_epoch, retain_until)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (namespace, caller_key_id, caller_scope_hmac, key_key_id, key_hmac)
+                   DO UPDATE SET scope_locator=excluded.scope_locator,
+                                 key_epoch=excluded.key_epoch,
+                                 retain_until=excluded.retain_until""",
                 (*args, row["key_epoch"], retain_ts),
             )
             db.execute(

@@ -160,3 +160,37 @@ export function formalRunIntent(
     locale,
   })
 }
+
+
+export type FormalErrorRecovery = 'retry' | 'new-request'
+
+// A terminal formal error is stored/replayed for this exact Idempotency-Key.
+// Retrying it with the same key cannot recover; the UI must start a new request
+// (new key) instead. Transient scope/in-progress/authority failures keep the key.
+const NEW_REQUEST_RECOVERY_CODES = new Set([
+  'idempotency_conflict',
+  'idempotency_key_unavailable',
+  'relocalization_unavailable',
+  'analysis_budget_unavailable',
+  'analysis_rate_limited',
+])
+
+const FORMAL_FAILURE_CODES = new Set([
+  'caller_scope_required',
+  'idempotency_conflict',
+  'idempotency_request_in_progress',
+  'idempotency_key_unavailable',
+  'idempotency_unavailable',
+  'relocalization_unavailable',
+  'analysis_budget_unavailable',
+  'analysis_rate_limited',
+  'rate_limited',
+])
+
+export function isFormalFailureCode(code: string): boolean {
+  return FORMAL_FAILURE_CODES.has(code)
+}
+
+export function formalErrorRecovery(code: string): FormalErrorRecovery {
+  return NEW_REQUEST_RECOVERY_CODES.has(code) ? 'new-request' : 'retry'
+}

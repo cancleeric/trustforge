@@ -3,7 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { currentNarrativeLocale, getAnalysisJob, getAnalyze, registerAnalysisQuestion } from '../lib/endpoints'
 import type { AnalyzeParams } from '../lib/endpoints'
 import type { AnalysisJobStatus } from '../lib/endpoints'
-import { beginFormalRunIntent, completeFormalRunIntent, formalRunIntent } from '../lib/formalRun'
+import { beginFormalRunIntent, completeFormalRunIntent, formalErrorRecovery, isFormalFailureCode, formalRunIntent } from '../lib/formalRun'
 import type { AnalyzeData } from '../lib/types'
 import { normalizeDecisionState } from '../lib/types'
 import { COIN_POOL } from '../lib/constants'
@@ -584,6 +584,21 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
     setSearchParams(prev, { replace: true })
   }
 
+  const handleNewFormalRequest = () => {
+    if (!hasExplicitRequest || params.sample) return
+    formalReturnFocusRef.current = document.activeElement as HTMLElement | null
+    setPendingSubmit({
+      kind: 'query',
+      values: { coin: params.coin, type: params.type, q: params.q, mode },
+    })
+  }
+
+  const newRequestRecovery = !!error
+    && formalErrorRecovery(error.code) === 'new-request'
+    && hasExplicitRequest
+    && !params.sample
+  const retryError = () => setTransportRetryNonce((value) => value + 1)
+
   const handleFocusStart = () => {
     formalReturnFocusRef.current = document.activeElement as HTMLElement | null
     const intent = BEGINNER_INTENTS.find((item) => item.id === focusIntent) ?? BEGINNER_INTENTS[0]
@@ -697,8 +712,24 @@ export default function AnalyzePage({ embedded = false, onBusyChange, resubmitSi
                 <i /> {t('analyzingNewSnapshot')}
               </div>
             )}
-            {!loading && error && !data && <ErrorState code={error.code} message={error.message} onRetry={() => setTransportRetryNonce((value) => value + 1)} />}
-            {!loading && error && data && (
+            {!loading && error && !data && (
+              <ErrorState
+                code={error.code}
+                message={error.message}
+                onRetry={newRequestRecovery ? undefined : retryError}
+                onNewRequest={newRequestRecovery ? handleNewFormalRequest : undefined}
+              />
+            )}
+            {!loading && error && data && isFormalFailureCode(error.code) && (
+              <ErrorState
+                code={error.code}
+                message={error.message}
+                note={t('previousAnalysisResult')}
+                onRetry={newRequestRecovery ? undefined : retryError}
+                onNewRequest={newRequestRecovery ? handleNewFormalRequest : undefined}
+              />
+            )}
+            {!loading && error && data && !isFormalFailureCode(error.code) && (
               <div className="rounded-lg border border-tf-border bg-tf-card p-4" role="alert">
                 <p className="text-sm text-tf-text">{t('errorTitleGeneric')}</p>
                 <p className="mt-2 text-sm text-tf-text2">{t('errorDescGeneric')}</p>

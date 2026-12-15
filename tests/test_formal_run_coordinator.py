@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -118,6 +119,7 @@ def test_owner_rate_limit_is_terminal_and_replays_without_reacquire(tmp_path):
         admit_owner=lambda: (_ for _ in ()).throw(RuntimeError("limited")),
     )
     assert first.status == 429
+    assert json.loads(json.dumps(first.body))["error"]["code"] == "analysis_rate_limited"
     replay = coordinator.submit(
         idempotency_keys=idempotency_key(3),
         caller_scope="browser-stable",
@@ -132,6 +134,49 @@ def test_owner_rate_limit_is_terminal_and_replays_without_reacquire(tmp_path):
     )
     assert replay.status == 429
     assert replay.replayed
+    assert json.loads(json.dumps(replay.body))["error"]["code"] == "analysis_rate_limited"
+
+
+def test_budget_unavailable_returns_serializable_terminal_error(tmp_path):
+    store = SqliteFormalRunIdempotencyStore(
+        tmp_path / "authority.db", environment="test"
+    )
+    with AnalysisFlow(tmp_path / "flow.db") as flow:
+        coordinator = FormalRunCoordinator(
+            store=store,
+            flow=flow,
+            secrets=secrets(),
+            reserve_budget=lambda _operation: None,
+            release_budget=lambda _reservation: None,
+            now=lambda: NOW,
+        )
+        first = coordinator.submit(
+            idempotency_keys=idempotency_key(5),
+            caller_scope="browser-stable",
+            coin="BTC",
+            mode="risk",
+            question="Assess risk",
+            locale="zh-Hant",
+            fresh=False,
+            admit_owner=lambda: None,
+        )
+        replay = coordinator.submit(
+            idempotency_keys=idempotency_key(5),
+            caller_scope="browser-stable",
+            coin="BTC",
+            mode="risk",
+            question="Assess risk",
+            locale="zh-Hant",
+            fresh=False,
+            admit_owner=lambda: (_ for _ in ()).throw(
+                AssertionError("terminal replay bypasses owner admission")
+            ),
+        )
+    assert first.status == 429
+    assert json.loads(json.dumps(first.body))["error"]["code"] == "analysis_budget_unavailable"
+    assert replay.status == 429
+    assert replay.replayed
+    assert json.loads(json.dumps(replay.body))["error"]["code"] == "analysis_budget_unavailable"
 
 
 def test_unknown_reserve_commit_is_restart_reconciled_before_dispatch(tmp_path):

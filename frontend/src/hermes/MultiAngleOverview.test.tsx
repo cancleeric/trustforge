@@ -116,7 +116,7 @@ describe('MultiAngleOverview', () => {
     })
     expect(screen.getByText('尚無五角度綜合分析結果')).toBeInTheDocument()
     const submit = screen.getByRole('button', { name: '執行五角度綜合分析' })
-    expect(submit).toHaveAccessibleDescription(/多項分析工作.*未提供本次執行的單次報價.*費用依模型與用量而定/)
+    expect(submit).toHaveAccessibleDescription(/多項分析工作.*未提供本次執行的單次報價.*規則式推理.*未啟用 LLM/)
     expect(screen.queryByText(/5×/)).not.toBeInTheDocument()
     expect(mockSubmitMultiAngle).not.toHaveBeenCalled()
   })
@@ -264,7 +264,7 @@ describe('MultiAngleOverview', () => {
     mockFetchMultiAngleReport.mockResolvedValue({ multi_angle: makeReport({ consensus: '偏多' }) })
     renderWithProvider(<MultiAngleOverview coin="BTC" />)
     expect(await screen.findByText('📈 Bullish', undefined, { timeout: 5000 })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Run multi-angle analysis' })).toHaveAccessibleDescription(/multiple analysis tasks.*No per-run price quote is provided.*model and usage/)
+    expect(screen.getByRole('button', { name: 'Run multi-angle analysis' })).toHaveAccessibleDescription(/multiple analysis tasks.*no per-run price quote is provided.*rule-based reasoning.*LLM off/)
     expect(screen.queryByText(/5×/)).not.toBeInTheDocument()
   })
 

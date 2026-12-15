@@ -91,6 +91,10 @@ export function FormalRunConfirmDialog({ coin, mode, question, onConfirm, onCanc
             <dd className="text-tf-text">{modeLabel(mode, t)}</dd>
           </div>
           <div className="flex min-w-0 gap-2">
+            <dt className="text-tf-muted">{t('fcModeLabel')}</dt>
+            <dd className="text-tf-text">{t('fcModeValue')}</dd>
+          </div>
+          <div className="flex min-w-0 gap-2">
             <dt className="text-tf-muted">{t('fcQuestionLabel')}</dt>
             <dd className="min-w-0 break-words text-tf-text">{question}</dd>
           </div>

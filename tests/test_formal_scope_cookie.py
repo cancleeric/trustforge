@@ -71,6 +71,7 @@ def test_dynamodb_runtime_requires_dedicated_scope_keyring_and_secure_cookie(
     monkeypatch.delenv("TRUSTFORGE_ENV", raising=False)
     monkeypatch.setenv("CACHE_BACKEND", "dynamodb")
     monkeypatch.setenv("TRUSTFORGE_FORMAL_CALLER_SECRET", "c" * 32)
+    monkeypatch.setenv("TRUSTFORGE_FORMAL_SCOPE_ACTIVE_KEY_ID", "scope-v1")
     monkeypatch.delenv("TRUSTFORGE_FORMAL_SCOPE_SECRETS", raising=False)
     with pytest.raises(RuntimeError, match="keyring is unavailable"):
         web._formal_scope_cookie(Message())
@@ -83,3 +84,49 @@ def test_dynamodb_runtime_requires_dedicated_scope_keyring_and_secure_cookie(
     assert scope is None
     assert issued.startswith("__Host-tf_formal_scope=")
     assert "; Secure" in issued
+
+
+def test_production_scope_keys_never_fall_back_to_ssm(monkeypatch):
+    from trustforge import ssm_params
+
+    monkeypatch.setenv("TRUSTFORGE_ENV", "production")
+    monkeypatch.setenv("TRUSTFORGE_FORMAL_SCOPE_ACTIVE_KEY_ID", "scope-v1")
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_SCOPE_SECRETS", raising=False)
+    monkeypatch.setattr(
+        ssm_params,
+        "get_runtime_token",
+        lambda name: (_ for _ in ()).throw(
+            AssertionError("production must not read scope secrets from AWS SSM")
+        ),
+    )
+    with pytest.raises(RuntimeError, match="keyring is unavailable"):
+        web._formal_scope_keys()
+
+
+def test_postgres_backend_scope_keys_never_fall_back_to_ssm(monkeypatch):
+    from trustforge import ssm_params
+
+    monkeypatch.setenv("TRUSTFORGE_ENV", "development")
+    monkeypatch.setenv("TRUSTFORGE_FORMAL_RUN_BACKEND", "postgres")
+    monkeypatch.setenv("TRUSTFORGE_FORMAL_CALLER_SECRET", "c" * 32)
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_SCOPE_SECRETS", raising=False)
+    monkeypatch.setattr(
+        ssm_params,
+        "get_runtime_token",
+        lambda name: (_ for _ in ()).throw(
+            AssertionError("postgres mode must not read scope secrets from AWS SSM")
+        ),
+    )
+    active, keys = web._formal_scope_keys()
+    assert keys[active] == b"c" * 32
+
+
+def test_production_scope_requires_explicit_active_key_id(monkeypatch):
+    monkeypatch.setenv("TRUSTFORGE_ENV", "production")
+    monkeypatch.setenv(
+        "TRUSTFORGE_FORMAL_SCOPE_SECRETS",
+        json.dumps({"scope-v1": "s" * 32}),
+    )
+    monkeypatch.delenv("TRUSTFORGE_FORMAL_SCOPE_ACTIVE_KEY_ID", raising=False)
+    with pytest.raises(RuntimeError, match="active key id is unavailable"):
+        web._formal_scope_keys()

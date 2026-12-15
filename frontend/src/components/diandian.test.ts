@@ -67,6 +67,8 @@ describe('Diandian dark-theme placement', () => {
 
     expect(onboarding).toContain('Hermes 欄位右上角')
     expect(onboarding).not.toContain('右下角找我')
+    expect(onboarding).not.toContain('AI 分析助手')
+    expect(onboarding).toContain('TrustForge 的分析助手')
   })
 
   it.each(['active', 'idle', 'thinking'])('keeps %s transparent, white-lined, and blushing', (state) => {

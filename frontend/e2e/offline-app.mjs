@@ -76,7 +76,7 @@ const unavailable = new Set([
 ])
 
 export async function launchOfflineApp(suiteName = 'critical-journeys', { dist = null, sourceFile = `${suiteName}.test.mjs` } = {}) {
-  const sourceFiles = ['offline-app.mjs', sourceFile, '../src/components/FormalRunConfirm.tsx', '../src/components/QueryConsole.tsx', '../src/pages/AnalyzePage.tsx', '../src/pages/AdminPage.tsx', '../src/lib/__fixtures__/live-analyze.json']
+  const sourceFiles = ['offline-app.mjs', sourceFile, '../src/components/FormalRunConfirm.tsx', '../src/components/StatusStates.tsx', '../src/hermes/hermesI18n.tsx', '../src/components/QueryConsole.tsx', '../src/pages/AnalyzePage.tsx', '../src/pages/AdminPage.tsx', '../src/lib/__fixtures__/live-analyze.json']
   const sourceHashes = Object.fromEntries(await Promise.all(sourceFiles.map(async name => [name, createHash('sha256').update(await readFile(new URL(name, import.meta.url))).digest('hex')])))
   const runName = `${suiteName}-${new Date().toISOString().replace(/[:.]/g, '-')}`
   const artifactDir = new URL(`../../out/e2e/${runName}/`, import.meta.url)

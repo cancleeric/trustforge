@@ -49,10 +49,9 @@ def main() -> int:
     )
     flow.start()
     formal_worker = None
-    if (
-        os.getenv("TRUSTFORGE_FORMAL_RUN_SQLITE_PATH", "").strip()
-        or os.getenv("TRUSTFORGE_FORMAL_RUN_DYNAMODB_TABLE", "").strip()
-    ):
+    from trustforge.formal_run_runtime import formal_run_configured
+
+    if formal_run_configured():
         from trustforge.formal_run_runtime import formal_run_worker
         formal_worker = formal_run_worker(flow)
 

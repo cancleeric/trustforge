@@ -21,6 +21,9 @@ def test_worker_dockerfile_packages_scheduler_and_atomic_batch_gate_scripts():
         "check_atomic_batch_pg_readiness.py",
         "verify_atomic_batch_pg_consistency.py",
         "fetch_scheduler.py",
+        "purge_formal_run_authority.py",
+        "run_gcp_data_refresh.sh",
+        "run_with_pg_scheduler_lock.py",
     ):
         assert (Path("scripts") / script).is_file()
         assert f"COPY scripts/{script} ./scripts/{script}" in dockerfile

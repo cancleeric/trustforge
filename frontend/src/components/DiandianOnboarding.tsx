@@ -3,7 +3,7 @@ import { useDialogFocus } from '../lib/useDialogFocus'
 
 const STEPS = [
   {
-    text: '我是 TrustForge 的 AI 分析助手——點點！\n我的工作是幫你從各種來源中篩選出值得信任的資訊。\n接下來我會帶你了解怎麼使用這個系統，很簡單的！',
+    text: '我是 TrustForge 的分析助手——點點！\n我的工作是幫你從各種來源中篩選出值得信任的資訊。\n接下來我會帶你了解怎麼使用這個系統，很簡單的！',
     highlight: null,
     position: '',
   },

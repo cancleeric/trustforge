@@ -24,6 +24,9 @@ COPY scripts/run_delayed_outcomes_gcp.py ./scripts/run_delayed_outcomes_gcp.py
 COPY scripts/check_atomic_batch_pg_readiness.py ./scripts/check_atomic_batch_pg_readiness.py
 COPY scripts/verify_atomic_batch_pg_consistency.py ./scripts/verify_atomic_batch_pg_consistency.py
 COPY scripts/fetch_scheduler.py ./scripts/fetch_scheduler.py
+COPY scripts/purge_formal_run_authority.py ./scripts/purge_formal_run_authority.py
+COPY scripts/run_gcp_data_refresh.sh ./scripts/run_gcp_data_refresh.sh
+COPY scripts/run_with_pg_scheduler_lock.py ./scripts/run_with_pg_scheduler_lock.py
 RUN pip install --no-cache-dir -e . "psycopg[binary]==3.2.13"
 RUN useradd --system --create-home --home-dir /home/trustforge --shell /usr/sbin/nologin trustforge \
     && chown -R trustforge:trustforge /app

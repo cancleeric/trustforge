@@ -25,3 +25,19 @@ describe('HelpCenterPage', () => {
     document.cookie = 'trustforge_hermes_locale=zh-TW'
   })
 })
+
+describe('HelpCenterPage rule-based formal copy', () => {
+  it('says stage 5 is rule-based in both locales and never claims an LLM reasons over it', () => {
+    document.cookie = 'trustforge_hermes_locale=zh-TW'
+    const zh = render(<HermesI18nProvider><HelpCenterPage /></HermesI18nProvider>)
+    expect(screen.getByText(/由規則式信任推理/)).toBeInTheDocument()
+    expect(screen.queryByText(/由 LLM 推理生成/)).not.toBeInTheDocument()
+    zh.unmount()
+
+    document.cookie = 'trustforge_hermes_locale=en'
+    render(<HermesI18nProvider><HelpCenterPage /></HermesI18nProvider>)
+    expect(screen.getByText(/rule-based trust reasoning/)).toBeInTheDocument()
+    expect(screen.queryByText(/an LLM reasons/)).not.toBeInTheDocument()
+    document.cookie = 'trustforge_hermes_locale=zh-TW'
+  })
+})

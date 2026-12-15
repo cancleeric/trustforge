@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { extname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isIP } from 'node:net'
 
 const maxBody = 1024 * 1024
 const maxResponse = 8 * 1024 * 1024
@@ -28,7 +29,42 @@ const mimeTypes = {
   '.ttf': 'font/ttf',
 }
 // 只轉發安全的客戶端標頭到後端（不轉發 host/cookie/authorization 等）。
-const FORWARD_REQ_HEADERS = ['content-type', 'accept', 'origin', 'sec-fetch-site', 'x-trustforge-run-id', 'x-requested-with', 'x-admin-token']
+const FORWARD_REQ_HEADERS = ['content-type', 'accept', 'origin', 'sec-fetch-site', 'x-trustforge-run-id', 'x-requested-with', 'x-admin-token', 'idempotency-key']
+
+const FORMAL_SCOPE_COOKIES = new Set(['__Host-tf_formal_scope', 'tf_formal_scope'])
+
+// The public Web origin is the only browser-facing hop. Cloud Run appends the
+// TCP peer it saw to X-Forwarded-For; user-supplied entries stay to its left.
+// Take only that last valid entry and never forward an inbound X-Real-IP. The
+// private API trusts this value only with TRUSTFORGE_TRUST_PROXY=1 and the
+// Cloud Run managed-ingress opt-in.
+function clientIp(request) {
+  const raw = request.headers['x-forwarded-for']
+  const values = (Array.isArray(raw) ? raw : [raw])
+    .flatMap(value => typeof value === 'string' ? value.split(',') : [])
+    .map(value => value.trim())
+    .filter(Boolean)
+  const last = values.at(-1)
+  if (last && isIP(last)) return last
+  const remote = String(request.socket?.remoteAddress ?? '').replace(/^::ffff:/, '')
+  return isIP(remote) ? remote : ''
+}
+
+// Forward only the anonymous formal-run scope cookie. Other browser cookies
+// (locale, sessions, unrelated product state) must not reach the private API.
+function formalScopeCookie(request) {
+  const raw = request.headers.cookie
+  if (typeof raw !== 'string') return null
+  const kept = []
+  for (const part of raw.split(';')) {
+    const separator = part.indexOf('=')
+    if (separator <= 0) continue
+    const name = part.slice(0, separator).trim()
+    if (!FORMAL_SCOPE_COOKIES.has(name)) continue
+    kept.push(`${name}=${part.slice(separator + 1).trim()}`)
+  }
+  return kept.length ? kept.join('; ') : null
+}
 
 // X-Forwarded-Proto 採 fail-closed：取最後一個非空值（最靠近可信邊界），
 // 且所有非空值皆須為 https 才輸出 https；缺省、空值、多值含非 https 或非法值
@@ -102,6 +138,10 @@ async function proxyRequest(request, response, pathWithQuery, backend, getToken,
     const value = request.headers[name]
     if (value !== undefined) headers.set(name, value)
   }
+  const formalCookie = formalScopeCookie(request)
+  if (formalCookie) headers.set('Cookie', formalCookie)
+  const callerIp = clientIp(request)
+  if (callerIp) headers.set('X-Real-IP', callerIp)
   const byokPost = request.method === 'POST' && ['/api/byok/models', '/api/byok/test', '/api/byok/narrative'].includes(pathWithQuery)
   if (byokPost) {
     const values = request.rawHeaders.filter((_, index) => index % 2 === 0)
@@ -130,7 +170,16 @@ async function proxyRequest(request, response, pathWithQuery, backend, getToken,
   const type = upstream.headers.get('content-type') ?? 'application/octet-stream'
   const payload = upstream.body && await readBounded(upstream.body, maxResponse)
   if (payload === null) return sendJson(response, 502, 'upstream_unavailable')
-  response.writeHead(upstream.status, { 'Content-Type': type })
+  const responseHeaders = { 'Content-Type': type }
+  const setCookies = typeof upstream.headers.getSetCookie === 'function'
+    ? upstream.headers.getSetCookie()
+    : (upstream.headers.get('set-cookie') ? [upstream.headers.get('set-cookie')] : [])
+  if (setCookies.length) responseHeaders['Set-Cookie'] = setCookies
+  const retryAfter = upstream.headers.get('retry-after')
+  if (retryAfter) responseHeaders['Retry-After'] = retryAfter
+  const replayed = upstream.headers.get('idempotency-replayed')
+  if (replayed) responseHeaders['Idempotency-Replayed'] = replayed
+  response.writeHead(upstream.status, responseHeaders)
   response.end(payload ?? undefined)
 }
 
