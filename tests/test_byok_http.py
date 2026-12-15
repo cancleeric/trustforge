@@ -174,6 +174,52 @@ def test_providers_refuses_any_credential_header(key):
     assert byok_http.handle(h)[0] == 400
 
 
+def installer_fixture(tmp_path):
+    path = tmp_path / "installer-key.json"
+    path.write_text(json.dumps({"key": KEY}), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def test_installer_key_is_used_when_browser_supplies_no_key(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRUSTFORGE_ENV", "development")
+    monkeypatch.setenv(byok.INSTALLER_PROVIDER_ENV, "deepseek")
+    monkeypatch.setenv(byok.INSTALLER_KEY_FILE_ENV, str(installer_fixture(tmp_path)))
+    seen = []
+    monkeypatch.setattr(
+        byok,
+        "execute",
+        lambda action, payload, key, **kwargs: seen.append(key) or {
+            "models": [{"id": "mock-model", "label": "mock-model"}]
+        },
+    )
+    h = handler()
+    del h.headers[byok_http.KEY_HEADER]
+    status, body = byok_http.handle(h)
+    assert status == 200
+    assert seen == [KEY]
+    assert KEY not in body
+
+
+def test_installer_key_requires_matching_provider(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRUSTFORGE_ENV", "development")
+    monkeypatch.setenv(byok.INSTALLER_PROVIDER_ENV, "deepseek")
+    monkeypatch.setenv(byok.INSTALLER_KEY_FILE_ENV, str(installer_fixture(tmp_path)))
+    h = handler(raw=b'{"provider":"openai"}')
+    del h.headers[byok_http.KEY_HEADER]
+    assert byok_http.handle(h)[0] == 400
+
+
+def test_missing_key_without_installer_fails_closed(monkeypatch):
+    monkeypatch.delenv("TRUSTFORGE_ENV", raising=False)
+    monkeypatch.delenv(byok.INSTALLER_PROVIDER_ENV, raising=False)
+    monkeypatch.delenv(byok.INSTALLER_KEY_FILE_ENV, raising=False)
+    h = handler()
+    del h.headers[byok_http.KEY_HEADER]
+    status, body = byok_http.handle(h)
+    assert status == 400 and KEY not in body
+
+
 @pytest.mark.parametrize("round_number", range(3))
 def test_concurrent_callers_remain_isolated_under_saturation(monkeypatch, round_number):
     from concurrent.futures import ThreadPoolExecutor

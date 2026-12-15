@@ -238,3 +238,26 @@ test('explicit abort keeps consent consumed and requires a new manual confirmati
   await act(async () => { fireEvent.click(send) })
   expect(calls.filter(c => c.path.endsWith('/narrative'))).toHaveLength(2)
 })
+
+test('installer key is used server-side without exposing or requiring the browser key', async () => {
+  fetcher.mockImplementation(async (path: string, options: RequestInit) => {
+    calls.push({ path, options })
+    const data = path.endsWith('/providers')
+      ? { ...metadata, installer_key: { available: true, provider: 'deepseek' } }
+      : catalog
+    return { ok: true, json: async () => ({ data }) }
+  })
+  render(<ByokPanel />)
+  await screen.findByText('Using the key stored by this installation on the server; the key is not returned to the page.')
+  expect(screen.queryByLabelText('API key (page memory only)')).toBeNull()
+  expect(screen.getByLabelText('Provider')).toBeDisabled()
+  const verify = screen.getByRole('button', { name: 'Verify key and load models' })
+  expect(verify).toBeEnabled()
+  fireEvent.click(verify)
+  await screen.findByRole('option', { name: 'fresh-model' })
+  const modelCall = calls.find(c => c.path.endsWith('/models'))
+  expect(modelCall).toBeTruthy()
+  const headers = modelCall!.options.headers as Record<string, string>
+  expect(headers['X-TrustForge-Provider-Key']).toBeUndefined()
+  expect(JSON.stringify(modelCall!.options.body)).not.toContain(KEY)
+})

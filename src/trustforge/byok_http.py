@@ -57,8 +57,14 @@ def handle(handler):
         size = single(handler.headers, "Content-Length")
         if not size.isascii() or not size.isdigit() or len(size) > 6 or not 1 <= int(size) <= byok.MAX_BODY:
             raise byok.ByokError()
-        key = single(handler.headers, KEY_HEADER)
-        if not 1 <= len(key) <= 4096 or any(not 33 <= ord(c) <= 126 for c in key):
+        key_values = handler.headers.get_all(KEY_HEADER, [])
+        if len(key_values) > 1:
+            raise byok.ByokError()
+        key = key_values[0] if key_values else None
+        if key is not None and (
+            not 1 <= len(key) <= 4096
+            or any(not 33 <= ord(c) <= 126 for c in key)
+        ):
             raise byok.ByokError()
         deadline = time.monotonic() + byok.TOTAL_SECONDS
         # Close the input socket at the deadline too: Content-Length must not enable slow reads.
@@ -78,7 +84,11 @@ def handle(handler):
             raise byok.ByokError()
         payload = byok.strict_json(raw)
         action = handler.path.rsplit("/", 1)[-1]
-        byok.validate(action, payload)
+        provider = byok.validate(action, payload)
+        if key is None:
+            key = byok.installer_key_for(provider)
+            if key is None:
+                raise byok.ByokError()
         if not byok.SLOTS.acquire(blocking=False):
             raise byok.ByokError("server_busy", 429)
         result = queue.Queue(maxsize=1)
