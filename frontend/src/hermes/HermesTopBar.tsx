@@ -4,7 +4,10 @@ import { TIER_COLOR } from '../lib/hermesData'
 import { useHermesI18n } from './hermesI18n'
 import type { ServiceMonitorState } from '../pages/HermesDashboard'
 
-const GIT_SHA = (import.meta.env.VITE_GIT_SHA || 'dev').slice(0, 7)
+// Header 與 Hermes 共用 build-time metadata；沒有注入時明確標成 unversioned，
+// 不得顯示成看起來像環境名稱的 `dev`。
+const BUILD_SHA = (import.meta.env.VITE_BUNDLE_GIT_SHA || import.meta.env.VITE_GIT_SHA || '').slice(0, 7)
+const BUILD_SHA_LABEL = BUILD_SHA || 'unversioned'
 
 /** N70（CEO：「我們不要挑戰一般使用者」「能按的都移到左邊欄」「狀態要嘛放右欄
  *  要嘛放上方 做顯示 BAR 點了會打開」）：
@@ -34,6 +37,7 @@ interface HermesTopBarProps {
   /** 市場遙測（N70 從左軌搬上來，收在可展開的摘要膠囊裡）。 */
   trackedCount?: number
   tierCounts?: { healthy: number; moderate: number; danger: number }
+  missingCount?: number
   uplinkLatency?: string
   serviceMonitor?: Record<string, ServiceMonitorState>
 }
@@ -47,7 +51,8 @@ export default function HermesTopBar({
   runtimeStatus,
   trackedCount = 0,
   tierCounts = { healthy: 0, moderate: 0, danger: 0 },
-  uplinkLatency = '2.4s',
+  missingCount = 0,
+  uplinkLatency = '—',
   serviceMonitor = {},
 }: HermesTopBarProps) {
   const { t, locale, setLocale } = useHermesI18n()
@@ -55,6 +60,9 @@ export default function HermesTopBar({
   // 沒被建置過」的哨兵值；照原樣用一般樣式印出來，看起來就像系統版本叫 dev。
   // 標成警示色並掛說明，讓它讀起來是狀態而不是版本名。
   const isUnbuiltVersion = /^dev\b/.test(version)
+  const isBuildShaUnavailable = BUILD_SHA.length === 0
+  const versionHint = isBuildShaUnavailable ? t('buildShaMissingHint')
+    : isUnbuiltVersion ? t('versionDevHint') : undefined
   const [telemetryOpen, setTelemetryOpen] = useState(false)
   const telemetryButtonRef = useRef<HTMLButtonElement>(null)
   const telemetryRef = useRef<HTMLDivElement>(null)
@@ -132,9 +140,9 @@ export default function HermesTopBar({
           是「版號」，代號只是識別用的裝飾資訊，收掉不影響任何操作。 */}
       <span className="hermes-topbar-sysid" style={{ fontSize: 9, color: 'var(--color-hermes-tx2)', letterSpacing: 1 }}>✛ {systemId}</span>
       <span
-        title={isUnbuiltVersion ? t('versionDevHint') : undefined}
-        style={{ fontSize: 10, color: isUnbuiltVersion ? 'var(--color-hermes-amber)' : 'var(--color-hermes-tx2)', border: `1px solid ${isUnbuiltVersion ? 'rgba(232,179,77,.4)' : 'var(--color-hermes-bd2)'}`, borderRadius: 4, padding: '2px 7px' }}
-      >{`${version} · ${GIT_SHA}`}</span>
+        title={versionHint}
+        style={{ fontSize: 10, color: isBuildShaUnavailable || isUnbuiltVersion ? 'var(--color-hermes-amber)' : 'var(--color-hermes-tx2)', border: `1px solid ${isBuildShaUnavailable || isUnbuiltVersion ? 'rgba(232,179,77,.4)' : 'var(--color-hermes-bd2)'}`, borderRadius: 4, padding: '2px 7px' }}
+      >{`${version} · ${BUILD_SHA_LABEL}`}</span>
       <span className="hermes-uplink-status" title={degradedMessage || undefined} aria-label={degradedMessage ? t('degradedState') : t('liveUplink')} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10, color: degradedMessage ? 'var(--color-hermes-amber)' : 'var(--color-hermes-cyan)', background: degradedMessage ? 'rgba(232,179,77,.13)' : 'rgba(77,216,224,.13)', border: `1px solid ${degradedMessage ? 'rgba(232,179,77,.4)' : 'rgba(77,216,224,.4)'}`, borderRadius: 4, padding: '2px 8px' }}>
         <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: '50%', background: degradedMessage ? 'var(--color-hermes-amber)' : 'var(--color-hermes-cyan)', animation: 'hermes-pulse 1.8s infinite' }} />
         {/* N28: on very narrow phones (≤430px) the topbar has no room left
@@ -196,12 +204,13 @@ export default function HermesTopBar({
               borderRadius: 6, padding: '10px 12px', boxShadow: '0 8px 24px rgba(0,0,0,.45)',
             }}
           >
-            <div style={row}><span style={rowLabel}>{locale === 'zh-TW' ? '部署版本' : 'Deployment version'}</span><span>{version} · {GIT_SHA}</span></div>
+            <div style={row}><span style={rowLabel}>{locale === 'zh-TW' ? '部署版本' : 'Deployment version'}</span><span>{version} · {BUILD_SHA_LABEL}</span></div>
             {degradedMessage && <p role="status" style={{ color: 'var(--color-hermes-amber)', fontSize: 11, margin: 0 }}>{degradedMessage}</p>}
             <div style={row}><span style={rowLabel}>{t('tracked')}</span><span style={{ color: 'var(--color-hermes-tx)' }}>{trackedCount}</span></div>
             <div style={row}><span style={rowLabel}>{t('healthy')}</span><span style={{ color: TIER_COLOR.healthy }}>{tierCounts.healthy}</span></div>
             <div style={row}><span style={rowLabel}>{t('moderate')}</span><span style={{ color: TIER_COLOR.moderate }}>{tierCounts.moderate}</span></div>
             <div style={row}><span style={rowLabel}>{t('danger')}</span><span style={{ color: TIER_COLOR.danger }}>{tierCounts.danger}</span></div>
+            {missingCount > 0 && <div style={row}><span style={rowLabel}>{t('missingData')}</span><span style={{ color: 'var(--color-hermes-amber)' }}>{missingCount}</span></div>}
             <div style={row}><span style={rowLabel}>{t('latency')}</span><span style={{ color: 'var(--color-hermes-tx)' }}>{uplinkLatency}</span></div>
             <div className="hermes-service-monitor" aria-label="system link monitor">
               {Object.entries(serviceMonitor).map(([name, state]) => {

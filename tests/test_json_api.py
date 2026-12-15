@@ -2624,6 +2624,72 @@ def test_api_status_ok(json_cache_backend):
     assert data["freshness"]["missing"] >= 0
 
 
+def test_api_status_batches_freshness_reads_when_backend_supports_get_many(monkeypatch):
+    class _BatchBackend:
+        def __init__(self):
+            self.calls = 0
+            self.keys: list[str] = []
+
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("status freshness 不該逐 key 呼叫 get()")
+
+        def get_many(self, keys):
+            self.calls += 1
+            self.keys = list(keys)
+            return {}
+
+    backend = _BatchBackend()
+    monkeypatch.setattr(web, "_status_cache_backend", lambda: backend)
+
+    code, body = web._handle_api_status(client_ip="10.0.1.21")
+    assert code == 200
+    data = _envelope(body)["data"]
+    assert backend.calls == 1
+    assert len(backend.keys) > 100
+    assert data["freshness"]["missing"] == len(backend.keys)
+    assert data["cache_backend"]["primary_connected"] is True
+
+
+def test_api_status_batch_primary_failure_falls_back_to_json(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRUSTFORGE_CACHE_JSON_PATH", str(tmp_path / "fallback_cache.json"))
+
+    class _BrokenBatchBackend:
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("primary batch failure 後不該逐 key 打 primary")
+
+        def get_many(self, keys):
+            raise RuntimeError("batch primary unavailable")
+
+    monkeypatch.setattr(web, "_status_cache_backend", lambda: _BrokenBatchBackend())
+    code, body = web._handle_api_status(client_ip="10.0.1.22")
+    assert code == 200
+    data = _envelope(body)["data"]
+    assert data["cache_backend"]["primary_connected"] is False
+    assert data["cache_backend"]["degraded"] is True
+    assert data["cache_backend"]["active_backend"] == "JsonCacheBackend"
+
+
+def test_api_status_batch_primary_and_fallback_failure_returns_502(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRUSTFORGE_CACHE_JSON_PATH", str(tmp_path / "fallback_cache.json"))
+    monkeypatch.setattr(
+        JsonCacheBackend, "get",
+        lambda self, key: (_ for _ in ()).throw(OSError("fallback disk broken")),
+    )
+
+    class _BrokenBatchBackend:
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("primary batch failure 後不該逐 key 打 primary")
+
+        def get_many(self, keys):
+            raise RuntimeError("batch primary unavailable")
+
+    monkeypatch.setattr(web, "_status_cache_backend", lambda: _BrokenBatchBackend())
+    code, body = web._handle_api_status(client_ip="10.0.1.23")
+    assert code == 502
+    assert "batch primary unavailable" not in body
+    assert "fallback disk broken" not in body
+
+
 def test_api_status_primary_fail_fallback_success_returns_200_not_502(monkeypatch, tmp_path):
     """codex 複審 HIGH（最終閉合，關鍵回歸）：先前這裡有個獨立、繞過
     `cache_get()` fallback 機制的 probe（`cache_backend.get(...)` 原始
@@ -2986,6 +3052,42 @@ def test_api_overview_empty_when_no_snapshots_written(json_cache_backend):
     assert parsed["data"]["coins"] == []
 
 
+def test_api_overview_batches_cache_reads_when_backend_supports_get_many(monkeypatch):
+    class _BatchBackend:
+        def __init__(self):
+            self.calls = 0
+            self.keys: list[str] = []
+
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("overview 不該逐 key 呼叫 get()")
+
+        def get_many(self, keys):
+            self.calls += 1
+            self.keys = list(keys)
+            return {
+                keys[0]: {
+                    "docs": [{
+                        "coin": "BTC",
+                        "trust_score": 0.71,
+                        "disposition": "normal",
+                        "generated_at": "2026-07-01T00:00:00Z",
+                    }],
+                    "fetched_at": 1000.0,
+                }
+            }
+
+    backend = _BatchBackend()
+    monkeypatch.setattr(web, "_home_overview_backend", lambda: backend)
+
+    code, body = web._handle_api_overview(client_ip="10.0.3.21")
+    assert code == 200
+    parsed = _envelope(body)
+    assert backend.calls == 1
+    assert len(backend.keys) == len(COIN_POOL)
+    assert len(parsed["data"]["coins"]) == 1
+    assert parsed["data"]["coins"][0]["coin"] == "BTC"
+
+
 # ---------------------------------------------------------------------------
 # /api/history
 # ---------------------------------------------------------------------------
@@ -3021,6 +3123,44 @@ def test_api_history_returns_sorted_daily_series(json_cache_backend):
     dates = [h["date"] for h in data["history"]]
     assert dates == sorted(dates)
     assert day1 in dates and day2 in dates
+
+
+def test_api_history_batches_days_when_backend_supports_get_many(monkeypatch):
+    class _BatchHistoryBackend:
+        def __init__(self):
+            self.calls = 0
+            self.keys: list[str] = []
+
+        def get(self, key, *, consistent_read=False):
+            raise AssertionError("history 不該逐 key 呼叫 get()")
+
+        def get_many(self, keys):
+            self.calls += 1
+            self.keys = list(keys)
+            return {
+                key: {
+                    "docs": [{
+                        "coin": "BTC",
+                        "trust_score": 0.5,
+                        "generated_at": "2026-12-14T00:00:00Z",
+                    }],
+                    "fetched_at": 1000.0,
+                }
+                for key in keys
+            }
+
+    backend = _BatchHistoryBackend()
+    monkeypatch.setattr(web, "_home_overview_backend", lambda: backend)
+    code, body = web._handle_api_history(
+        {"coin": ["BTC"], "days": ["5"]}, client_ip="10.0.4.9"
+    )
+    assert code == 200
+    data = _envelope(body)["data"]
+    assert backend.calls == 1
+    assert len(backend.keys) == 5
+    assert len(data["history"]) == 5
+    dates = [entry["date"] for entry in data["history"]]
+    assert dates == sorted(dates)
 
 
 def test_api_history_rejects_bad_coin(json_cache_backend):

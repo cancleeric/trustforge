@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   beginFormalRunIntent,
   completeFormalRunIntent,
+  formalErrorRecovery,
+  isFormalFailureCode,
   formalRunIntent,
   generateFormalRunKey,
   isFormalRunReceipt,
@@ -59,5 +61,41 @@ describe('formal-run transport contract', () => {
     expect(isFormalRunReceipt({ ...receipt, expires_at: '2026-07-31T00:00:00Z' })).toBe(false)
     expect(isFormalRunReceipt({ ...receipt, disposition: 'unknown' })).toBe(false)
     expect(isFormalRunReceipt({ ...receipt, state: 'execution_uncertain', result_id: null })).toBe(true)
+  })
+})
+
+describe('formal error recovery classification', () => {
+  it.each([
+    'idempotency_conflict',
+    'idempotency_key_unavailable',
+    'relocalization_unavailable',
+    'analysis_budget_unavailable',
+    'analysis_rate_limited',
+  ])('uses a new key for terminal code %s', (code) => {
+    expect(formalErrorRecovery(code)).toBe('new-request')
+  })
+
+  it.each([
+    'caller_scope_required',
+    'idempotency_request_in_progress',
+    'idempotency_unavailable',
+    'server_busy',
+    'network_error',
+    'rate_limited',
+  ])('keeps the same key for transient code %s', (code) => {
+    expect(formalErrorRecovery(code)).toBe('retry')
+  })
+})
+
+describe('formal failure-code classification', () => {
+  it('distinguishes formal authority failures from generic job failures', () => {
+    for (const code of [
+      'caller_scope_required', 'idempotency_conflict', 'idempotency_request_in_progress',
+      'idempotency_key_unavailable', 'idempotency_unavailable', 'relocalization_unavailable',
+      'analysis_budget_unavailable', 'analysis_rate_limited', 'rate_limited',
+    ]) expect(isFormalFailureCode(code)).toBe(true)
+    for (const code of ['analysis_failed', 'analysis_timeout', 'network_error', 'server_busy']) {
+      expect(isFormalFailureCode(code)).toBe(false)
+    }
   })
 })

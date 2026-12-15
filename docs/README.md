@@ -5,7 +5,7 @@
 - **正式產品＝Hermes Dashboard 完整應用**（非 manual demo），定義見 [PRODUCTION-TARGET.md](PRODUCTION-TARGET.md)。
 - **現行生產只在 GCP**：Cloud Run `trustforge-web-production`（Service，公開）＋ `trustforge-api-production`（Service，私有）＋ `trustforge-worker-production`（Job，one-shot），儲存全為 Cloud SQL PostgreSQL（`trustforge_db`）。架構圖見 [architecture/PRODUCTION-ARCHITECTURE-GCP.md](architecture/PRODUCTION-ARCHITECTURE-GCP.md)。
 - **AWS 已停用（2026-12-09，#1488）**：EC2／SSM／DynamoDB／S3／Lambda 與 `hourly_release_train.py --execute` 生產部署皆已退役，舊 EC2 不是回退目標。`architecture/AWS-ARCHITECTURE.md`、`../deploy/README.md`、`CURRENT-PRIORITIES.md` 及 `competition/` 內的 AWS 部署文件均為**歷史存檔**，禁止再作為部署依據。
-- **現行未接項目**：LLM 目前 `llm_mode=off`（#863 待決策）；尚無 TrustForge Cloud Scheduler 排程（`fetch_scheduler` 未打包進 worker image；one-shot Job 不呼叫 `write_trust_snapshots()`）；Whale Alert／CMC Admin 金鑰管理在 GCP 尚未打通（#1565；Etherscan 僅有 SSM 模組、無 Admin 端點）。
+- **現行未接項目**：LLM 目前 `llm_mode=off`（#863 待決策）；尚無 TrustForge Cloud Scheduler 排程（source `Dockerfile.worker` 已含 `fetch_scheduler`，但 production image 尚未重建、排程尚未建立；one-shot Job 不呼叫 `write_trust_snapshots()`）；Whale Alert／CMC Admin 金鑰管理在 GCP 尚未打通（#1565；Etherscan 僅有 SSM 模組、無 Admin 端點）。
 
 Governance index:
 

@@ -9,11 +9,13 @@ after(async () => { await app?.close() })
 const copy = locale => locale === 'en' ? {
   task: 'ORDER TO HERMES', submit: 'Re-run analysis', random: 'Random competition question',
   confirm: 'Confirm run', cancel: 'Cancel', noData: 'No analysis data yet', retry: '↻ Retry',
+  newRequest: 'Start a new request', modeLabel: 'Analysis mode', modeValue: 'Rule-based trust analysis (LLM off)',
   admin: 'Admin token', enter: 'Enter admin console', show: 'Show Admin Token', lock: 'Lock and clear token',
   report: 'Download report', evidence: 'Download evidence', log: 'Download run log',
 } : {
   task: '交付 Hermes 的任務', submit: '立即重新分析', random: '隨機競賽題目',
   confirm: '確認執行', cancel: '取消', noData: '尚無分析資料', retry: '↻ 重新嘗試',
+  newRequest: '建立新請求', modeLabel: '分析方式', modeValue: '規則式信任分析（未啟用 LLM）',
   admin: '管理 token', enter: '進入管理面', show: '顯示 Admin Token', lock: '鎖定並清除 token',
   report: '下載報告', evidence: '下載證據', log: '下載執行紀錄',
 }
@@ -275,6 +277,35 @@ for (const v of variants) {
       },
       'GET /api/analysis-job': route => route.fulfill({ json: job('completed', q, registrations < 4 ? first : second) }),
     }).finally(() => gate.release())
+  })
+
+  test(`J06b terminal budget 429 requires a confirmed new request with a new key ${label}`, { timeout: 30000 }, async () => {
+    let registrations = 0
+    const recovered = report('e2e-new-request-recovered')
+    await app.run('J06b', v, async ({ page, origin, calls }) => {
+      await begin(page, origin, c)
+      await page.getByRole('alert').waitFor()
+      assert.equal(await page.getByRole('button', { name: c.retry, exact: true }).count(), 0, 'terminal 429 must not offer same-key retry')
+      const first = posts(calls)
+      assert.equal(first.length, 1)
+      await page.getByRole('button', { name: c.newRequest, exact: true }).click()
+      await formal(page).waitFor()
+      assert.equal(await formal(page).getByText(c.modeLabel, { exact: true }).count(), 1)
+      assert.equal(await formal(page).getByText(c.modeValue, { exact: true }).count(), 1)
+      await confirm(page, c)
+      await page.getByText(recovered.report.market_judgment, { exact: true }).waitFor()
+      const second = posts(calls)
+      assert.equal(second.length, 2, 'one initial terminal request plus one explicit new request')
+      assert.notEqual(second[1].key, second[0].key, 'new request uses a fresh Idempotency-Key')
+      assert.equal(second[1].body.fresh, true, 'new request is a fresh formal intent')
+    }, {
+      'POST /api/analysis-question': route => {
+        registrations += 1
+        if (registrations === 1) return route.fulfill({ status: 429, json: failure('analysis_budget_unavailable') })
+        return route.fulfill({ json: receipt('e2e-job-1', v.locale) })
+      },
+      'GET /api/analysis-job': route => route.fulfill({ json: job('completed', q, recovered) }),
+    })
   })
 
   test(`J07 existing job reconnect and mismatched job fail closed ${label}`, { timeout: 30000 }, async () => {

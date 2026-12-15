@@ -16,6 +16,7 @@ const selCoin: GalaxyCoin = {
   pos: 'top',
   score: 78,
   tier: 'healthy',
+  hasData: true,
   comps: [80, 75, 85, 70],
   manipScore: null,
 }
@@ -203,6 +204,24 @@ describe('StageDrilldown 每一關都要說明自己在做什麼（N72）', () =
 })
 
 describe('StageDrilldown composite drawer', () => {
+  it('does not present the four scoring coefficients as additive 130% weights', () => {
+    render(
+      <HermesI18nProvider>
+        <StageDrilldown
+          selCoin={selCoin}
+          derivation={fallbackDerivation}
+          selectedStage="composite"
+          onClose={vi.fn()}
+          telemetry={telemetryWithEvidence()}
+        />
+      </HermesI18nProvider>,
+    )
+
+    expect(screen.getByText('各子分數各自為 0–100，不是權重，不可直接相加。')).toBeInTheDocument()
+    expect(screen.queryByText(/評分係數/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/130%/)).not.toBeInTheDocument()
+  })
+
   it('renders evidence label when analysis has evidence', () => {
     render(
       <HermesI18nProvider>

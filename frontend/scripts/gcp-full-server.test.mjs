@@ -91,9 +91,40 @@ test('forwards x-admin-token and defaults x-forwarded-proto to https without lea
   assert.equal(proxy.headers.get('cookie'), null)
   assert.equal(proxy.headers.get('authorization'), null)
   assert.equal(proxy.headers.get('x-forwarded-host'), null)
+  assert.equal(proxy.headers.get('x-real-ip'), '203.0.113.99')
   assert.equal(proxy.headers.get('x-forwarded-for'), null)
   assert.equal(proxy.headers.get('connection'), null)
   assert.notEqual(proxy.headers.get('host'), new URL(url).host)
+})
+
+test('forwards the formal scope cookie and Idempotency-Key, Set-Cookie and a trusted last-hop client IP', async t => {
+  const issued = '__Host-tf_formal_scope=tfcs1.v1.abc.signature; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000; Secure'
+  const { requests, url } = await start(t, {
+    upstream: () => new Response(JSON.stringify({ ok: false }), {
+      status: 428,
+      headers: { 'Content-Type': 'application/json', 'Set-Cookie': issued, 'Retry-After': '60', 'Idempotency-Replayed': 'true' },
+    }),
+  })
+  const response = await fetch(url + '/api/analysis-question', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': 'tf1.202607.ABCDEFGHIJKLMNOPQRSTUV',
+      Cookie: '__Host-tf_formal_scope=tfcs1.v1.abc.signature; trustforge_hermes_locale=zh-TW; unrelated=secret',
+      'X-Forwarded-For': '203.0.113.99, 198.51.100.7',
+      'X-Real-IP': '192.0.2.55',
+    },
+    body: '{}',
+  })
+  assert.equal(response.status, 428)
+  assert.deepEqual(response.headers.getSetCookie(), [issued])
+  assert.equal(response.headers.get('retry-after'), '60')
+  assert.equal(response.headers.get('idempotency-replayed'), 'true')
+  const upstream = requests.filter(request => request.url.hostname !== 'metadata.google.internal').at(-1)
+  assert.equal(upstream.headers.get('cookie'), '__Host-tf_formal_scope=tfcs1.v1.abc.signature')
+  assert.equal(upstream.headers.get('idempotency-key'), 'tf1.202607.ABCDEFGHIJKLMNOPQRSTUV')
+  assert.equal(upstream.headers.get('x-real-ip'), '198.51.100.7')
+  assert.equal(upstream.headers.get('x-forwarded-for'), null)
 })
 
 test('normalizes inbound x-forwarded-proto to the first http/https value and rejects spoofed schemes', async t => {

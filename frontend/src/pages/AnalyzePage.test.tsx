@@ -169,7 +169,9 @@ describe('AnalyzePage manual execution', () => {
     // Formal execution and independent user-key interpretation are different actions.
     const confirmation = screen.getByRole('dialog')
     expect(confirmation).toHaveTextContent('正式執行僅一次，送出後無法撤回。')
-    expect(within(confirmation).getByRole('button', { name: '確認執行' })).toHaveAccessibleDescription(/未提供本次執行的單次報價.*付費模型/)
+    expect(within(confirmation).getByRole('button', { name: '確認執行' })).toHaveAccessibleDescription(/正式分析目前由公司負擔.*未提供本次執行的單次報價/)
+    expect(within(confirmation).getByText('分析方式')).toBeInTheDocument()
+    expect(within(confirmation).getByText('規則式信任分析（未啟用 LLM）')).toBeInTheDocument()
     expect(confirmation).not.toHaveTextContent(/自己的金鑰|獨立解讀|不更新正式分析/)
     fireEvent.click(screen.getByRole('button', { name: '確認執行' }))
     await waitFor(() => expect(registerAnalysisQuestion).toHaveBeenCalledTimes(1))
@@ -502,7 +504,9 @@ describe('AnalyzePage manual execution', () => {
     )
     const confirmation = screen.getByRole('dialog')
     expect(confirmation).toHaveTextContent('A formal run executes exactly once and cannot be undone after submission.')
-    expect(within(confirmation).getByRole('button', { name: 'Confirm run' })).toHaveAccessibleDescription(/No per-run price quote is provided.*paid models/)
+    expect(within(confirmation).getByRole('button', { name: 'Confirm run' })).toHaveAccessibleDescription(/Formal analysis is currently company-funded; no per-run price quote is provided\./)
+    expect(within(confirmation).getByText('Analysis mode')).toBeInTheDocument()
+    expect(within(confirmation).getByText('Rule-based trust analysis (LLM off)')).toBeInTheDocument()
     expect(confirmation).not.toHaveTextContent(/your own key|independent interpretation|trust scores stay unchanged/)
     confirmDeepLinkRun()
 
@@ -1066,6 +1070,28 @@ describe('AnalyzePage manual execution', () => {
       renderAnalyze('/analyze?' + probe)
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
       expect(registerAnalysisQuestion).not.toHaveBeenCalled()
+    })
+
+    it('recovers from a terminal 429 with an explicitly confirmed new request and a new Idempotency-Key', async () => {
+      vi.mocked(registerAnalysisQuestion)
+        .mockResolvedValueOnce({ ok: false, error: { code: 'analysis_budget_unavailable', message: 'budget' } })
+        .mockResolvedValueOnce({ ok: true, data: formalReceipt('question-new-request', 'flow-new-request') })
+
+      renderAnalyze('/analyze?coin=BTC&type=multi_source&mode=risk&q=new-request-429')
+      confirmDeepLinkRun()
+      await waitFor(() => expect(registerAnalysisQuestion).toHaveBeenCalledTimes(1))
+      const originalKey = vi.mocked(registerAnalysisQuestion).mock.calls[0][3]
+      expect(screen.queryByRole('button', { name: /重新嘗試/ })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '建立新請求' }))
+      expect(registerAnalysisQuestion).toHaveBeenCalledTimes(1)
+      expect(screen.getByRole('dialog')).toHaveTextContent('確認執行正式分析')
+      fireEvent.click(screen.getByRole('button', { name: '確認執行' }))
+
+      await waitFor(() => expect(registerAnalysisQuestion).toHaveBeenCalledTimes(2))
+      const second = vi.mocked(registerAnalysisQuestion).mock.calls[1]
+      expect(second[2]).toBe('new-request-429')
+      expect(second[3]).not.toBe(originalKey)
+      expect(second[4]).toBe(true)
     })
   })
 })

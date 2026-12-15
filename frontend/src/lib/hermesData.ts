@@ -5,9 +5,8 @@
 // 信任分項 / 跨源背離等視覺所需結構。
 //
 // 視覺把五幣焊死在固定軌道位置（BTC 核心，ETH/SOL 內環、BNB/XRP 外環），
-// 所以視覺佈局不隨資料增減而漂移；分數與
-// 色階才由真實 trust_score 驅動。overview 沒有某幣時，回退到設計稿預設值，
-// 讓離線 / 後端未就緒時畫面依然成立（非憑空造假，而是設計稿內建的合理預設）。
+// 所以視覺佈局不隨資料增減而漂移；分數與色階只由真實 trust_score 驅動。
+// overview 沒有某幣時，該幣必須是「無即時資料」——不得回退到設計稿數字。
 
 import type { OverviewCoin, OverviewData } from './types'
 
@@ -21,6 +20,13 @@ export const TIER_COLOR: Record<HermesTier, string> = {
   healthy: HERMES_CYAN,
   moderate: HERMES_AMBER,
   danger: HERMES_RED,
+}
+
+/** 無 live snapshot 時的中性色；刻意不借用 healthy/moderate/danger 三色。 */
+export const NO_DATA_COLOR = '#526375'
+
+export function tierColor(tier: HermesTier | null): string {
+  return tier === null ? NO_DATA_COLOR : TIER_COLOR[tier]
 }
 
 export const TIER_LABEL: Record<HermesTier, string> = {
@@ -58,11 +64,6 @@ export const GALAXY_IDENTITIES: GalaxyIdentity[] = [
   { id: 'xrp', name: 'XRP', full: 'XRP', econ: 48, orbit: 'B', pos: 'bottom' },
 ]
 
-// 設計稿內建預設分數（overview 缺資料時的回退，非即時真值）。
-const FALLBACK_SCORES: Record<string, number> = {
-  btc: 59, eth: 57, sol: 57, bnb: 57, xrp: 56,
-}
-
 // 與 trust/scoring.py DEFAULT_WEIGHTS 對齊。最後一項是操縱懲罰係數；UI
 // 顯示 resistance = 1 - manipulation，但不可另造一套設計稿權重。
 export const COMPONENT_LABELS = ['Reputation', 'Corroboration', 'Recency', 'Manipulation resistance']
@@ -82,19 +83,24 @@ export interface GalaxyCoin {
   econ: number
   orbit: OrbitId
   pos: 'top' | 'bottom'
-  /** 0–100 合成信任分（貼合設計稿的 0–100 尺度，與 overview 的 0–1 不同）。 */
-  score: number
-  tier: HermesTier
-  /** 4 個分項（0–100）。overview 只給總分，分項由總分 + 誠實偏移衍生。 */
+  /** 0–100 合成信任分；無 live snapshot 時為 null。 */
+  score: number | null
+  tier: HermesTier | null
+  /** 是否有本次 live overview 的資料（不是設計稿或推導值）。 */
+  hasData: boolean
+  /** 4 個分項（0–100）。overview 只給總分，分項由總分推導並標示為 proxy；無資料時為空。 */
   comps: number[]
   /** 後端 manip_score（0–1，越高風險越高）；缺席為 null。 */
   manipScore: number | null
 }
 
-function scoreFromCoin(coin: OverviewCoin | undefined): { score: number; manipScore: number | null } {
-  if (!coin) return { score: NaN, manipScore: null }
-  const score = Math.round((coin.trust_score ?? 0) * 100)
-  const manipScore = typeof coin.manip_score === 'number' ? coin.manip_score : null
+function scoreFromCoin(coin: OverviewCoin): { score: number; manipScore: number | null } | null {
+  if (!Number.isFinite(coin.trust_score) || coin.trust_score < 0 || coin.trust_score > 1) return null
+  const score = Math.round(coin.trust_score * 100)
+  const manipScore = typeof coin.manip_score === 'number' && Number.isFinite(coin.manip_score)
+    ? coin.manip_score
+    : null
+  if (!Number.isFinite(score)) return null
   return { score, manipScore }
 }
 
@@ -118,29 +124,28 @@ export interface GalaxyModel {
   coins: GalaxyCoin[]
   byId: Record<string, GalaxyCoin>
   tierCounts: { healthy: number; moderate: number; danger: number }
-  /** 是否有任何真實 overview 資料（決定是否顯示「預設預覽」提示）。 */
+  /** 是否有任何真實 overview 資料；false 時 UI 顯示無即時資料，不得補假分數。 */
   hasLiveData: boolean
+  /** 沒有任何有效 live snapshot 的幣數；UI 用來顯示「未取得」而不是 0 分。 */
+  missingCount: number
 }
 
-/** 把 overview 對應成 galaxy 模型；缺幣回退設計稿預設。 */
+/** 把 overview 對應成 galaxy 模型；缺幣一律保持 hasData=false，不補假分數。 */
 export function buildGalaxyModel(overview: OverviewData | null): GalaxyModel {
   const byCoin: Record<string, OverviewCoin> = {}
   if (overview?.coins) for (const c of overview.coins) byCoin[c.coin.toUpperCase()] = c
 
   let hasLiveData = false
+  let missingCount = 0
   const coins: GalaxyCoin[] = GALAXY_IDENTITIES.map((idn) => {
     const raw = byCoin[idn.id.toUpperCase()]
-    let score: number
-    let manipScore: number | null
-    if (raw) {
-      hasLiveData = true
-      ;({ score, manipScore } = scoreFromCoin(raw))
-    } else {
-      score = FALLBACK_SCORES[idn.id] ?? 70
-      manipScore = null
-    }
-    if (!Number.isFinite(score)) score = FALLBACK_SCORES[idn.id] ?? 70
-    const tier = tierOf(score)
+    const parsed = raw ? scoreFromCoin(raw) : null
+    const hasData = parsed !== null
+    if (hasData) hasLiveData = true
+    else missingCount += 1
+    const score = parsed?.score ?? null
+    const manipScore = parsed?.manipScore ?? null
+    const tier = score === null ? null : tierOf(score)
     return {
       id: idn.id,
       name: idn.name,
@@ -150,7 +155,8 @@ export function buildGalaxyModel(overview: OverviewData | null): GalaxyModel {
       pos: idn.pos,
       score,
       tier,
-      comps: deriveComponents(score, tier, manipScore),
+      hasData,
+      comps: hasData && tier !== null && score !== null ? deriveComponents(score, tier, manipScore) : [],
       manipScore,
     }
   })
@@ -158,8 +164,10 @@ export function buildGalaxyModel(overview: OverviewData | null): GalaxyModel {
   const byId: Record<string, GalaxyCoin> = {}
   coins.forEach((c) => (byId[c.id] = c))
   const tierCounts = { healthy: 0, moderate: 0, danger: 0 }
-  coins.forEach((c) => tierCounts[c.tier]++)
-  return { coins, byId, tierCounts, hasLiveData }
+  coins.forEach((c) => {
+    if (c.hasData && c.tier !== null) tierCounts[c.tier] += 1
+  })
+  return { coins, byId, tierCounts, hasLiveData, missingCount }
 }
 
 // ── 選定貨幣衍生的階段管線 / 掃描 / 背離 ──────────────────────────────────
@@ -201,8 +209,8 @@ export interface StageReasoningStep {
 export interface SelectedDerivation {
   scanned: number | null
   passedCount: number | null
-  flaggedCount: number
-  divergence: number
+  flaggedCount: number | null
+  divergence: number | null
   divColor: string
   divDim: string
   divBd: string
@@ -217,58 +225,51 @@ export interface SelectedDerivation {
   stageMetrics: Record<string, { metric: string | null; unit: string }>
 }
 
-const MANIP_POOL = [
-  'Elevated social-sentiment coordination detected on secondary channels',
-  'Thin liquidity depth increases susceptibility to short-term shocks',
-  'Anomalous volume spike flagged pending review',
-  'Unverified claims circulating without primary sourcing',
-  'Single-source dependency on one regional data feed',
-]
-
-/** 總覽未提供來源掃描／過濾事件，相關計數必須保持未知。
- *  econ 僅控制星系大小；同次報告的證據由消費端另外接入。 */
+/** 總覽未提供來源掃描／過濾事件、跨源訊號或操縱旗標，相關欄位必須保持未知。
+ *  econ 僅控制星系大小；同次報告的證據由消費端另外接入。這裡不得生成任何
+ *  「分析敘述」或模板來源，否則 overview 會被誤讀成一份正式報告。 */
 export function deriveSelected(coin: GalaxyCoin): SelectedDerivation {
-  const { score, tier, full, name } = coin
-  const divColor = TIER_COLOR[tier]
-  const divDim = tier === 'healthy' ? 'rgba(77,216,224,.13)' : tier === 'moderate' ? 'rgba(232,179,77,.13)' : 'rgba(255,95,95,.14)'
-  const divBd = tier === 'healthy' ? 'rgba(77,216,224,.4)' : tier === 'moderate' ? 'rgba(232,179,77,.4)' : 'rgba(255,95,95,.45)'
+  const live = coin.hasData && coin.tier !== null && coin.score !== null
+  // 總覽沒有跨來源訊號；不得把信任分等級合成成 divergence 的顏色或警示。
+  const divColor = NO_DATA_COLOR
+  const divDim = 'rgba(127,151,171,.10)'
+  const divBd = 'rgba(127,151,171,.4)'
 
-  const scanned = null
-  const passedCount = null
-  const flaggedCount = tier === 'danger' ? 9 : tier === 'moderate' ? 5 : 2
-  const divergence = Math.max(8, Math.min(70, 100 - score - 6))
+  const components: TrustComponent[] = live && coin.comps.length === COMPONENT_LABELS.length
+    ? COMPONENT_LABELS.map((label, i) => {
+        const componentScore = coin.comps[i]
+        return {
+          label,
+          score: componentScore,
+          weight: COMPONENT_WEIGHTS[i],
+          barColor: TIER_COLOR[tierOf(componentScore)],
+        }
+      })
+    : []
 
-  const scanItems: ScanItem[] = []
-  const passedItems: string[] = []
-  const droppedItems: { name: string; reason: string }[] = []
-  const crossItems: CrossItem[] = [
-    { stance: '▲ BULLISH', claim: `${full} shows resilient demand with steady settlement / usage activity across tracked venues.`, source: 'Macro Research Desk', color: HERMES_CYAN },
-    { stance: '▼ BEARISH', claim: `${full} faces policy and macro uncertainty that keep near-term conviction capped.`, source: 'Regulatory Filings Monitor', color: HERMES_RED },
-  ]
-  const manipulationItems = MANIP_POOL.slice(0, tier === 'danger' ? 4 : tier === 'moderate' ? 2 : 1)
-  const steps: StageReasoningStep[] = [
-    { kind: 'INFERENCE', indent: 22, color: HERMES_AMBER, text: `Composite signal reflects ${tier} agreement across corroborating sources, with ${divergence}% divergence between the strongest bullish and bearish reads.` },
-    { kind: 'CONCLUSION', indent: 44, color: tier === 'danger' ? HERMES_RED : HERMES_CYAN, text: tier === 'healthy' ? `Confidence is well-supported — ${name} scores ${score}/100, a HIGH TRUST read.` : tier === 'moderate' ? `Confidence is directionally positive but capped by unresolved divergence and manipulation risk — ${score}/100, MODERATE TRUST.` : `Confidence is materially impaired by concentrated manipulation risk and wide source divergence — ${score}/100, LOW TRUST. Treat signals with caution.` },
-  ]
-
-  const components: TrustComponent[] = COMPONENT_LABELS.map((label, i) => ({
-    label,
-    score: coin.comps[i],
-    weight: COMPONENT_WEIGHTS[i],
-    barColor: TIER_COLOR[tierOf(coin.comps[i])],
-  }))
-
+  // 總覽只有總分，沒有執行證據；以下欄位維持未知，不生成模板來源／敘述。
   const stageMetrics: Record<string, { metric: string | null; unit: string }> = {
-    scan: { metric: scanned, unit: 'scanned' },
-    filter: { metric: passedCount, unit: 'passed' },
-    crossverify: { metric: `${divergence}%`, unit: 'divergence' },
-    manipulation: { metric: String(manipulationItems.length), unit: 'flagged' },
-    composite: { metric: String(score), unit: '/ 100' },
+    scan: { metric: null, unit: 'scanned' },
+    filter: { metric: null, unit: 'passed' },
+    crossverify: { metric: null, unit: 'divergence' },
+    manipulation: { metric: null, unit: 'flagged' },
+    composite: { metric: null, unit: '/ 100' },
   }
 
   return {
-    scanned, passedCount, flaggedCount, divergence, divColor, divDim, divBd,
-    scanItems, passedItems, droppedItems, crossItems, manipulationItems, steps,
+    scanned: null,
+    passedCount: null,
+    flaggedCount: null,
+    divergence: null,
+    divColor,
+    divDim,
+    divBd,
+    scanItems: [],
+    passedItems: [],
+    droppedItems: [],
+    crossItems: [],
+    manipulationItems: [],
+    steps: [],
     components, stageMetrics,
   }
 }

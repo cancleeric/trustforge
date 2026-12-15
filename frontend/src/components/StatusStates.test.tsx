@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
-import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
 import { HermesI18nProvider, useHermesI18n } from '../hermes/hermesI18n'
 import { ErrorState } from './StatusStates'
 
@@ -78,5 +78,43 @@ describe('ErrorState i18n (N3)', () => {
     expect(titleEl).toBeTruthy()
     // title text must not itself contain the code appended
     expect(titleEl!.textContent).not.toMatch(/timeout\s*timeout/i)
+  })
+})
+
+describe('formal-run error mapping and new-request recovery', () => {
+  it('localizes a terminal budget error without showing the backend message', () => {
+    renderError('zh-TW', 'analysis_budget_unavailable', 'raw budget database detail')
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('今日正式分析預算已用盡')
+    expect(alert).toHaveTextContent('請稍後建立新請求')
+    expect(alert).not.toHaveTextContent('raw budget database detail')
+  })
+
+  it('renders a new-request action instead of same-key retry for finite-key failures', () => {
+    const onNewRequest = vi.fn()
+    render(
+      <HermesI18nProvider>
+        <ErrorState code="idempotency_conflict" message="raw backend text" onNewRequest={onNewRequest} />
+      </HermesI18nProvider>,
+    )
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('請求識別碼衝突')
+    expect(alert).toHaveTextContent('建立新請求')
+    expect(screen.queryByRole('button', { name: /重新嘗試/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '建立新請求' }))
+    expect(onNewRequest).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps same-key retry for transient scope/in-progress/authority failures', () => {
+    for (const [code, title] of [
+      ['caller_scope_required', '需要更新瀏覽器驗證'],
+      ['idempotency_request_in_progress', '請求仍在處理'],
+      ['idempotency_unavailable', '正式分析暫時不可用'],
+    ] as const) {
+      const view = renderError('zh-TW', code, 'raw message')
+      expect(view.getByRole('alert')).toHaveTextContent(title)
+      expect(view.getByRole('button', { name: /重新嘗試/ })).toBeInTheDocument()
+      view.unmount()
+    }
   })
 })

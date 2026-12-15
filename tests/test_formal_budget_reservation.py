@@ -50,6 +50,33 @@ def test_sqlite_budget_tokens_are_bounded_and_release_is_idempotent(tmp_path):
     ) is not None
 
 
+def test_sqlite_zero_actual_cost_releases_reservation_headroom(tmp_path):
+    authority = SqliteFormalBudgetAuthority(
+        tmp_path / "zero-actual.db", environment="test"
+    )
+    token = authority.reserve(
+        reservation_id="br_zero_actual",
+        spent=Decimal("0"),
+        cost=Decimal("0.6"),
+        cap=Decimal("1"),
+        now=NOW,
+    )
+    assert token is not None
+    # llm_mode=off settles at $0; the transient worst-case headroom must return.
+    assert authority.settle(token, Decimal("0")) is True
+    assert authority.reserve(
+        reservation_id="br_after_zero_actual",
+        spent=Decimal("0"),
+        cost=Decimal("1"),
+        cap=Decimal("1"),
+        now=NOW,
+    ) is not None
+    with sqlite3.connect(tmp_path / "zero-actual.db") as db:
+        assert db.execute(
+            "SELECT reserved_total,spent_total FROM formal_budget_day"
+        ).fetchone() == ("1.0", "0")
+
+
 def test_sqlite_actual_cost_above_reservation_is_rejected_without_mutation(tmp_path):
     authority = SqliteFormalBudgetAuthority(
         tmp_path / "budget.db", environment="test"

@@ -666,6 +666,11 @@ _STATUS_RATE_MAX = max(
     10,
     int(os.getenv("TRUSTFORGE_STATUS_RATE_MAX", "10")),
 )
+# A separate, higher transport allowance runs before authority writes.  Durable
+# replays intentionally bypass the per-key owner limiter (the idempotency
+# contract), but they must not be able to flood the authority's single writer
+# lock unchecked.  Production uses the shared Cloud SQL counter for both.
+_FORMAL_TRANSPORT_RATE_MAX = max(60, _STATUS_RATE_MAX * 6)
 _status_rate_lock = threading.Lock()
 _status_rate_buckets: dict[str, list[float]] = {}
 
@@ -1130,6 +1135,78 @@ def _check_analysis_write_rate_limit(ip: str) -> None:
         raise TooManyRequests("分析提交保護暫時無法確認，請稍後再試") from exc
     if not allowed:
         raise TooManyRequests(f"請求過於頻繁，請 {_STATUS_RATE_WINDOW} 秒後再試")
+
+
+def _check_formal_transport_rate_limit(ip: str) -> None:
+    """Flood gate before any formal authority write or single-writer lock.
+
+    This is deliberately a separate bucket from the per-key owner limiter.
+    Durable idempotency replays keep their contract (owner limiter bypass) but
+    are still subject to this pre-authority transport allowance.  A limiter
+    failure fails closed before `FormalRunCoordinator.submit()` can acquire or
+    insert anything.
+    """
+    from .runtime_control import is_production_environment
+
+    backend = os.getenv("TRUSTFORGE_FORMAL_RUN_BACKEND", "").strip().lower()
+    if not (is_production_environment() or backend == "postgres"):
+        return
+    try:
+        from .formal_run_runtime import formal_run_rate_limit_store
+
+        allowed = formal_run_rate_limit_store().try_increment(
+            "analysis-transport",
+            ip or "unknown",
+            _STATUS_RATE_WINDOW,
+            _FORMAL_TRANSPORT_RATE_MAX,
+        )
+    except Exception as exc:
+        logging.error(
+            "TrustForge formal analysis-transport shared rate limit unavailable "
+            "(redacted exception=%s)",
+            type(exc).__name__,
+        )
+        raise TooManyRequests("分析提交保護暫時無法確認，請稍後再試") from None
+    if not allowed:
+        raise TooManyRequests(
+            f"請求過於頻繁，請 {_STATUS_RATE_WINDOW} 秒後再試"
+        )
+
+
+def _check_formal_analysis_rate_limit(ip: str) -> None:
+    """Anonymous formal writes use a shared GCP admission counter.
+
+    The browser-scope cookie is caller-mintable and is not an abuse-control
+    identity.  Production/PostgreSQL hashes the request source and counts in
+    Cloud SQL so the allowance cannot be multiplied by API instances.  Local
+    SQLite development keeps the existing process-local behavior.
+    """
+    from .runtime_control import is_production_environment
+
+    backend = os.getenv("TRUSTFORGE_FORMAL_RUN_BACKEND", "").strip().lower()
+    if is_production_environment() or backend == "postgres":
+        try:
+            from .formal_run_runtime import formal_run_rate_limit_store
+
+            allowed = formal_run_rate_limit_store().try_increment(
+                "analysis-write",
+                ip or "unknown",
+                _STATUS_RATE_WINDOW,
+                _STATUS_RATE_MAX,
+            )
+        except Exception as exc:
+            logging.error(
+                "TrustForge formal analysis-write shared rate limit unavailable "
+                "(redacted exception=%s)",
+                type(exc).__name__,
+            )
+            raise TooManyRequests("分析提交保護暫時無法確認，請稍後再試") from None
+        if not allowed:
+            raise TooManyRequests(
+                f"請求過於頻繁，請 {_STATUS_RATE_WINDOW} 秒後再試"
+            )
+        return
+    _check_status_rate_limit(ip, "analysis-write")
 
 
 def _check_online_stance_rate_limit(ip: str) -> None:
@@ -6924,17 +7001,27 @@ def _handle_api_analysis_question_context(qs: dict) -> tuple[int, str]:
             return 200, _json_envelope_ok(flow.question_context(coin, mode, question))
     except ValueError as exc:
         return 400, _json_envelope_err("bad_request", str(exc))
-    except Exception:
-        logging.exception("TrustForge analysis question context error")
+    except Exception as exc:
+        logging.error(
+            "TrustForge analysis question context failed (redacted exception=%s)",
+            type(exc).__name__,
+        )
         return 502, _json_envelope_err("analysis_memory_unavailable", "Hermes 題目記憶暫時無法讀取")
 
 
 def _formal_scope_keys() -> tuple[str, dict[str, bytes]]:
     from .runtime_control import is_production_environment
 
-    active = os.getenv("TRUSTFORGE_FORMAL_SCOPE_ACTIVE_KEY_ID", "scope-v1").strip()
+    raw_active = os.getenv("TRUSTFORGE_FORMAL_SCOPE_ACTIVE_KEY_ID")
+    active = raw_active.strip() if raw_active is not None else "scope-v1"
+    production = is_production_environment()
+    formal_backend = os.getenv("TRUSTFORGE_FORMAL_RUN_BACKEND", "").strip().lower()
+    if production and (raw_active is None or not raw_active.strip()):
+        raise RuntimeError("formal scope active key id is unavailable")
     raw = os.getenv("TRUSTFORGE_FORMAL_SCOPE_SECRETS", "").strip()
-    if not raw:
+    if not raw and not production and formal_backend != "postgres":
+        # Legacy local only; GCP production/PostgreSQL must inject an explicit
+        # keyring from Secret Manager.
         from .ssm_params import get_runtime_token
         ssm_raw = get_runtime_token("TRUSTFORGE_FORMAL_SCOPE_SECRETS")
         if ssm_raw:
@@ -6943,7 +7030,7 @@ def _formal_scope_keys() -> tuple[str, dict[str, bytes]]:
         configured = json.loads(raw) if raw else {}
     except json.JSONDecodeError as exc:
         raise RuntimeError("formal scope keyring is invalid") from exc
-    if not configured and not is_production_environment():
+    if not configured and not production:
         fallback = os.getenv("TRUSTFORGE_FORMAL_CALLER_SECRET", "")
         configured = {active: fallback}
     if (
@@ -7038,6 +7125,7 @@ def _handle_api_formal_analysis_question(
         )
         from .formal_run_runtime import formal_run_coordinator
 
+        _check_formal_transport_rate_limit(client_ip)
         caller_scope, set_cookie = _formal_scope_cookie(headers)
         if caller_scope is None:
             return (
@@ -7057,9 +7145,7 @@ def _handle_api_formal_analysis_question(
             question=payload["question"],
             locale=payload["locale"],
             fresh=payload["fresh"],
-            admit_owner=lambda: _check_status_rate_limit(
-                client_ip, "analysis-write"
-            ),
+            admit_owner=lambda: _check_formal_analysis_rate_limit(client_ip),
         )
         response_headers = dict(outcome.replay_headers or {})
         if outcome.replayed:
@@ -7071,15 +7157,20 @@ def _handle_api_formal_analysis_question(
         )
         return outcome.status, body, response_headers
     except TooManyRequests as exc:
-        return 429, _json_envelope_err("rate_limited", str(exc)), {}
+        return 429, _json_envelope_err("rate_limited", str(exc)), {
+            "Retry-After": str(_STATUS_RATE_WINDOW)
+        }
     except ValueError as exc:
         return 400, _json_envelope_err("bad_request", str(exc)), {}
     except BadIdempotencyKey as exc:
         return 400, _json_envelope_err("bad_request", str(exc)), {}
     except FormalRunIdempotencyError as exc:
         return 503, _json_envelope_err(exc.code, "正式分析服務暫時無法使用"), {}
-    except Exception:
-        logging.exception("TrustForge /api/analysis-question error")
+    except Exception as exc:
+        logging.error(
+            "TrustForge /api/analysis-question failed (redacted exception=%s)",
+            type(exc).__name__,
+        )
         return (
             503,
             _json_envelope_err("idempotency_unavailable", "正式分析服務暫時無法使用"),
@@ -7125,8 +7216,12 @@ def _handle_api_analysis_question(headers, rfile, client_ip: str = "") -> tuple[
         return 429, _json_envelope_err("rate_limited", str(exc))
     except ValueError as exc:
         return 400, _json_envelope_err("bad_request", str(exc))
-    except Exception:
-        logging.exception("TrustForge /api/analysis-question compatibility helper error")
+    except Exception as exc:
+        logging.error(
+            "TrustForge /api/analysis-question compatibility helper failed "
+            "(redacted exception=%s)",
+            type(exc).__name__,
+        )
         return 502, _json_envelope_err(
             "analysis_queue_unavailable", "分析排程暫時無法寫入"
         )
@@ -7545,13 +7640,21 @@ def _handle_api_overview(client_ip: str = "") -> tuple[int, str]:
     except TooManyRequests as exc:
         return 429, _json_envelope_err("rate_limited", str(exc))
 
-    from .ingestion.cache import TRUST_SNAPSHOT_SOURCE, cache_get, cache_key
+    from .ingestion.cache import TRUST_SNAPSHOT_SOURCE, cache_get, cache_get_many, cache_key
 
     try:
         backend = _home_overview_backend()
+        keys = [cache_key(TRUST_SNAPSHOT_SOURCE, coin) for coin in COIN_POOL]
+        entries = (
+            cache_get_many(backend, keys, strict=True)
+            if hasattr(backend, "get_many")
+            else None
+        )
         coins_data = []
-        for coin in COIN_POOL:
-            entry = cache_get(backend, cache_key(TRUST_SNAPSHOT_SOURCE, coin), strict=True)
+        for coin, key in zip(COIN_POOL, keys):
+            entry = entries.get(key) if entries is not None else cache_get(
+                backend, key, strict=True
+            )
             if entry is None:
                 continue
             docs = entry.get("docs") or []
@@ -7593,7 +7696,8 @@ def _handle_api_status(client_ip: str = "") -> tuple[int, str]:
     ⚠️ 這只改本 API 端點的契約；**既有 SSR `/status` HTML 頁面**
     （`_handle_status`）的 dashboard 行為（顯示紅/綠元件狀態卡片）完全
     沒有被觸碰，維持逐字不變（LIVE 頁面）——它呼叫 `get_freshness_snapshot()`
-    時不傳 `strict`，用預設 `False`，行為不受下面這個改動影響。
+    時不傳 `strict`/`circuit_breaker`，用預設 `False`；若 backend 有
+    `get_many` 會共用新的批次讀，但回傳格式與狀態語意不變。
 
     codex 複審 HIGH（根因修復）：`get_freshness_snapshot()` 內部逐
     (source, coin) 呼叫 `cache_get()`，預設會把「讀取真的失敗（outage）」

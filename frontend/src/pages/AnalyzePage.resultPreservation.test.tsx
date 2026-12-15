@@ -141,6 +141,43 @@ describe('AnalyzePage complete-result preservation (#1433)', () => {
     expect(screen.queryByTitle('重試')).toBeNull()
   })
 
+  it('keeps the prior result and offers a new request on a retained terminal 429', async () => {
+    await renderWithCompletedPriorResult()
+    vi.mocked(registerAnalysisQuestion).mockResolvedValueOnce({
+      ok: false, error: { code: 'analysis_budget_unavailable', message: 'budget' },
+    } as never)
+    const resubmit = await screen.findByRole('button', { name: /立即重新分析/ })
+    await waitFor(() => expect(resubmit).not.toBeDisabled())
+    fireEvent.click(resubmit)
+    fireEvent.click(screen.getByRole('button', { name: '確認執行' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('今日正式分析預算已用盡')
+    expect(alert).toHaveTextContent('目前保留顯示上一份分析結果')
+    expect(screen.getByLabelText('analysis report')).toHaveTextContent('BTC:run-prior')
+    expect(screen.queryByRole('button', { name: /重新嘗試/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '建立新請求' }))
+    expect(screen.getByRole('dialog')).toHaveTextContent('確認執行正式分析')
+  })
+
+  it('keeps the prior result and same-key retry on a retained 503 authority failure', async () => {
+    await renderWithCompletedPriorResult()
+    vi.mocked(registerAnalysisQuestion).mockResolvedValueOnce({
+      ok: false, error: { code: 'idempotency_unavailable', message: 'authority down' },
+    } as never)
+    const resubmit = await screen.findByRole('button', { name: /立即重新分析/ })
+    await waitFor(() => expect(resubmit).not.toBeDisabled())
+    fireEvent.click(resubmit)
+    fireEvent.click(screen.getByRole('button', { name: '確認執行' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('正式分析暫時不可用')
+    expect(alert).toHaveTextContent('目前保留顯示上一份分析結果')
+    expect(screen.getByLabelText('analysis report')).toHaveTextContent('BTC:run-prior')
+    expect(screen.getByRole('button', { name: /重新嘗試/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '建立新請求' })).not.toBeInTheDocument()
+  })
+
   it('swaps to the replacement result only once it completes', async () => {
     await renderWithCompletedPriorResult()
     vi.mocked(getAnalysisJob).mockImplementation((jobId: string) =>

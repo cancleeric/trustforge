@@ -75,3 +75,29 @@ describe('actual right-rail score host', () => {
     expect(screen.queryByRole('link', { name: '查看 ETH 獨立七日歷史' })).toBeNull()
   })
 })
+
+describe('right rail without live overview data', () => {
+  it('never shows fallback scores, components, or synthetic divergence', () => {
+    const coin = buildGalaxyModel(null).coins[0]
+    render(
+      <HermesI18nProvider>
+        <HermesRightRail
+          reportRequired
+          selCoin={coin}
+          components={[]}
+          derivation={deriveSelected(coin)}
+          displayScore={59}
+          onOpenComposite={vi.fn()}
+          onOpenDivergence={vi.fn()}
+        />
+      </HermesI18nProvider>,
+    )
+
+    expect(screen.getByTestId('right-rail-score')).toHaveTextContent('—')
+    expect(screen.getByText('無即時資料')).toBeInTheDocument()
+    expect(screen.queryByTestId('score-context')).toBeNull()
+    expect(screen.queryByTestId('right-rail-component-reputation')).toBeNull()
+    expect(screen.queryByText(/59|57|63|51|Δ/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '跨來源分歧：尚無即時快照，不顯示信任分。；點擊查看' })).toBeDisabled()
+  })
+})

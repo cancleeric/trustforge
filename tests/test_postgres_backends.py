@@ -75,6 +75,60 @@ def test_cache_get_miss_returns_none():
     assert backend.get("news:BTC") is None
 
 
+def test_cache_get_many_uses_one_query_and_only_returns_requested_keys():
+    rows = [
+        ("news", "BTC", '[{"a": 1}]', 1700.5),
+        ("news", "ETH", [{"b": 2}], 1800.0),
+        ("news", "SOL", "not json", 2.0),
+        ("other", "XRP", "[]", 1.0),
+    ]
+    conn = _FakeConn([
+        ("SELECT source_id, coin, docs_json, fetched_at", _FakeCursor(rows=rows)),
+    ])
+    backend = PostgresCacheBackend(connect=_connect_returning(conn))
+    result = backend.get_many(["news:BTC", "news:ETH", "news:SOL", "news:BNB"])
+    assert result == {
+        "news:BTC": {"docs": [{"a": 1}], "fetched_at": 1700.5},
+        "news:ETH": {"docs": [{"b": 2}], "fetched_at": 1800.0},
+        "news:SOL": None,
+        "news:BNB": None,
+    }
+    assert len(conn.calls) == 1
+    sql, params = conn.calls[0]
+    assert "source_id = ANY(%s) AND coin = ANY(%s)" in sql
+    assert params == (["news"], ["BNB", "BTC", "ETH", "SOL"])
+
+
+def test_cache_get_many_empty_skips_connection_and_duplicate_keys_collapse():
+    conn = _FakeConn([("SELECT source_id", _FakeCursor(rows=[]))])
+    backend = PostgresCacheBackend(connect=_connect_returning(conn))
+    assert backend.get_many([]) == {}
+    assert conn.calls == []
+    assert backend.get_many(["news:BTC", "news:BTC"]) == {"news:BTC": None}
+    assert len(conn.calls) == 1
+
+
+def test_cache_get_many_handles_history_colon_keys_and_ignores_cross_product_rows():
+    rows = [
+        ("news", "BTC", '[{"news": true}]', 1.0),
+        ("news", "ETH", '[{"not": "requested"}]', 2.0),
+        ("weather", "BTC", '[{"not": "requested"}]', 3.0),
+        ("__trust_snapshot_history__", "BTC:2026-12-15", '[{"day": 1}]', 4.0),
+    ]
+    conn = _FakeConn([("SELECT source_id", _FakeCursor(rows=rows))])
+    backend = PostgresCacheBackend(connect=_connect_returning(conn))
+    keys = ["news:BTC", "__trust_snapshot_history__:BTC:2026-12-15"]
+    result = backend.get_many(keys)
+    assert set(result) == set(keys)
+    assert result["news:BTC"] == {"docs": [{"news": True}], "fetched_at": 1.0}
+    assert result["__trust_snapshot_history__:BTC:2026-12-15"] == {
+        "docs": [{"day": 1}], "fetched_at": 4.0,
+    }
+    sql, params = conn.calls[0]
+    assert "source_id = ANY(%s) AND coin = ANY(%s)" in sql
+    assert params == (["__trust_snapshot_history__", "news"], ["BTC", "BTC:2026-12-15"])
+
+
 def test_cache_get_rejects_bad_key():
     backend = PostgresCacheBackend(connect=lambda: _FakeConn([]))
     with pytest.raises(ValueError):

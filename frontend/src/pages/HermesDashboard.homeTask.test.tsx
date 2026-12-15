@@ -133,7 +133,7 @@ describe('WP04 home primary task wiring', () => {
     fireEvent.change(screen.getByRole('combobox', { name: '目前幣種' }), { target: { value: 'ETH' } })
     expect(screen.getByTestId('right-rail-score')).toHaveTextContent('—')
     expect(screen.queryByText('Real report conclusion')).toBeNull()
-    expect(screen.getByRole('button', { name: /跨來源分歧：尚無已查看的真實報告/ })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /跨來源分歧：尚無即時快照，不顯示信任分/ })).toBeDisabled()
   })
   it('does not animate score numbers, pulse focus, or scroll the transcript in reduced motion', async () => {
     const intervals = vi.spyOn(globalThis, 'setInterval')

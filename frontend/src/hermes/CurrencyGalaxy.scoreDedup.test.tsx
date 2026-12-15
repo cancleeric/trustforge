@@ -7,10 +7,16 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import CurrencyGalaxy from './CurrencyGalaxy'
 import { buildGalaxyModel } from '../lib/hermesData'
+import type { OverviewData } from '../lib/types'
 import { HermesI18nProvider } from './hermesI18n'
 
-function renderGalaxy(scoreInRail: boolean) {
-  const model = buildGalaxyModel(null)
+function liveModel() {
+  return buildGalaxyModel({
+    coins: [{ coin: 'BTC', trust_score: 0.59, generated_at: '2026-12-14T00:00:00Z' }],
+  } as unknown as OverviewData)
+}
+
+function renderGalaxy(scoreInRail: boolean, model = liveModel()) {
   return render(
     <HermesI18nProvider>
       <CurrencyGalaxy
@@ -47,6 +53,16 @@ describe('CurrencyGalaxy score dedup across rails (#1433 AC3)', () => {
   it('keeps the score readout when the rail is collapsed (mobile stays scored)', () => {
     const { container } = renderGalaxy(false)
     expect(scoreTokenCount(container)).toBeGreaterThan(0)
+    expect(screen.getByText('59')).toBeInTheDocument()
+  })
+
+  it('shows no fabricated score when the overview has no live snapshot', () => {
+    const { container } = renderGalaxy(false, buildGalaxyModel(null))
+    expect(scoreTokenCount(container)).toBe(0)
+    expect(screen.getAllByText('無即時資料').length).toBeGreaterThan(0)
+    expect(container).not.toHaveTextContent(/59|57|56/)
+    const coreStar = container.querySelector('.hermes-core-star') as HTMLElement
+    expect(coreStar.style.animation).toBe('none')
   })
 })
 

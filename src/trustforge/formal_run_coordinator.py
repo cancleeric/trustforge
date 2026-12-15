@@ -56,6 +56,9 @@ class FormalProjectionFlow(Protocol):
     ) -> None: ...
 
 
+_SECRET_KEY_ID = re.compile(r"^[A-Za-z][A-Za-z0-9._:-]{0,127}$")
+
+
 @dataclass(frozen=True)
 class FormalRunSecrets:
     caller_secret: bytes
@@ -67,6 +70,183 @@ class FormalRunSecrets:
     fingerprint_key_id: str
     content_secret: bytes
     content_key_id: str
+    # Rotation overlap is explicit.  The active key remains the first-class
+    # field above; previous keys are trusted Secret Manager/env configuration
+    # and are never accepted from request input.  Retention scope candidates
+    # deliberately may carry a different scope locator (see FormalRunLookup).
+    retention_key_id: str = "retention-v1"
+    caller_previous: tuple[tuple[str, bytes], ...] = ()
+    idempotency_previous: tuple[tuple[str, bytes], ...] = ()
+    retention_previous: tuple[tuple[str, bytes], ...] = ()
+    fingerprint_previous: tuple[tuple[str, bytes], ...] = ()
+    content_previous: tuple[tuple[str, bytes], ...] = ()
+
+    def __post_init__(self) -> None:
+        for label, active_id, active_secret, previous in (
+            ("caller", self.caller_key_id, self.caller_secret, self.caller_previous),
+            (
+                "idempotency",
+                self.idempotency_key_id,
+                self.idempotency_secret,
+                self.idempotency_previous,
+            ),
+            (
+                "retention",
+                self.retention_key_id,
+                self.retention_locator_secret,
+                self.retention_previous,
+            ),
+            (
+                "fingerprint",
+                self.fingerprint_key_id,
+                self.fingerprint_secret,
+                self.fingerprint_previous,
+            ),
+            ("content", self.content_key_id, self.content_secret, self.content_previous),
+        ):
+            self._validate_keyring(label, active_id, active_secret, previous)
+
+    @staticmethod
+    def _validate_keyring(
+        label: str,
+        active_id: str,
+        active_secret: bytes,
+        previous: tuple[tuple[str, bytes], ...],
+    ) -> None:
+        if not isinstance(previous, tuple):
+            raise IdempotencyUnavailable(f"{label} previous-key ring is invalid")
+        ids: set[str] = set()
+        secrets: set[bytes] = set()
+
+        def validate(key_id: str, secret: bytes) -> None:
+            if not isinstance(key_id, str) or _SECRET_KEY_ID.fullmatch(key_id) is None:
+                raise IdempotencyUnavailable(f"{label} key id is invalid")
+            if not isinstance(secret, bytes) or len(secret) < 32:
+                raise IdempotencyUnavailable(
+                    f"{label} key must contain at least 32 bytes"
+                )
+            if key_id in ids or secret in secrets:
+                raise IdempotencyUnavailable(
+                    f"{label} key ring has duplicate ids or secret values"
+                )
+            ids.add(key_id)
+            secrets.add(secret)
+
+        validate(active_id, active_secret)
+        for entry in previous:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise IdempotencyUnavailable(f"{label} previous-key ring is invalid")
+            key_id, secret = entry
+            validate(key_id, secret)
+
+
+def _identity_ring(
+    *,
+    secrets: FormalRunSecrets,
+    parsed_key,
+    caller_scope: str,
+    namespace: str,
+) -> tuple[FormalRunIdentity, tuple[FormalRunIdentity, ...]]:
+    """Build the active identity plus old-key candidates in deterministic order.
+
+    Candidate identities cover the cartesian product of active/previous
+    caller, idempotency and retention keys.  The active identity is always the
+    first entry and is used for newly created authority.  All candidates are
+    derived from the same trusted caller scope; no request field can add keys
+    or scopes.
+    """
+    caller_keys = (
+        (secrets.caller_key_id, secrets.caller_secret),
+        *secrets.caller_previous,
+    )
+    idempotency_keys = (
+        (secrets.idempotency_key_id, secrets.idempotency_secret),
+        *secrets.idempotency_previous,
+    )
+    retention_keys = (
+        (secrets.retention_key_id, secrets.retention_locator_secret),
+        *secrets.retention_previous,
+    )
+    primary: FormalRunIdentity | None = None
+    candidates: list[FormalRunIdentity] = []
+    for retention_index, (_retention_id, retention_secret) in enumerate(retention_keys):
+        for caller_index, (caller_id, caller_secret) in enumerate(caller_keys):
+            for key_index, (idem_id, idem_secret) in enumerate(idempotency_keys):
+                identity = build_identity(
+                    namespace=namespace,
+                    caller_scope=caller_scope,
+                    parsed_key=parsed_key,
+                    caller_secret=caller_secret,
+                    caller_key_id=caller_id,
+                    idempotency_secret=idem_secret,
+                    idempotency_key_id=idem_id,
+                    retention_locator_secret=retention_secret,
+                )
+                if (retention_index, caller_index, key_index) == (0, 0, 0):
+                    primary = identity
+                else:
+                    candidates.append(identity)
+    if primary is None:
+        raise IdempotencyUnavailable("formal identity keyring is unavailable")
+    return primary, tuple(candidates)
+
+
+def _fingerprint_ring(
+    secrets: FormalRunSecrets,
+    *,
+    coin: str,
+    mode: str,
+    question: str,
+    locale: str,
+    fresh: bool,
+):
+    entries = (
+        (secrets.fingerprint_key_id, secrets.fingerprint_secret),
+        *secrets.fingerprint_previous,
+    )
+    primary = request_fingerprint(
+        entries[0][1],
+        entries[0][0],
+        coin=coin,
+        mode=mode,
+        question=question,
+        locale=locale,
+        fresh=fresh,
+    )
+    candidates = tuple(
+        request_fingerprint(
+            secret,
+            key_id,
+            coin=coin,
+            mode=mode,
+            question=question,
+            locale=locale,
+            fresh=fresh,
+        )
+        for key_id, secret in entries[1:]
+    )
+    return primary, candidates
+
+
+def _content_ring(
+    secrets: FormalRunSecrets,
+    *,
+    coin: str,
+    mode: str,
+    question: str,
+):
+    entries = (
+        (secrets.content_key_id, secrets.content_secret),
+        *secrets.content_previous,
+    )
+    primary = content_fingerprint(
+        entries[0][1], entries[0][0], coin=coin, mode=mode, question=question
+    )
+    candidates = tuple(
+        content_fingerprint(secret, key_id, coin=coin, mode=mode, question=question)
+        for key_id, secret in entries[1:]
+    )
+    return primary, candidates
 
 
 @dataclass(frozen=True)
@@ -147,28 +327,36 @@ class FormalRunCoordinator:
             raise ValueError("question must contain 1..1000 characters")
         parsed = parse_idempotency_key(idempotency_keys)
         canonical_locale = normalize_locale(locale)
-        identity = build_identity(
-            namespace=self._namespace,
-            caller_scope=caller_scope,
+        identity, candidate_identities = _identity_ring(
+            secrets=self._secrets,
             parsed_key=parsed,
-            caller_secret=self._secrets.caller_secret,
-            caller_key_id=self._secrets.caller_key_id,
-            idempotency_secret=self._secrets.idempotency_secret,
-            idempotency_key_id=self._secrets.idempotency_key_id,
-            retention_locator_secret=self._secrets.retention_locator_secret,
+            caller_scope=caller_scope,
+            namespace=self._namespace,
+        )
+        primary_fingerprint, candidate_fingerprints = _fingerprint_ring(
+            self._secrets,
+            coin=coin,
+            mode=mode,
+            question=question,
+            locale=canonical_locale,
+            fresh=fresh,
         )
         lookup = FormalRunLookup(
             parsed_key=parsed,
             primary_identity=identity,
-            primary_fingerprint=request_fingerprint(
-                self._secrets.fingerprint_secret,
-                self._secrets.fingerprint_key_id,
-                coin=coin,
-                mode=mode,
-                question=question,
-                locale=canonical_locale,
-                fresh=fresh,
-            ),
+            primary_fingerprint=primary_fingerprint,
+            candidate_identities=candidate_identities,
+            candidate_fingerprints=candidate_fingerprints,
+        )
+        content_primary, content_candidates = _content_ring(
+            self._secrets, coin=coin, mode=mode, question=question
+        )
+        content_scopes = tuple(
+            dict.fromkeys(
+                candidate.scope_locator
+                for candidate in candidate_identities
+                if candidate.scope_locator != identity.scope_locator
+            )
         )
         now = self._now()
         acquired = self._store.acquire(
@@ -197,7 +385,7 @@ class FormalRunCoordinator:
                 raise IdempotencyUnavailable("terminal replay is incomplete")
             return FormalRunOutcome(
                 terminal.status,
-                dict(terminal.body),
+                terminal.public_body(),
                 replayed=True,
                 replay_headers=dict(terminal.replay_headers),
             )
@@ -246,7 +434,7 @@ class FormalRunCoordinator:
                 )
                 return FormalRunOutcome(
                     response.status,
-                    dict(response.body),
+                    response.public_body(),
                     replay_headers=dict(response.replay_headers),
                 )
 
@@ -316,7 +504,7 @@ class FormalRunCoordinator:
             )
             return FormalRunOutcome(
                 response.status,
-                dict(response.body),
+                response.public_body(),
                 replay_headers=dict(response.replay_headers),
             )
         try:
@@ -325,13 +513,9 @@ class FormalRunCoordinator:
                 fencing_token=acquired.fencing_token,
                 receipt=receipt,
                 operation_id=operation_id,
-                content=content_fingerprint(
-                    self._secrets.content_secret,
-                    self._secrets.content_key_id,
-                    coin=coin,
-                    mode=mode,
-                    question=question,
-                ),
+                content=content_primary,
+                content_candidates=content_candidates,
+                content_scopes=content_scopes,
                 fresh=fresh,
                 now=now,
                 reservation_id=reserved.reservation_id,
@@ -364,7 +548,7 @@ class FormalRunCoordinator:
                 now=now,
                 expires_at=now + timedelta(hours=24),
             )
-            return FormalRunOutcome(409, dict(terminal.body))
+            return FormalRunOutcome(409, terminal.public_body())
         if decided.disposition == "reused":
             self._release(reserved)
             self._flow.cancel_staged_formal_projection(

@@ -541,8 +541,14 @@ class DynamoDbFormalRunIdempotencyStore:
         fresh: bool, now: datetime, reservation_id: str, max_reserved_cost: str,
         provider_operation_id: str, cost_policy_version: str,
         cost_policy_digest: str,
+        content_candidates: tuple[HmacValue, ...] = (),
+        content_scopes: tuple[str, ...] = (),
     ) -> FormalRunReceipt | None:
         """Atomically bind a fresh creation or reuse a 300-second scoped guard."""
+        if content_candidates or content_scopes:
+            raise IdempotencyUnavailable(
+                "content key rotation is not supported by the legacy DynamoDB authority"
+            )
         if not isinstance(fresh, bool):
             raise ValueError("fresh must be boolean")
         if receipt.result_id is None:

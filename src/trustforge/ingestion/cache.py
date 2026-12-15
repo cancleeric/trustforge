@@ -369,8 +369,8 @@ def get_trust_history(
     信任快照序列——供未來 #26 UI 趨勢圖使用（本輪只做寫入 + 這個讀取
     helper，UI 本身晚做沒關係，見 PLAN）。
 
-    純讀：只呼叫既有 `cache_get()`（本身已具備 backend 失敗自動 fallback
-    讀 `JsonCacheBackend` 的語意），**不寫入**、不觸發任何真連接器 API 或
+    純讀：只呼叫既有 `cache_get()`/批次 `cache_get_many()`（已具備 backend
+    失敗自動 fallback 讀 `JsonCacheBackend` 的語意），**不寫入**、不觸發任何真連接器 API 或
     `pipeline.run()` 計算——資料只可能來自 `scripts/fetch_scheduler.py
     --snapshot` 既有寫入的按日快照，credit-safe。
 
@@ -393,11 +393,21 @@ def get_trust_history(
     else:
         end = datetime.now(timezone.utc)
 
-    history: list[dict[str, Any]] = []
+    day_keys: list[tuple[str, str]] = []
     for offset in range(days):
         day_str = (end - timedelta(days=offset)).strftime("%Y-%m-%d")
-        entry = cache_get(
-            resolved_backend, trust_snapshot_history_key(coin, day_str), strict=strict
+        day_keys.append((day_str, trust_snapshot_history_key(coin, day_str)))
+    batched = hasattr(resolved_backend, "get_many")
+    batch_entries = (
+        cache_get_many(resolved_backend, [key for _, key in day_keys], strict=strict)
+        if batched
+        else {}
+    )
+
+    history: list[dict[str, Any]] = []
+    for day_str, key in day_keys:
+        entry = batch_entries.get(key) if batched else cache_get(
+            resolved_backend, key, strict=strict
         )
         if entry is None:
             continue
@@ -781,6 +791,17 @@ class PostgresCacheBackend(CacheBackend):
             raise ValueError(f"invalid cache key: {key!r}")
         return source_id, coin
 
+    @staticmethod
+    def _decode_entry(docs: Any, fetched_at: Any) -> dict[str, Any] | None:
+        if isinstance(docs, str):
+            try:
+                docs = json.loads(docs)
+            except (json.JSONDecodeError, TypeError):
+                return None
+        if not isinstance(docs, list):
+            return None
+        return {"docs": docs, "fetched_at": float(fetched_at)}
+
     def get(self, key: str, *, consistent_read: bool = False) -> dict[str, Any] | None:
         del consistent_read  # 單筆 SELECT 在 postgres 為已提交讀一致性
         source_id, coin = self._split_key(key)
@@ -792,15 +813,35 @@ class PostgresCacheBackend(CacheBackend):
             ).fetchone()
         if row is None:
             return None
-        docs = row[0]
-        if isinstance(docs, str):
-            try:
-                docs = json.loads(docs)
-            except (json.JSONDecodeError, TypeError):
-                return None
-        if not isinstance(docs, list):
-            return None
-        return {"docs": docs, "fetched_at": float(row[1])}
+        return self._decode_entry(row[0], row[1])
+
+    def get_many(self, keys: list[str] | tuple[str, ...]) -> dict[str, dict[str, Any] | None]:
+        """一次連線／一次 SELECT 讀多筆 key（status 矩陣、overview、history）。
+
+        回傳包含所有請求 key 的 mapping；資料庫沒有的 key 明確為 None。查詢用
+        `source_id = ANY(...) AND coin = ANY(...)`，可能多回傳未請求的交叉組合，
+        由呼叫端僅接受原 key（不影響結果）。**只在 primary 正常時呼叫**；例外
+        由 `cache_get_many()` 接住並走既有 Json fallback/strict 契約。
+        """
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+        pairs = [self._split_key(key) for key in unique_keys]
+        source_ids = sorted({source_id for source_id, _ in pairs})
+        coins = sorted({coin for _, coin in pairs})
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT source_id, coin, docs_json, fetched_at "
+                "FROM trustforge.connector_cache "
+                "WHERE source_id = ANY(%s) AND coin = ANY(%s)",
+                (source_ids, coins),
+            ).fetchall()
+        result: dict[str, dict[str, Any] | None] = {key: None for key in unique_keys}
+        for source_id, coin, docs, fetched_at in rows:
+            key = f"{source_id}:{coin}"
+            if key in result:
+                result[key] = self._decode_entry(docs, fetched_at)
+        return result
 
     def set(
         self, key: str, docs: list[dict[str, Any]], fetched_at: float,
@@ -1139,6 +1180,104 @@ def cache_get(
         return None
 
 
+def cache_get_many(
+    backend: CacheBackend,
+    keys: list[str] | tuple[str, ...],
+    *,
+    strict: bool = False,
+    degradation_out: dict[str, bool] | None = None,
+    skip_primary: bool = False,
+) -> dict[str, dict[str, Any] | None]:
+    """可選批次讀：backend 有 `get_many` 時一次讀多 key，否則逐 key 走 cache_get。
+
+    與 `cache_get()` 對等保留：合法 miss → None；primary 失敗 → 同一個
+    JsonCacheBackend（`_load` 只解析一次）fallback；primary+fallback 都失敗且
+    strict=True → `raise CacheReadFailure`；`degradation_out` 仍用 OR 聚合。
+
+    這是 status 矩陣（~174 格）、overview（5 幣）與 history（30 天）避免逐格
+    開 Postgres 連線的路徑。沒有 `get_many` 的 backend（DynamoDB/JSON/SQLite、
+    測試 fake）仍走原逐 key 行為，呼叫端不需改動。
+    """
+    key_list = list(dict.fromkeys(keys))
+    if not key_list:
+        return {}
+
+    if not hasattr(backend, "get_many"):
+        return {
+            key: cache_get(
+                backend,
+                key,
+                strict=strict,
+                degradation_out=degradation_out,
+                skip_primary=skip_primary,
+            )
+            for key in key_list
+        }
+
+    if skip_primary and not isinstance(backend, JsonCacheBackend):
+        fallback = JsonCacheBackend()
+        result: dict[str, dict[str, Any] | None] = {}
+        failure: Exception | None = None
+        fallback_succeeded = False
+        for key in key_list:
+            try:
+                result[key] = fallback.get(key)
+                fallback_succeeded = True
+            except Exception as exc:
+                failure = exc
+                result[key] = None
+        if degradation_out is not None and fallback_succeeded:
+            degradation_out["used_fallback"] = True
+        if failure is not None and strict:
+            raise CacheReadFailure(
+                f"cache read failed (circuit breaker, fallback): {failure}"
+            ) from failure
+        return result
+
+    try:
+        batch = backend.get_many(key_list)  # type: ignore[attr-defined]
+        if not isinstance(batch, dict):
+            raise TypeError("batch cache backend must return a mapping")
+        if degradation_out is not None:
+            degradation_out.setdefault("used_fallback", False)
+        return {key: batch.get(key) for key in key_list}
+    except Exception as exc:
+        primary_exc = exc
+        print(
+            f"[cache] WARNING: get_many 失敗（backend={type(backend).__name__}）：{exc}",
+            file=sys.stderr,
+        )
+
+    if isinstance(backend, JsonCacheBackend):
+        if strict:
+            raise CacheReadFailure(f"cache read failed: {primary_exc}") from primary_exc
+        return {key: None for key in key_list}
+
+    fallback = JsonCacheBackend()
+    result = {}
+    failure = None
+    fallback_succeeded = False
+    for key in key_list:
+        try:
+            result[key] = fallback.get(key)
+            fallback_succeeded = True
+        except Exception as exc:
+            failure = exc
+            result[key] = None
+    if degradation_out is not None and fallback_succeeded:
+        degradation_out["used_fallback"] = True
+    if failure is not None:
+        print(
+            f"[cache] WARNING: fallback JsonCacheBackend get_many 仍失敗：{failure}",
+            file=sys.stderr,
+        )
+        if strict:
+            raise CacheReadFailure(
+                f"cache read failed (primary+fallback): {primary_exc}; fallback: {failure}"
+            ) from failure
+    return result
+
+
 class CacheWriteResult(NamedTuple):
     """`cache_set()` 的明確回傳結果（codex HIGH-2：避免寫入失敗被靜默吞掉、
     呼叫端誤以為成功）。
@@ -1463,7 +1602,7 @@ def get_freshness_snapshot(
     """`/status` 資料鮮度矩陣用的唯讀 helper：逐 (source, coin) 讀 cache
     `fetched_at`，比對 `stale_after_for(refresh_interval)` 標「新鮮／過期／缺」。
 
-    ⚠️ 純讀：只呼叫既有 `cache_get()`（本身已具備 backend 失敗 fallback 讀
+    ⚠️ 純讀：只呼叫既有 `cache_get()`/`cache_get_many()`（已具備 backend 失敗 fallback 讀
     `JsonCacheBackend` 的語意），**不寫入、不改任何既有快取/寫入邏輯**，也
     **不會**觸發任何真連接器 API 呼叫——跟 `CachedSource.fetch()` 一樣，資料
     只可能來自 `scripts/fetch_scheduler.py` 排程既有寫入的內容，credit-safe。
@@ -1510,6 +1649,10 @@ def get_freshness_snapshot(
     `JsonCacheBackend`，不再重試已知掛掉的依賴。這個偵測用的正是
     `degradation_out` 訊號；若呼叫端沒傳 `degradation_out`，內部會借用一
     個 local dict 供 circuit breaker 自己追蹤，不影響對外回傳值。
+
+    backend 有 `get_many`（PostgresCacheBackend）時，整張矩陣改成
+    `cache_get_many(..., strict=strict, degradation_out=tracking)` 一次批次讀，
+    primary 最多嘗試一次；沒有批次能力的 backend 維持上面的逐格路徑。
     """
     # 延遲匯入避免模組載入順序造成循環匯入（schema.py 不依賴 ingestion，
     # 理論上不會循環，但沿用專案內其他處延遲匯入的保守慣例）。
@@ -1529,11 +1672,30 @@ def get_freshness_snapshot(
     primary_broken = False
 
     now = time.time()
-    snapshot: list[dict[str, Any]] = []
+    specs: list[tuple[str, str, str, float]] = []
     for name in names:
         interval = DEFAULT_REFRESH_INTERVAL_SECONDS.get(name, DEFAULT_REFRESH_INTERVAL_FALLBACK_SECONDS)
         stale_after = stale_after_for(interval)
         for coin in coin_list:
+            specs.append((name, coin, cache_key(name, coin), stale_after))
+
+    batched = hasattr(resolved_backend, "get_many")
+    batch_entries = (
+        cache_get_many(
+            resolved_backend,
+            [key for _, _, key, _ in specs],
+            strict=strict,
+            degradation_out=tracking,
+        )
+        if batched
+        else {}
+    )
+
+    snapshot: list[dict[str, Any]] = []
+    for name, coin, key, stale_after in specs:
+        if batched:
+            entry = batch_entries.get(key)
+        else:
             entry = cache_get(
                 resolved_backend, cache_key(name, coin),
                 strict=strict, degradation_out=tracking,
@@ -1541,17 +1703,17 @@ def get_freshness_snapshot(
             )
             if circuit_breaker and not primary_broken and tracking is not None and tracking.get("used_fallback"):
                 primary_broken = True
-            if entry is None:
-                snapshot.append({
-                    "source": name, "coin": coin, "status": "missing",
-                    "fetched_at": None, "age_seconds": None,
-                })
-                continue
-            fetched_at = float(entry.get("fetched_at", 0.0) or 0.0)
-            age = now - fetched_at
+        if entry is None:
             snapshot.append({
-                "source": name, "coin": coin,
-                "status": "fresh" if age <= stale_after else "stale",
-                "fetched_at": fetched_at, "age_seconds": age,
+                "source": name, "coin": coin, "status": "missing",
+                "fetched_at": None, "age_seconds": None,
             })
+            continue
+        fetched_at = float(entry.get("fetched_at", 0.0) or 0.0)
+        age = now - fetched_at
+        snapshot.append({
+            "source": name, "coin": coin,
+            "status": "fresh" if age <= stale_after else "stale",
+            "fetched_at": fetched_at, "age_seconds": age,
+        })
     return snapshot

@@ -359,7 +359,7 @@ export default function HermesDashboard() {
         setOverviewRevision(env.data.coins.map((coin) => `${coin.coin}:${coin.generated_at}`).join('|'))
         byIdRef.current = m.byId
         setModel(m)
-        setServiceMonitor((current) => ({ ...current, overview: 'ok' }))
+        setServiceMonitor((current) => ({ ...current, overview: m.hasLiveData ? 'ok' : 'empty' }))
         setLoadError(null)
         const initialScore = m.byId[selectedId]?.score ?? 0
         displayScoreRef.current = initialScore
@@ -512,6 +512,12 @@ export default function HermesDashboard() {
     if (!model) return
     const sel = model.byId[selectedId]
     if (!sel) return
+    if (sel.score === null) {
+      if (scoreTimer.current) clearInterval(scoreTimer.current)
+      displayScoreRef.current = 0
+      setDisplayScore(0)
+      return
+    }
     animateScoreTo(sel.score)
   }, [selectedId, model, animateScoreTo])
 
@@ -627,6 +633,7 @@ export default function HermesDashboard() {
     full: visibleTelemetry?.primaryLabel || selCoin.full,
     score: telemetryScore,
     tier: tierOf(telemetryScore),
+    hasData: true,
   }
   const hudDerivation = deriveSelected(hudCoin)
   const componentColor = (score: number) => score >= 75 ? HERMES_CYAN : score >= 50 ? HERMES_AMBER : HERMES_RED
@@ -667,7 +674,7 @@ export default function HermesDashboard() {
   }
 
   return (
-    <div className={`hermes-root hermes-dashboard${activeModule ? ' is-module-open' : ' is-home-task'}${pipelineExpanded ? ' is-pipeline-expanded' : ' is-pipeline-collapsed'}${qaMode ? ' is-qa-mode' : ''}`} style={{ width: '100vw', height: '100dvh', overflow: 'hidden', background: '#02040a' }}>
+    <div className={`hermes-root hermes-dashboard${activeModule ? ' is-module-open' : ' is-home-task'}${pipelineExpanded ? ' is-pipeline-expanded' : ' is-pipeline-collapsed'}${qaMode ? ' is-qa-mode' : ''}`} data-overview-state={model.hasLiveData ? 'live' : 'empty'} style={{ width: '100vw', height: '100dvh', overflow: 'hidden', background: '#02040a' }}>
       <div className="hermes-frame" style={{ '--hermes-source-health-height': `${sourceSummaryHeight}px`, width: '100%', height: '100%', position: 'relative', overflow: 'hidden', background: 'radial-gradient(ellipse at 50% 30%,var(--color-hermes-bg-hero) 0%,#02040a 72%)', color: 'var(--color-hermes-tx)', border: '1px solid rgba(140,190,210,.08)', boxShadow: '0 60px 160px rgba(0,0,0,.7)' } as CSSProperties}>
         {/* scanline + vignette */}
         <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2, background: 'repeating-linear-gradient(rgba(255,255,255,.015) 0px,rgba(255,255,255,.015) 1px,transparent 1px,transparent 3px)' }} />
@@ -679,7 +686,7 @@ export default function HermesDashboard() {
         <div style={{ position: 'absolute', right: 6, bottom: 6, width: 34, height: 34, pointerEvents: 'none', zIndex: 11, borderBottom: '2px solid rgba(77,216,224,.55)', borderRight: '2px solid rgba(77,216,224,.55)', boxShadow: '2px 2px 10px rgba(77,216,224,.2)' }} />
 
         <div className="hermes-boot-layer" style={{ opacity: boot.topbar ? 1 : 0, transition: 'opacity .5s ease-out' }}>
-          <HermesTopBar costLedger={costLedger} version={runtimeVersion} degradedMessage={globalError} beginnerMode={beginnerMode} trackedCount={model.coins.length} tierCounts={model.tierCounts} serviceMonitor={serviceMonitor} runtimeStatus={<AgentCoreStatusBadge locale={locale} />} />
+          <HermesTopBar costLedger={costLedger} version={runtimeVersion} degradedMessage={globalError} beginnerMode={beginnerMode} trackedCount={model.coins.length} tierCounts={model.tierCounts} missingCount={model.missingCount} serviceMonitor={serviceMonitor} runtimeStatus={<AgentCoreStatusBadge locale={locale} />} />
         </div>
 
         {byokOpen && <ByokDialog onClose={() => setByokOpen(false)} evidence={buildByokEvidence(moduleTelemetry?.analysis)} />}

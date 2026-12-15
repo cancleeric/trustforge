@@ -132,7 +132,7 @@ export default function StageBar({ selCoin, selectedStage, onSelectStage, mode =
       </div>
       <div className="hermes-engine" aria-label="Hermes Engine">
         <span className="hermes-engine-rings"><i /><b /></span>
-        <span><strong>HERMES</strong><small>{t('engineContinuousLabel')}</small></span>
+        <span><strong>HERMES</strong><small>{state === 'running' ? t('engineRunningLabel') : t('engineStandbyLabel')}</small></span>
       </div>
       </>}
     </section>

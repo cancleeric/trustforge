@@ -18,7 +18,7 @@ flowchart TB
   end
 
   subgraph ING["② Ingestion 層（尚未在 GCP 部署排程）"]
-    NORM["fetch_scheduler 連接器標準化 → connector_cache<br/>（worker image 未打包此腳本，亦無 Cloud Scheduler）"]
+    NORM["fetch_scheduler 連接器標準化 → connector_cache<br/>（#64 source worker image 已含；production image 尚未更新，亦無 Cloud Scheduler）"]
   end
 
   subgraph TRUST["③ Trust Layer ★核心（Trust Kernel，零 IO 純計算）"]
@@ -89,9 +89,9 @@ query
 ## 現行未接項目（2026-12-11 實查，勿誤報為已上線）
 
 - **LLM 關閉中（#863）**：GCP 生產目前 `llm_mode=off`（規則式信任管線），Cloud Run 未設定 AWS 憑證／Bedrock，也未接 Brain／Anemone。啟用 LLM 須由 Eric 決策走跨雲 Bedrock 或集團 Brain／Anemone Gateway。
-- **連接器快取刷新未排程**：`CachedSource.fetch()` 只讀 `connector_cache`（miss／過期即丟 `CacheMissError`，不直打外部 API）。`Dockerfile.worker` 已打包 `scripts/run_analysis_flow.py`、`scripts/run_delayed_outcomes.py`／`run_delayed_outcomes_gcp.py` 與 atomic-batch 閘門腳本（`check_atomic_batch_pg_readiness.py`、`verify_atomic_batch_pg_consistency.py`），**但仍未含 `scripts/fetch_scheduler.py`**；根 `Dockerfile` 亦未複製 `scripts/`，GCP 上目前沒有刷新 `connector_cache` 的 Job 或排程。
+- **連接器快取刷新未排程**：`CachedSource.fetch()` 只讀 `connector_cache`（miss／過期即丟 `CacheMissError`，不直打外部 API）。source `Dockerfile.worker`（#64，2026-12-15）已含 `scripts/run_analysis_flow.py`、`scripts/run_delayed_outcomes.py`／`run_delayed_outcomes_gcp.py`、atomic-batch 閘門腳本與 `scripts/fetch_scheduler.py`；但**production image 尚未重建，GCP 上仍沒有刷新 `connector_cache` 的 Cloud Run Job 或 Cloud Scheduler**。根 `Dockerfile` 仍只給 API，不需複製 `scripts/`。
 - **三軌學習（#1114）與延遲結案（#1115）程式已就緒、預設關閉待授權**：`PostgresLearningEventStore`（設 `ANALYSIS_BACKEND=postgres` 即接線）與 `PostgresDelayedOutcomeStore` 已完成；生產仍需 CDO 執行 `docs/db-steps/gcp-learning-events/` migration，並由 Eric／CEO／CPO 核准後才開啟 `TRUSTFORGE_THREE_TRACK_LEARNING_ENABLED`／`TRUSTFORGE_DELAYED_OUTCOMES_ENABLED`（#1115 另需核准的生產 `MarketDataAuthorityPort`，見 `docs/runbooks/THREE-TRACK-GCP-ENABLEMENT.md`、`docs/runbooks/DELAYED-OUTCOMES-GCP-JOB.md`）。
-- **儀表板每日信任快照未排程**：`/api/overview`（`__trust_snapshot__:{coin}`）與 `/api/history` 所需的 `write_trust_snapshots()` 只在 `run_analysis_flow.py --daemon` 分支內呼叫；線上 one-shot Job 不會執行它，需補 one-shot 快照步驟或獨立排程。
+- **儀表板每日信任快照未排程**：`/api/overview`（`__trust_snapshot__:{coin}`）與 `/api/history` 所需的 `write_trust_snapshots()` 只在 `run_analysis_flow.py --daemon` 分支內呼叫；線上 one-shot Job 不會執行它。source `Dockerfile.worker` 已含 `fetch_scheduler.py` 的 `--snapshot` 入口，待 production image 更新及建立獨立 Cloud Scheduler/Job 後才會產生這些快照。
 - **Whale Alert／CMC Admin 金鑰管理在 GCP 尚未啟用（#1565，程式缺口已補、待受控上線）**：
   1. 前端 proxy `frontend/scripts/gcp-full-server.mjs` 已轉發 `X-Admin-Token`，並對 `X-Forwarded-Proto` 採 fail-closed 正規化（取最後非空值且全為 `https` 才轉發 `https`，缺省／多值混雜／非法值一律轉發 `http` 讓後端回 426），不轉發客戶端偽造的 `authorization`/`cookie`/`host`。
   2. 新增共用後端 `src/trustforge/connector_secret_store.py`：`TRUSTFORGE_CONNECTOR_SECRET_BACKEND=postgres` 時，`whale_alert_secret`／`cmc_secret`／`etherscan_secret` 改走 `trustforge.connector_secrets`（AES-256-GCM 加密，KEK 掛載自 `TRUSTFORGE_CREDENTIAL_KEK_FILE`；共享 `v1:revoked`／`v1:active:<version>` epoch，tombstone 先提交、跨程序立即驅逐快取，單句 MVCC row 讀取先驗 epoch 再解密；`clear` 不需 KEK 以便緊急撤銷）。預設 `ssm` 行為不變，未知 backend 一律 fail-closed。
