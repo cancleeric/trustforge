@@ -33,6 +33,10 @@ python scripts/set_byok_installer_key.py --clear
 
 `local-deploy` 會重建本機 web 的 launchd env；DB/KEK、formal-env 與 BYOK 設定必須在部署後重套，否則金鑰雖存在但 API 會回 `installer_key.available=false`。不要把金鑰值放進 shell history、檔案、Wiki、memory、Skill 或 Git；測試只用 synthetic key。
 
+### 與使用者自己的 key 模式共存
+
+當 development 的 installer key 可用時，BYOK 面板預設使用 installer mode（provider 鎖定在 installer provider、沒有手動 key 欄）。面板另提供明確的「使用自己的 API key」切換：切到該模式後可選 DeepSeek／OpenAI／OpenRouter 並輸入當次 key，請求才帶使用者自己的 key；切回 installer mode 會清除頁面上的 key、models、model、consent 與 result。這是 **per-request** 隔離，不是每位使用者永久儲存的 multi-tenant key store。
+
 ## 操作者政策與 HTTP 邊界
 
 `TRUSTFORGE_BYOK_ENABLED=1` 加上完整有效的 `TRUSTFORGE_BYOK_ALLOWED_ORIGINS` 才啟用；缺值、壞值、OFF 或讀取失敗一律停用。允許清單是逗號分隔的精確 Origin（scheme、host、port）；不能使用 wildcard、credentials、path、query、fragment。HTTP 僅限 loopback 開發，其餘使用 HTTPS。HTTP 請求的 TCP peer 也必須是 loopback；HTTPS 必須為實際 TLS socket，或受控 managed ingress 同時設既有 `TRUSTFORGE_TRUST_PROXY=1` 與 `TRUSTFORGE_CLOUD_RUN_MANAGED_INGRESS=1`、並傳入唯一且精確的 `X-Forwarded-Proto: https`。缺旗標、重複／混合協定都拒絕。不得從請求 Host／forwarded host 猜測可信 Origin。這兩個設定不含秘密，也不改變公司 Bedrock cap 或正式分析 guards。

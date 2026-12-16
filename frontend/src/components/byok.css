@@ -6,6 +6,8 @@
 .byok-panel textarea { min-height: 100px; }
 .byok-panel .byok-check { flex-direction: row; align-items: center; }
 .byok-panel .byok-check input { flex: 0 0 auto; width: 20px; }
+.byok-panel .byok-key-source { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.byok-panel .byok-key-source button[aria-pressed="true"] { border-color: var(--color-tf-link); color: var(--color-tf-link); }
 .byok-panel :is(input, select, textarea):disabled { color: var(--color-tf-muted); border-style: dashed; cursor: not-allowed; }
 .byok-panel :focus-visible, .byok-dialog > button:focus-visible { outline: 2px solid var(--color-tf-link); outline-offset: 2px; }
 .byok-result { border-top: 1px solid var(--color-tf-border); padding-top: 1rem; }

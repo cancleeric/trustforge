@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import ByokPanel from './ByokPanel'
 import { BYOK_PROVIDERS } from '../lib/byok'
@@ -260,4 +260,93 @@ test('installer key is used server-side without exposing or requiring the browse
   const headers = modelCall!.options.headers as Record<string, string>
   expect(headers['X-TrustForge-Provider-Key']).toBeUndefined()
   expect(JSON.stringify(modelCall!.options.body)).not.toContain(KEY)
+})
+
+
+test('installer mode can switch to a user-supplied key and back without reusing installer credentials', async () => {
+  fetcher.mockImplementation(async (path: string, options: RequestInit) => {
+    calls.push({ path, options })
+    const data = path.endsWith('/providers')
+      ? { ...metadata, installer_key: { available: true, provider: 'deepseek' } }
+      : catalog
+    return { ok: true, json: async () => ({ data }) }
+  })
+  render(<ByokPanel />)
+  await screen.findByText('Using the key stored by this installation on the server; the key is not returned to the page.')
+  const mode = screen.getByRole('group', { name: 'Key source' })
+  const ownMode = within(mode).getByRole('button', { name: 'Use my own API key' })
+  const installerMode = within(mode).getByRole('button', { name: 'Use installer key' })
+  expect(installerMode).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.getByLabelText('Provider')).toBeDisabled()
+
+  fireEvent.click(ownMode)
+  expect(ownMode).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.getByLabelText('Provider')).toBeEnabled()
+  const keyInput = screen.getByLabelText('API key (page memory only)')
+  expect(keyInput).toHaveValue('')
+  fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'openai' } })
+  fireEvent.change(keyInput, { target: { value: KEY } })
+  fireEvent.click(screen.getByRole('button', { name: 'Verify key and load models' }))
+  await screen.findByRole('option', { name: 'fresh-model' })
+  const ownCall = calls.filter(c => c.path.endsWith('/models')).at(-1)!
+  expect((ownCall.options.headers as Record<string, string>)['X-TrustForge-Provider-Key']).toBe(KEY)
+  expect(JSON.parse(ownCall.options.body as string)).toMatchObject({ provider: 'openai' })
+
+  fireEvent.click(installerMode)
+  expect(installerMode).toHaveAttribute('aria-pressed', 'true')
+  expect(screen.getByLabelText('Provider')).toBeDisabled()
+  expect(screen.getByLabelText('Provider')).toHaveValue('deepseek')
+  expect(screen.queryByLabelText('API key (page memory only)')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Verify key and load models' }))
+  await waitFor(() => expect(calls.filter(c => c.path.endsWith('/models')).length).toBe(2))
+  const installerCall = calls.filter(c => c.path.endsWith('/models')).at(-1)!
+  expect((installerCall.options.headers as Record<string, string>)['X-TrustForge-Provider-Key']).toBeUndefined()
+  expect(JSON.parse(installerCall.options.body as string)).toMatchObject({ provider: 'deepseek' })
+
+  fireEvent.click(ownMode)
+  expect(screen.getByLabelText('API key (page memory only)')).toHaveValue('')
+})
+
+test('switching key source aborts the old request and clears model, consent and pending key', async () => {
+  fetcher.mockImplementation(async (path: string, options: RequestInit) => {
+    calls.push({ path, options })
+    const data = path.endsWith('/providers')
+      ? { ...metadata, installer_key: { available: true, provider: 'deepseek' } }
+      : catalog
+    return { ok: true, json: async () => ({ data }) }
+  })
+  render(<ByokPanel />)
+  await screen.findByText('Using the key stored by this installation on the server; the key is not returned to the page.')
+  fireEvent.click(screen.getByRole('button', { name: 'Verify key and load models' }))
+  await screen.findByRole('option', { name: 'fresh-model' })
+  fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'fresh-model' } })
+  fireEvent.change(screen.getByLabelText('Your question'), { target: { value: 'Explain uncertainty' } })
+  const consent = screen.getByRole('checkbox', { name: /I consent/ })
+  fireEvent.click(consent)
+  expect(consent).toBeChecked()
+  fireEvent.click(screen.getByRole('button', { name: 'Use my own API key' }))
+  expect(screen.getByLabelText('API key (page memory only)')).toHaveValue('')
+  expect(screen.getByLabelText('Model')).toHaveValue('')
+  expect(consent).not.toBeChecked()
+})
+
+test('switching key source during a pending request aborts that request', async () => {
+  fetcher.mockImplementation(async (path: string, options: RequestInit) => {
+    calls.push({ path, options })
+    const data = path.endsWith('/providers')
+      ? { ...metadata, installer_key: { available: true, provider: 'deepseek' } }
+      : catalog
+    return { ok: true, json: async () => ({ data }) }
+  })
+  render(<ByokPanel />)
+  await screen.findByText('Using the key stored by this installation on the server; the key is not returned to the page.')
+  fetcher.mockImplementationOnce((path: string, options: RequestInit) => {
+    calls.push({ path, options })
+    return new Promise(() => {})
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Verify key and load models' }))
+  const signal = calls.at(-1)?.options.signal
+  fireEvent.click(screen.getByRole('button', { name: 'Use my own API key' }))
+  expect(signal?.aborted).toBe(true)
+  expect(screen.getByLabelText('Provider')).toBeEnabled()
 })
