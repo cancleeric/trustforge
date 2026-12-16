@@ -201,6 +201,27 @@ def test_installer_key_is_used_when_browser_supplies_no_key(monkeypatch, tmp_pat
     assert KEY not in body
 
 
+def test_browser_key_wins_over_installer_key(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRUSTFORGE_ENV", "development")
+    monkeypatch.setenv(byok.INSTALLER_PROVIDER_ENV, "deepseek")
+    monkeypatch.setenv(byok.INSTALLER_KEY_FILE_ENV, str(installer_fixture(tmp_path)))
+    browser_key = KEY + "-browser"
+    seen = []
+    monkeypatch.setattr(
+        byok,
+        "execute",
+        lambda action, payload, key, **kwargs: seen.append(key) or {
+            "models": [{"id": "mock-model", "label": "mock-model"}]
+        },
+    )
+    h = handler()
+    h.headers.replace_header(byok_http.KEY_HEADER, browser_key)
+    status, body = byok_http.handle(h)
+    assert status == 200
+    assert seen == [browser_key]
+    assert browser_key not in body
+
+
 def test_installer_key_requires_matching_provider(monkeypatch, tmp_path):
     monkeypatch.setenv("TRUSTFORGE_ENV", "development")
     monkeypatch.setenv(byok.INSTALLER_PROVIDER_ENV, "deepseek")
