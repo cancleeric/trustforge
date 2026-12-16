@@ -74,6 +74,7 @@ Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certificatio
 | [architecture/TRUTH-DISCOVERY-EVALUATION-2026-07-13.md](architecture/TRUTH-DISCOVERY-EVALUATION-2026-07-13.md) | Truth-discovery 統計收斂法補強評估（#179）：CRH/Dawid-Skene/CATD/LTM 四方法對照表，結論 Dawid-Skene EM 最適合當 Bedrock 離線 fallback |
 | [architecture/CONFIDENCE-CONVERGENCE-REPORT-2026-07-13.md](architecture/CONFIDENCE-CONVERGENCE-REPORT-2026-07-13.md) | 信心值收斂技術報告：現況 `_dynamic_reputation` 架構＋離線 no-op 問題（#178）＋ Dawid-Skene EM 平行 fallback 解法＋邊界聲明（不涉及 conformal/預測力，#167 範圍） |
 | [decisions/OUTCOME-SEMANTICS-2026-07-23.md](decisions/OUTCOME-SEMANTICS-2026-07-23.md) | #501 T+1/T+7/T+14 outcome 語意 disposition、D7/D8 revision/late-data 安全與權限前置契約；semantic approval 不代表 implementation authorization，production scope 為 EMPTY |
+| [decisions/BYOK-PER-USER-STORAGE-DECISION-2026-12-16.md](decisions/BYOK-PER-USER-STORAGE-DECISION-2026-12-16.md) | BYOK WP03 per-user/multi-tenant 持久儲存 blocked／NO-GO：只保留 #102 設計決策，不改 DB／secret／production；列出未來必要的身分、加密、隔離、稽核與審批 gate |
 
 ## plans/ — 進行中的活計劃
 
