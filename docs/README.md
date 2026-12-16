@@ -81,6 +81,7 @@ Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certificatio
 |------|------|
 | [plans/UI-UX-DEVELOPMENT-PLAN-2026-12-14.md](plans/UI-UX-DEVELOPMENT-PLAN-2026-12-14.md) | #25：已推送分析後的UI/UX實作計劃；13包每包≤24h、19項trace、硬依賴與共享排程分離；[JSON DAG](plans/UI-UX-DEVELOPMENT-PLAN-2026-12-14.json) |
 | [plans/UI-UX-ISSUE-INDEX-2026-12-14.md](plans/UI-UX-ISSUE-INDEX-2026-12-14.md) | 已建立WP01–13對應Gitea#27–#39、milestone13、13條原生硬依賴及root active Goal核實；WP01已開工 |
+| [plans/BYOK-OWN-KEY-DEVELOPMENT-PLAN-2026-12-16.md](plans/BYOK-OWN-KEY-DEVELOPMENT-PLAN-2026-12-16.md) | BYOK 使用者自選／自填 key：Option B 本機雙模式（installer key + per-request own key）；WP01 6h／WP02 4h／WP03 8h 設計 blocked、真硬依賴與非目標 |
 | [plans/COMMERCIAL-MVP-ONCHAIN-RISK-SCOPE-2026-08-05.md](plans/COMMERCIAL-MVP-ONCHAIN-RISK-SCOPE-2026-08-05.md) | #1423 第一個商用 MVP 邊界：鏈上風險信任校準的輸入、輸出、非目標與 3 分鐘 buyer demo path |
 | [plans/PLAN-POST-COMPETITION-COMMERCIALIZATION-2026-08-04.md](plans/PLAN-POST-COMPETITION-COMMERCIALIZATION-2026-08-04.md) | 賽後商用化開發計劃：鏈上風控 MVP、trust-first 工程底座、POC 交付包與 ≤12h issue 拆解／相依性 |
 | [plans/WORLD-FIRST-MASTER-PLAN.md](plans/WORLD-FIRST-MASTER-PLAN.md) | **三軸+Axis D master 世界第一開發計劃（總綱，唯一權威，v3 2026-07-03 精簡權威版）**：最終標準宣言（多護城核心疊起來）+ A LIVE 現況表（grep/curl/pytest 逐項實證）+ B 三軸現況＋新 Axis D 多核心擴充 + C 誠實資料卡/gated 清單 + D 下一步連環疊核心序。仍有未執行項（商業級 UI 4 項狀態需覆核、Axis D #3/#4 等），持續更新中 |
@@ -118,6 +119,7 @@ Counsel 核准，不代表 EU AI Act conformity、CE marking 或 EN certificatio
 | 文件 | 說明 |
 |------|------|
 | [reports/UI-UX-ANALYSIS-2026-12-14.md](reports/UI-UX-ANALYSIS-2026-12-14.md) | #25：0.29.6兩份優化建議去重19項；核對來源數、能力模式、BYOK與安全成本邊界；開發計劃前置分析 |
+| [reports/BYOK-OWN-KEY-ANALYSIS-2026-12-16.md](reports/BYOK-OWN-KEY-ANALYSIS-2026-12-16.md) | BYOK 自選／自填缺口分析：browser per-request 實作、local installer mode 遮擋程式碼證據、選項與 Option B 建議 |
 | [HERMES-CAPABILITIES-REVIEW.md](HERMES-CAPABILITIES-REVIEW.md) | ⚠️ 2026-07-30 AWS 時代歷史快照（EC2＋Bedrock，非現行 GCP 狀態）：Hermes Agent 能力與當時生產證據 |
 | [plans/AI-AGENT-CONTEXT-GAP-AUDIT-2026-07-27.md](plans/AI-AGENT-CONTEXT-GAP-AUDIT-2026-07-27.md) | AI Agent 新手脈絡三模組缺口稽核：已落地證據、未達標項、P0/P1/P2 改善順序與驗證紀錄 |
 | [reports/OUTER-FRAMEWORK-UPGRADE-GOVERNANCE-2026-07-27.md](reports/OUTER-FRAMEWORK-UPGRADE-GOVERNANCE-2026-07-27.md) | 外框模組與升級治理：31 個控制面模組、5 個 policy family、sandbox、人審 gate、active pointer 與 rollback 邊界 |
